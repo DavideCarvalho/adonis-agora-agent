@@ -492,7 +492,7 @@
     "@adonis-agora/telescope": "0.28.0",
     "@adonisjs/assembler": "8.6.1",
     "@adonisjs/auth": "10.1.1",
-    "@adonisjs/core": "7.7.0",
+    "@adonisjs/core": "7.7.1",
     "@adonisjs/lucid": "22.5.0",
     "@adonisjs/redis": "11.0.0",
     "@adonisjs/session": "8.4.0",
