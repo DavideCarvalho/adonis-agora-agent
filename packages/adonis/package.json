@@ -486,7 +486,7 @@
     "@a2ui/react": "0.16.1",
     "@a2ui/web_core": "0.16.1",
     "@adonis-agora/authkit-client": "1.1.1",
-    "@adonis-agora/authz": "0.20.2",
+    "@adonis-agora/authz": "1.0.0",
     "@adonis-agora/diagnostics": "0.4.0",
     "@adonis-agora/durable": "0.60.1",
     "@adonis-agora/telescope": "0.28.0",
