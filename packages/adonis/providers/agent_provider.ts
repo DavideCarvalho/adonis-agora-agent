@@ -609,6 +609,7 @@ export default class AgentProvider {
       model,
       ...(catalog !== undefined ? { models: catalog } : {}),
       store,
+      ...(attachmentStaging !== undefined ? { attachments: attachmentStaging } : {}),
       sink,
       rolesPolicy: authorizer,
       registry,
