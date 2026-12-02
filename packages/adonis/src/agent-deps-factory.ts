@@ -16,6 +16,7 @@ import {
 import type { SkillsConfig } from './skills.js';
 import type { AgentStore } from './spi/agent-store.js';
 import type { ApprovalPolicy } from './spi/approval-policy.js';
+import type { AttachmentStagingStore } from './spi/attachment-staging.js';
 import type { HistoryWindow } from './spi/history-window.js';
 import { type ConfiguredModel, type ModelCatalog, resolveTurnModel } from './spi/model-catalog.js';
 import type { ModelProvider } from './spi/model-provider.js';
@@ -172,6 +173,8 @@ export interface AgentDepsFactoryConfig {
    */
   models?: ModelCatalog;
   store: AgentStore;
+  /** Shared attachment store, so a turn can re-mint the url of an attachment from an old message. */
+  attachments?: AttachmentStagingStore;
   sink: TokenStreamSink;
   rolesPolicy: RolesPolicy;
   registry: ToolRegistry;
@@ -370,6 +373,9 @@ export class AgentDepsFactory {
         : {}),
       model: this.config.model,
       store: this.config.store,
+      ...(this.config.attachments !== undefined
+        ? { attachments: this.config.attachments }
+        : {}),
       sink: this.config.sink,
       rolesPolicy: this.config.rolesPolicy,
       registry: this.config.registry,

@@ -14,6 +14,7 @@ import { resolveActionProposalApproval } from './action-proposal-approval.js';
 import { prepareActionProposal } from './action-proposal-preparation.js';
 import { type ActionApprovalMode, actionProposalReceipt } from './action-proposal-receipt.js';
 import { danglingToolCallIds, settleDanglingToolCalls } from './dangling-tool-calls.js';
+import type { AttachmentStagingStore } from './spi/attachment-staging.js';
 import {
   type DetachedDelegationReceipt,
   detachedDelivered,
@@ -182,6 +183,8 @@ export interface AgentLoopDeps<TOutput = unknown> {
   onPresentationError?: PresentationErrorHandler;
   model: ModelProvider;
   store: AgentStore;
+  /** Re-mints the url of attachments recorded in old messages, inside `load:thread`. */
+  attachments?: AttachmentStagingStore;
   registry: ToolRegistry;
   rolesPolicy: RolesPolicy;
   /**
@@ -1099,6 +1102,39 @@ function modelViewOf(
 }
 
 /**
+ * Re-mint the url of an attachment recorded in an old message. The store keeps the url minted at
+ * upload time, and a short-lived signed link is dead by the next turn — the provider then fails to
+ * download it and the whole turn is lost. Asking the host store again inside `load:thread` journals
+ * the fresh url with the checkpoint, so a replay reads it back without a second lookup. A store that
+ * refuses an attachment, or throws, leaves the recorded one as it was: the turn still runs.
+ */
+async function reMintAttachments(
+  deps: AgentLoopDeps,
+  actor: Actor,
+  messages: ModelMessage[],
+): Promise<ModelMessage[]> {
+  const staging = deps.attachments;
+  if (staging === undefined || !messages.some((m) => (m.attachments?.length ?? 0) > 0)) {
+    return messages;
+  }
+  return Promise.all(
+    messages.map(async (message) => {
+      if (message.attachments === undefined || message.attachments.length === 0) return message;
+      const attachments = await Promise.all(
+        message.attachments.map(async (attachment) => {
+          try {
+            return (await staging.resolve({ mediaId: attachment.mediaId, actor })) ?? attachment;
+          } catch {
+            return attachment;
+          }
+        }),
+      );
+      return { ...message, attachments };
+    }),
+  );
+}
+
+/**
  * How many of the thread's newest rows to ask for — the window's own row ceiling, or nothing at all,
  * which asks for the transcript.
  *
@@ -1150,7 +1186,11 @@ async function readThreadForTurn(
     return page === null
       ? { messages: [], title: null, hasAssistantMessage: false }
       : {
-          messages: await settleHistory(deps, page.messages.map(toModel)),
+          messages: await reMintAttachments(
+            deps,
+            input.actor,
+            await settleHistory(deps, page.messages.map(toModel))
+          ),
           title: page.title,
           hasAssistantMessage: page.hasAssistantMessage,
         };
@@ -1162,7 +1202,11 @@ async function readThreadForTurn(
       ? stored
       : stored.slice(Math.max(0, stored.length - Math.max(0, messageLimit)));
   return {
-    messages: await settleHistory(deps, window.map(toModel)),
+    messages: await reMintAttachments(
+      deps,
+      input.actor,
+      await settleHistory(deps, window.map(toModel))
+    ),
     title: thread?.title ?? null,
     hasAssistantMessage: stored.some((message) => message.role === 'assistant'),
   };

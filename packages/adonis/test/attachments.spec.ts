@@ -34,7 +34,10 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, tries = 200)
   throw new Error('waitFor: condition never became true');
 }
 
-function buildInline(script: FakeScript) {
+function buildInline(
+  script: FakeScript,
+  staging: InMemoryAttachmentStagingStore = new InMemoryAttachmentStagingStore(),
+) {
   const store = new InMemoryAgentStore();
   const sink = new InMemoryTokenStreamSink();
   const registry = new ToolRegistry();
@@ -42,13 +45,13 @@ function buildInline(script: FakeScript) {
   const factory = new AgentDepsFactory({
     model: new FakeModelProvider(script),
     store,
+    attachments: staging,
     sink,
     rolesPolicy: new DefaultToolAuthorizer(),
     registry,
     agents,
   });
   const runner = new InlineAgentRunner(factory, store);
-  const staging = new InMemoryAttachmentStagingStore();
   const service = new AgentService(runner, store, factory, { attachments: staging });
   return { service, store, sink, registry, staging };
 }
@@ -58,9 +61,11 @@ function buildDurable(script: FakeScript) {
   const sink = new InMemoryTokenStreamSink();
   const registry = new ToolRegistry();
   const agents = new AgentRegistry();
+  const staging = new InMemoryAttachmentStagingStore();
   const factory = new AgentDepsFactory({
     model: new FakeModelProvider(script),
     store,
+    attachments: staging,
     sink,
     rolesPolicy: new DefaultToolAuthorizer(),
     registry,
@@ -70,7 +75,6 @@ function buildDurable(script: FakeScript) {
   setDurableAgentContext({ factory, store });
   registerAgentWorkflow(engine);
   const runner = new DurableAgentRunner(engine);
-  const staging = new InMemoryAttachmentStagingStore();
   const service = new AgentService(runner, store, factory, { attachments: staging });
   return { service, store, sink, registry, engine, staging };
 }
@@ -161,6 +165,54 @@ describe('multimodal messages (inline)', () => {
     const thread = await g.store.getThread((await g.store.listThreads('u1'))[0]?.id ?? '');
     const storedUser = thread?.messages.find((m) => m.role === 'user');
     expect(storedUser?.attachments).toEqual([image, doc]);
+  });
+
+  it('re-mints an old attachment url on the next turn', async () => {
+    class VersionedStaging extends InMemoryAttachmentStagingStore {
+      private version = 0;
+      override async resolve(input: Parameters<InMemoryAttachmentStagingStore['resolve']>[0]) {
+        const base = await super.resolve(input);
+        if (base === null) return null;
+        this.version += 1;
+        return { ...base, url: `${base.url}#v${this.version}` };
+      }
+    }
+
+    let seen: ModelMessage[] = [];
+    const script: FakeScript = (args) => {
+      seen = args.messages;
+      return { text: 'ok' };
+    };
+    const staging = new VersionedStaging();
+    const g = buildInline(script, staging);
+    const image = await staging.stage({
+      data: Buffer.from('PNGDATA'),
+      filename: 'pic.png',
+      contentType: 'image/png',
+      sizeBytes: 7,
+      actor,
+    });
+
+    const first = await g.service.chat({
+      actor,
+      message: 'with picture',
+      attachments: [{ mediaId: image.mediaId }],
+    });
+    await collectStream(g.service, first.runId);
+    const thread = await g.store.getThread((await g.store.listThreads('u1'))[0]?.id ?? '');
+    const storedUrl = thread?.messages.find((m) => m.role === 'user')?.attachments?.[0]?.url;
+
+    const second = await g.service.chat({
+      actor,
+      threadId: first.threadId,
+      message: 'and now?',
+    });
+    await collectStream(g.service, second.runId);
+    const historyWithAttachment = seen
+      .filter((m) => m.role === 'user' && (m.attachments?.length ?? 0) > 0)
+      .pop();
+    expect(historyWithAttachment?.attachments?.[0]?.url).toMatch(/#v\d+$/);
+    expect(historyWithAttachment?.attachments?.[0]?.url).not.toBe(storedUrl);
   });
 
   it('leaves a text-only message with no attachments field (back-compatible)', async () => {

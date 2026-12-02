@@ -6,6 +6,7 @@ import type { ResolveToolUiCatalog, ToolUiChannelGuide } from './negotiated-tool
 import type { SkillsConfig } from './skills.js';
 import type { AgentStore } from './spi/agent-store.js';
 import type { ApprovalPolicy } from './spi/approval-policy.js';
+import type { AttachmentStagingStore } from './spi/attachment-staging.js';
 import type { HistoryWindow } from './spi/history-window.js';
 import type { ModelProvider } from './spi/model-provider.js';
 import type { AgentPricingStore } from './spi/pricing-store.js';
@@ -29,6 +30,11 @@ export interface AgentDeps {
   onPresentationError?: PresentationErrorHandler;
   model: ModelProvider;
   store: AgentStore;
+  /**
+   * Where attachments live. Used inside `load:thread` to re-mint the url of an attachment recorded
+   * in an old message: a short-lived signed link would otherwise be dead by the next turn.
+   */
+  attachments?: AttachmentStagingStore;
   registry: ToolRegistry;
   rolesPolicy: RolesPolicy;
   /** Who approves an `action` call, and for how long. Undefined → the requester, no expiry. */
