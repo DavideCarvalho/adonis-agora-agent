@@ -170,8 +170,8 @@ import {
 import type { McpToolImporter } from '../src/mcp-client/index.js';
 import {
   createGovernanceMemoryHandlers,
-  InlineMemoryDispatcher,
   InMemoryMemoryStore,
+  InProcessMemoryDispatcher,
   LucidMemoryStore,
   MemoryService,
   type MemoryStore,
@@ -1494,23 +1494,22 @@ export default class AgentProvider {
       },
     });
 
-    // Pluggable background job dispatcher:
-    // - 'sync': no dispatcher (runs inline synchronously)
-    // - 'inline': in-process debounced timers (zero external peer dependencies)
-    // - 'durable' (or auto when `config.durable === true` and `opts.durable !== false`): @adonis-agora/durable
-    // - custom MemoryJobDispatcher or factory function (BullMQ, @adonisjs/queue, pg-boss, SQS, etc.)
-    const setting = opts.dispatcher;
+    // Pluggable background job dispatcher (mirrors `@adonis-agora/payments` & `@adonis-agora/flags`):
+    // - `'auto'` (default): `@adonis-agora/durable` when its provider is registered, else `'in-process'`
+    // - `'durable'`: requires `@adonis-agora/durable` (throws at boot if missing)
+    // - `'in-process'`: in-process debounced timers (zero external peer dependencies)
+    // - `'sync'`: runs inline synchronously (no background dispatcher)
+    // - custom `MemoryJobDispatcher` or factory (BullMQ, `@adonisjs/queue`, pg-boss, SQS, etc.)
+    const setting = opts.dispatcher ?? 'auto';
     if (setting === 'sync') {
       // leave dispatcher undefined
+    } else if (setting === 'in-process') {
+      memoryService.setDispatcher(new InProcessMemoryDispatcher(memoryService));
     } else if (typeof setting === 'function') {
       memoryService.setDispatcher(await setting(memoryService));
-    } else if (setting && typeof setting === 'object') {
+    } else if (typeof setting === 'object') {
       memoryService.setDispatcher(setting);
-    } else if (
-      setting === 'durable' ||
-      (setting === undefined &&
-        (opts.durable === true || (opts.durable !== false && config.durable === true)))
-    ) {
+    } else {
       try {
         const durable = await import('@adonis-agora/durable');
         const durableEngine = await this.app.container.make(durable.WorkflowEngine);
@@ -1519,14 +1518,14 @@ export default class AgentProvider {
         );
         memoryService.setDispatcher(createDurableMemoryDispatcher(durableEngine, memoryService));
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(
-          `[@adonis-agora/agent] memoryEngine durable dispatcher could not be wired (${message}); falling back to the in-process debounced dispatcher.`,
-        );
-        memoryService.setDispatcher(new InlineMemoryDispatcher(memoryService));
+        if (setting === 'durable') {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `[@adonis-agora/agent] memoryEngine.dispatcher is set to 'durable' but @adonis-agora/durable could not be resolved (${message}). Install and register @adonis-agora/durable or set dispatcher: 'in-process' / 'auto'.`,
+          );
+        }
+        memoryService.setDispatcher(new InProcessMemoryDispatcher(memoryService));
       }
-    } else {
-      memoryService.setDispatcher(new InlineMemoryDispatcher(memoryService));
     }
 
     // Auto-register `memory__recall` and `memory__reflect` tools when any agent enables structuredMemory tools.

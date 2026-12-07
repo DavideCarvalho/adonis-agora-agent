@@ -1,4 +1,4 @@
-import { InlineMemoryDispatcher } from './dispatchers.js';
+import { InProcessMemoryDispatcher } from './dispatchers.js';
 import { InMemoryMemoryStore } from './in-memory-store.js';
 import { LucidMemoryStore } from './lucid-store.js';
 import { MemoryService } from './memory-service.js';
@@ -6,8 +6,8 @@ import type { MemoryEngineOptions, MemoryStore } from './types.js';
 
 export { type ConsolidateDeps, consolidateBank } from './consolidation.js';
 export {
-  InlineMemoryDispatcher,
-  type InlineMemoryDispatcherOptions,
+  InProcessMemoryDispatcher,
+  type InProcessMemoryDispatcherOptions,
   type MemoryDispatcherSetting,
   type MemoryJobDispatcher,
   memoryDispatchers,
@@ -63,8 +63,9 @@ export * from './types.js';
  *   memoryEngine: structuredMemory({
  *     embedder: openAiEmbeddings({ model: 'text-embedding-3-small' }),
  *     extractionModel: 'gpt-4o-mini',
- *     // Optional: 'inline' (default), 'durable', 'sync', or custom MemoryJobDispatcher (BullMQ, @adonisjs/queue, etc.)
- *     dispatcher: 'inline',
+ *     // Mirrors @adonis-agora/payments & @adonis-agora/flags:
+ *     // 'auto' (default) | 'durable' | 'in-process' | 'sync' | custom MemoryJobDispatcher
+ *     dispatcher: 'auto',
  *     autoRetain: 'debounced',
  *     debounceMs: 30_000,
  *   }),
@@ -103,8 +104,8 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     onUsage: options.onUsage,
   });
 
-  if (options.dispatcher === 'inline') {
-    service.setDispatcher(new InlineMemoryDispatcher(service));
+  if (options.dispatcher === 'in-process') {
+    service.setDispatcher(new InProcessMemoryDispatcher(service));
   } else if (options.dispatcher && typeof options.dispatcher === 'object') {
     service.setDispatcher(options.dispatcher);
   }

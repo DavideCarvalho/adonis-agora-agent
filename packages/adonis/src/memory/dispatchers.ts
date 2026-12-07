@@ -5,12 +5,14 @@ import type { ConsolidateInput, RetainInput } from './types.js';
 /**
  * Pluggable background job dispatcher for `retain` and `consolidate`.
  *
- * Implement this interface to run memory extraction and consolidation on ANY queue/scheduler
- * your app already uses (BullMQ, `@adonisjs/queue`, pg-boss, SQS, Trigger.dev, etc.), or pick
- * one of the built-in modes:
- * - `'inline'` (default when `@adonis-agora/durable` is not enabled): in-process debounced timers
- * - `'durable'` (auto when `durable: true`): `@adonis-agora/durable` workflows
- * - `'sync'`: run inline synchronously without queueing
+ * Mirrors how other Agora libraries (`@adonis-agora/payments`, `@adonis-agora/flags`) pick a
+ * background execution backend:
+ * - `'auto'` (default) — uses `@adonis-agora/durable` when its provider is registered in the app,
+ *   falling back to the in-process debounced dispatcher otherwise.
+ * - `'durable'` — requires `@adonis-agora/durable` (throws at boot if missing).
+ * - `'in-process'` — in-process debounced timers (zero external dependencies).
+ * - `'sync'` — executes synchronously inline without queueing.
+ * - custom {@link MemoryJobDispatcher} (or factory) — plug BullMQ, `@adonisjs/queue`, pg-boss, SQS, etc.
  */
 export interface MemoryJobDispatcher {
   enqueueRetain(input: RetainInput): Promise<{ runId: string }>;
@@ -21,8 +23,8 @@ export interface MemoryJobDispatcher {
   dispose?(): void;
 }
 
-export interface InlineMemoryDispatcherOptions {
-  /** Called when a background inline retain/consolidate job throws. Defaults to `console.error`. */
+export interface InProcessMemoryDispatcherOptions {
+  /** Called when a background in-process retain/consolidate job throws. Defaults to `console.error`. */
   onError?: (error: unknown, context: { op: 'retain' | 'consolidate'; bankId: string }) => void;
 }
 
@@ -37,7 +39,7 @@ interface PendingRetainEntry {
  * When a growing conversation calls `retain` repeatedly within `debounceMs`, only the latest
  * snapshot runs once the window settles.
  */
-export class InlineMemoryDispatcher implements MemoryJobDispatcher {
+export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
   readonly #service: MemoryService;
   readonly #onError: (
     error: unknown,
@@ -46,13 +48,13 @@ export class InlineMemoryDispatcher implements MemoryJobDispatcher {
   readonly #pending = new Map<string, PendingRetainEntry>();
   readonly #inflight = new Set<Promise<void>>();
 
-  constructor(service: MemoryService, options: InlineMemoryDispatcherOptions = {}) {
+  constructor(service: MemoryService, options: InProcessMemoryDispatcherOptions = {}) {
     this.#service = service;
     this.#onError =
       options.onError ??
       ((error, ctx) => {
         console.error(
-          `[@adonis-agora/agent] inline memory ${ctx.op} failed for bank "${ctx.bankId}":`,
+          `[@adonis-agora/agent] in-process memory ${ctx.op} failed for bank "${ctx.bankId}":`,
           error,
         );
       });
@@ -159,8 +161,9 @@ export class InlineMemoryDispatcher implements MemoryJobDispatcher {
 }
 
 export type MemoryDispatcherSetting =
-  | 'inline'
+  | 'auto'
   | 'durable'
+  | 'in-process'
   | 'sync'
   | MemoryJobDispatcher
   | ((service: MemoryService) => MemoryJobDispatcher | Promise<MemoryJobDispatcher>);
@@ -170,9 +173,14 @@ export type MemoryDispatcherSetting =
  * `retain` and `consolidate` jobs run in `config/agent.ts`.
  */
 export const memoryDispatchers = {
+  /** Auto-detect `@adonis-agora/durable`, falling back to `'in-process'` when absent. */
+  auto(): 'auto' {
+    return 'auto';
+  },
+
   /** In-process debounced timers (zero external dependencies; works with any setup). */
-  inline(options?: InlineMemoryDispatcherOptions): MemoryDispatcherSetting {
-    return (service) => new InlineMemoryDispatcher(service, options);
+  inProcess(options?: InProcessMemoryDispatcherOptions): MemoryDispatcherSetting {
+    return (service) => new InProcessMemoryDispatcher(service, options);
   },
 
   /** Run extraction and consolidation synchronously inline (no background queue). */

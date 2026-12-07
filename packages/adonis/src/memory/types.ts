@@ -431,18 +431,14 @@ export interface MemoryEngineOptions {
   /** Optional cross-encoder / HTTP reranker (e.g. `HttpReranker`) for `mid`/`high` recall budgets. */
   reranker?: Reranker;
   /**
-   * How async `retain` / `consolidate` jobs are dispatched:
-   * - `'inline'` (default when `@adonis-agora/durable` is not active): in-process debounced timers
-   * - `'durable'` (auto when `durable: true` is active): `@adonis-agora/durable` workflows
+   * How async `retain` / `consolidate` jobs are dispatched (mirrors `@adonis-agora/payments` & `@adonis-agora/flags`):
+   * - `'auto'` (default): uses `@adonis-agora/durable` when its provider is registered, else `'in-process'`
+   * - `'durable'`: requires `@adonis-agora/durable` (throws at boot if missing)
+   * - `'in-process'`: in-process debounced timers (zero external dependencies)
    * - `'sync'`: execute inline without background queueing
    * - custom `MemoryJobDispatcher` (or factory) for BullMQ, `@adonisjs/queue`, pg-boss, SQS, etc.
    */
   dispatcher?: import('./dispatchers.js').MemoryDispatcherSetting;
-  /**
-   * Shorthand to opt into/out of `@adonis-agora/durable` workflows when `dispatcher` is not set.
-   * Defaults to `true` only when the agent itself runs with `durable: true`, else `'inline'`.
-   */
-  durable?: boolean;
   /** Default auto-retain mode for agents that opt into structured memory (default `'debounced'`). */
   autoRetain?: AutoRetainMode;
   /** Default debounce window in ms for conversation `retain` by `documentId` (default `30_000`). */

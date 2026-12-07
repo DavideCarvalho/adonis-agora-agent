@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createGovernanceMemoryHandlers,
   createMemoryService,
-  InlineMemoryDispatcher,
   InMemoryMemoryStore,
+  InProcessMemoryDispatcher,
   type MemoryJobDispatcher,
   MemoryScopeError,
   MemoryService,
@@ -430,20 +430,20 @@ describe('structured memory engine (Hindsight-style)', () => {
     expect(reflection.citations.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('supports configurable dispatchers: inline debounced coalescing AND custom queue dispatcher (no durable required)', async () => {
-    // 1. InlineMemoryDispatcher coalesces rapid updates for the same documentId
-    const inlineService = createMemoryService({ store: 'memory' });
-    const inlineDispatcher = new InlineMemoryDispatcher(inlineService);
-    inlineService.setDispatcher(inlineDispatcher);
+  it('supports configurable dispatchers: in-process debounced coalescing AND custom queue dispatcher (no durable required)', async () => {
+    // 1. InProcessMemoryDispatcher coalesces rapid updates for the same documentId
+    const inProcessService = createMemoryService({ store: 'memory' });
+    const inProcessDispatcher = new InProcessMemoryDispatcher(inProcessService);
+    inProcessService.setDispatcher(inProcessDispatcher);
 
-    const r1 = await inlineService.retain({
+    const r1 = await inProcessService.retain({
       bankId: 'bank:debounce',
       documentId: 'thread:42',
       content: 'Primeira versao da conversa sobre banco de dados.',
       debounceMs: 10_000,
       consolidate: false,
     });
-    const r2 = await inlineService.retain({
+    const r2 = await inProcessService.retain({
       bankId: 'bank:debounce',
       documentId: 'thread:42',
       content: 'Segunda versao atualizada com decisao final de PostgreSQL.',
@@ -453,10 +453,10 @@ describe('structured memory engine (Hindsight-style)', () => {
 
     expect(r1.queued).toBe(true);
     expect(r2.queued).toBe(true);
-    expect(inlineDispatcher.pendingCount).toBe(1); // coalesced into ONE pending timer!
+    expect(inProcessDispatcher.pendingCount).toBe(1); // coalesced into ONE pending timer!
 
-    await inlineDispatcher.flush();
-    const units = await inlineService.listUnits({ bankId: 'bank:debounce' });
+    await inProcessDispatcher.flush();
+    const units = await inProcessService.listUnits({ bankId: 'bank:debounce' });
     expect(units.total).toBe(1);
     expect(units.items[0]?.content).toContain('PostgreSQL');
 
