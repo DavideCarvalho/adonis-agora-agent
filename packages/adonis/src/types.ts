@@ -545,6 +545,53 @@ export interface DelegateEdge {
  * {@link AgentDefinition.delegatesTo}, which the factory turns into `ask_<target>` tools. Model,
  * store, sink and governance are shared from the module config unless overridden here.
  */
+/** Per-agent opt-in for Hindsight-style structured memory (`memoryEngine`). */
+export interface AgentStructuredMemoryConfig {
+  /**
+   * Resolves the bank and scope tags for a turn or memory tool call.
+   * Return `null` to skip structured memory for this turn (fail-closed).
+   */
+  resolveBank: (ctx: {
+    actor: Actor;
+    threadId: string;
+    agentName?: string;
+    pageContext?: PageContext;
+  }) =>
+    | {
+        bankId: string;
+        tenantId?: string | null;
+        scopeTags?: string[];
+        scopeFilter?: import('./memory/types.js').RecallScopeFilter;
+      }
+    | null
+    | Promise<{
+        bankId: string;
+        tenantId?: string | null;
+        scopeTags?: string[];
+        scopeFilter?: import('./memory/types.js').RecallScopeFilter;
+      } | null>;
+  /** Auto-recall relevant memories into the system prompt before each turn (default `true`). */
+  autoRecall?:
+    | boolean
+    | {
+        budget?: import('./memory/types.js').MemoryBudget;
+        limit?: number;
+        maxTokens?: number;
+        kinds?: readonly import('./memory/types.js').RecallableNetwork[];
+      };
+  /**
+   * Auto-retain conversation turns by `documentId = "thread:<threadId>"`:
+   * - `'debounced'` (default): coalesces growing conversations via `debounceMs`
+   * - `'after_turn'`: retains immediately after every turn
+   * - `'manual'`: never auto-retains; caller invokes `memory.retain(...)` explicitly
+   */
+  autoRetain?: import('./memory/types.js').AutoRetainMode;
+  /** Override debounce window (ms) for `'debounced'` auto-retain. */
+  debounceMs?: number;
+  /** Expose `memory__recall` and `memory__reflect` tools to this agent (default `true`). */
+  tools?: boolean | { roles?: string[]; ability?: string };
+}
+
 export interface AgentDefinition {
   name: string;
   /** One line about what the agent does, for a picker (`GET <path>/agents`). */
@@ -582,6 +629,11 @@ export interface AgentDefinition {
    * agent runs on this model too, never on the caller's. Omit → the catalog's default.
    */
   model?: string;
+  /**
+   * Structured long-term memory opt-in for this agent (Hindsight-style `retain` / `recall` /
+   * `reflect` over `config/agent.ts` `memoryEngine`). Omit → zero memory cost for this agent.
+   */
+  structuredMemory?: AgentStructuredMemoryConfig;
   maxSteps?: number;
   /**
    * How many agent→agent delegations deep a chain starting at this agent may go.

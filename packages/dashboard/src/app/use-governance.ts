@@ -5,6 +5,7 @@ import type {
   CursorPageResponse,
   GovernanceRange,
   ListRunsFilter,
+  MemoryNetworkKind,
   RunSummaryRow,
   ThreadActivityRow,
   ToolCallActivityRow,
@@ -261,6 +262,42 @@ export function usePricing() {
 export function useGenuiStats(range: GovernanceRange) {
   const client = useAgentClient();
   return useAsync(() => client.genuiStats(range), [client, rangeKey(range)]);
+}
+
+/** Structured memory banks rollup; errors with `501` when `memoryEngine` is not configured. */
+export function useMemoryBanks() {
+  const client = useAgentClient();
+  return useAsync(() => client.listMemoryBanks(), [client]);
+}
+
+export function useMemoryUnits(
+  bankId: string | null,
+  filter: { kind?: MemoryNetworkKind | ''; includeSuperseded?: boolean; q?: string } = {},
+) {
+  const client = useAgentClient();
+  return useAsync(
+    () =>
+      bankId
+        ? client.listMemoryUnits(bankId, { ...filter, limit: 100 })
+        : Promise.resolve({ bankId: '', total: 0, items: [] }),
+    [client, bankId ?? '', filter.kind ?? '', filter.includeSuperseded ? '1' : '0', filter.q ?? ''],
+  );
+}
+
+export function useMemoryEntities(bankId: string | null) {
+  const client = useAgentClient();
+  return useAsync(
+    () => (bankId ? client.listMemoryEntities(bankId) : Promise.resolve([])),
+    [client, bankId ?? ''],
+  );
+}
+
+export function useMemoryMentalModels(bankId: string | null) {
+  const client = useAgentClient();
+  return useAsync(
+    () => (bankId ? client.listMemoryMentalModels(bankId) : Promise.resolve([])),
+    [client, bankId ?? ''],
+  );
 }
 
 /**

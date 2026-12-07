@@ -16,6 +16,7 @@ import { GenuiSection } from './GenuiSection.js';
 import {
   AgentMark,
   ApprovalIcon,
+  BrainIcon,
   CalendarIcon,
   GaugeIcon,
   ShieldPulseIcon,
@@ -25,6 +26,7 @@ import {
   ToolboxIcon,
   WrenchIcon,
 } from './icons.js';
+import { MemorySection } from './MemorySection.js';
 import { OrgNotice, OrgPicker, usePageTenant } from './OrgPicker.js';
 import { Overview } from './Overview.js';
 import { PricingSection } from './PricingSection.js';
@@ -50,6 +52,7 @@ export type SectionKey =
   | 'genui'
   | 'approvals'
   | 'quota'
+  | 'memory'
   | 'toolstats'
   | 'pricing';
 
@@ -63,6 +66,7 @@ const PAGES: Record<SectionKey, { label: string; icon: ReactNode }> = {
   genui: { label: 'Generative UI', icon: <SparklesIcon /> },
   approvals: { label: 'Approvals', icon: <ApprovalIcon /> },
   quota: { label: 'Quota', icon: <GaugeIcon /> },
+  memory: { label: 'Memory', icon: <BrainIcon /> },
   toolstats: { label: 'Tools', icon: <ToolboxIcon /> },
   pricing: { label: 'Pricing', icon: <TagIcon /> },
 };
@@ -71,7 +75,7 @@ const PAGES: Record<SectionKey, { label: string; icon: ReactNode }> = {
 const SECTIONS: { section: string; keys: SectionKey[] }[] = [
   { section: 'Monitor', keys: ['overview', 'reliability'] },
   { section: 'Activity', keys: ['runs', 'threads', 'tools', 'genui'] },
-  { section: 'Governance', keys: ['approvals', 'quota'] },
+  { section: 'Governance', keys: ['approvals', 'quota', 'memory'] },
   { section: 'Config', keys: ['toolstats', 'pricing'] },
 ];
 
@@ -284,6 +288,7 @@ function Console() {
           {section === 'genui' && <GenuiSection range={range} />}
           {section === 'approvals' && <ApprovalsSection />}
           {section === 'quota' && <QuotaSection />}
+          {section === 'memory' && <MemorySection />}
           {section === 'toolstats' && <ToolsSection />}
           {section === 'pricing' && <PricingSection />}
         </div>

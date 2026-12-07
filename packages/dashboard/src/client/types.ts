@@ -451,3 +451,137 @@ export interface GenuiStats {
   /** Per turn: turn start → its first UI frame, and → the first complete UI frame. */
   latency: { firstFrame: GenuiLatency; complete: GenuiLatency };
 }
+
+// ── Structured Memory governance (`/agent/governance/memory/*`) ──────────────
+
+export type MemoryNetworkKind = 'world' | 'experience' | 'observation';
+export type RecallableNetworkKind = MemoryNetworkKind | 'mental_model';
+export type MemoryRecallBudget = 'low' | 'mid' | 'high';
+
+export interface MemoryBankDto {
+  id: string;
+  tenantId: string | null;
+  slug: string;
+  name: string;
+  kind: string;
+  mission: string | null;
+  disposition: { skepticism?: number; literalism?: number; empathy?: number } | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryBankStatsRow {
+  bank: MemoryBankDto;
+  unitCounts: {
+    total: number;
+    world: number;
+    experience: number;
+    observation: number;
+    superseded: number;
+  };
+  entityCount: number;
+  mentalModelCount: number;
+  lastObservedAt: string | null;
+}
+
+export interface MemoryUnitRow {
+  id: string;
+  bankId: string;
+  tenantId: string | null;
+  kind: MemoryNetworkKind;
+  key: string | null;
+  content: string;
+  context: string | null;
+  scopeTags: string[];
+  sourceType: string;
+  sourceId: string | null;
+  documentId: string | null;
+  actorRef: string | null;
+  occurredAt: string;
+  observedAt: string;
+  validFrom: string;
+  validUntil: string | null;
+  supersededBy: string | null;
+  confidence: number;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryUnitsPage {
+  bankId: string;
+  total: number;
+  items: MemoryUnitRow[];
+}
+
+export interface MemoryEntityRow {
+  id: string;
+  bankId: string;
+  tenantId: string | null;
+  canonicalName: string;
+  entityType: string;
+  aliases: string[];
+  summary: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  mentionCount: number;
+}
+
+export interface MemoryMentalModelRow {
+  id: string;
+  bankId: string;
+  tenantId: string | null;
+  key: string;
+  title: string;
+  content: string;
+  confidence: number;
+  sourceUnitIds: string[];
+  autoRefresh: boolean;
+  lastRefreshedAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryRecallHitRow {
+  type: 'unit' | 'mental_model';
+  id: string;
+  kind: RecallableNetworkKind;
+  content: string;
+  context: string | null;
+  occurredAt: string;
+  validUntil: string | null;
+  supersededBy: string | null;
+  confidence: number;
+  sourceType: string;
+  sourceId: string | null;
+  scopeTags: string[];
+  entities: string[];
+  scores: {
+    semantic: number;
+    lexical: number;
+    graph: number;
+    temporal: number;
+    rrf: number;
+    rerank?: number;
+  };
+}
+
+export interface MemoryRecallDebugResponse {
+  bankId: string;
+  query: string;
+  budget: MemoryRecallBudget;
+  inferredTimeRange: { from?: string; to?: string } | null;
+  matchedEntities: MemoryEntityRow[];
+  hits: MemoryRecallHitRow[];
+  totalCandidates: number;
+  truncatedByTokens: boolean;
+}
+
+export interface MemoryConsolidateResponse {
+  bankId: string;
+  queued: boolean;
+  runId?: string;
+  entitiesUpdated: number;
+  supersededCount: number;
+  mentalModelsUpdated: number;
+}

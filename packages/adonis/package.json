@@ -78,6 +78,16 @@
       "import": "./dist/src/mcp/index.js",
       "default": "./dist/src/mcp/index.js"
     },
+    "./memory": {
+      "types": "./dist/src/memory/index.d.ts",
+      "import": "./dist/src/memory/index.js",
+      "default": "./dist/src/memory/index.js"
+    },
+    "./memory/durable": {
+      "types": "./dist/src/memory/durable-workflows.d.ts",
+      "import": "./dist/src/memory/durable-workflows.js",
+      "default": "./dist/src/memory/durable-workflows.js"
+    },
     "./dev-tools": {
       "types": "./dist/src/dev-tools/index.d.ts",
       "import": "./dist/src/dev-tools/index.js",
