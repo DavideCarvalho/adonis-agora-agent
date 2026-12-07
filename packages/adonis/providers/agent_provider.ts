@@ -175,6 +175,7 @@ import {
   LucidMemoryStore,
   MemoryService,
   type MemoryStore,
+  QueueMemoryDispatcher,
 } from '../src/memory/index.js';
 import {
   createToolUiChannelGuide,
@@ -1495,21 +1496,32 @@ export default class AgentProvider {
     });
 
     // Pluggable background job dispatcher (mirrors `@adonis-agora/payments` & `@adonis-agora/flags`):
-    // - `'auto'` (default): `@adonis-agora/durable` when its provider is registered, else `'in-process'`
+    // - `'auto'` (default): `@adonis-agora/durable` → `@adonisjs/queue` → `'in-process'`
     // - `'durable'`: requires `@adonis-agora/durable` (throws at boot if missing)
+    // - `'queue'` (or `memoryDispatchers.queue(...)`): requires `@adonisjs/queue` (throws at boot if missing)
     // - `'in-process'`: in-process debounced timers (zero external peer dependencies)
     // - `'sync'`: runs inline synchronously (no background dispatcher)
-    // - custom `MemoryJobDispatcher` or factory (BullMQ, `@adonisjs/queue`, pg-boss, SQS, etc.)
+    // - custom `MemoryJobDispatcher` or factory (BullMQ, pg-boss, SQS, etc.)
     const setting = opts.dispatcher ?? 'auto';
     if (setting === 'sync') {
       // leave dispatcher undefined
     } else if (setting === 'in-process') {
       memoryService.setDispatcher(new InProcessMemoryDispatcher(memoryService));
+    } else if (setting === 'queue') {
+      if (!this.app.container.hasBinding('queue.manager' as never)) {
+        throw new Error(
+          '[@adonis-agora/agent] memoryEngine.dispatcher is set to "queue" but @adonisjs/queue is not configured (node ace add @adonisjs/queue).',
+        );
+      }
+      const queueDispatcher = new QueueMemoryDispatcher(memoryService);
+      await queueDispatcher.setup();
+      memoryService.setDispatcher(queueDispatcher);
     } else if (typeof setting === 'function') {
-      memoryService.setDispatcher(await setting(memoryService));
+      memoryService.setDispatcher(await setting(memoryService, { app: this.app as never }));
     } else if (typeof setting === 'object') {
       memoryService.setDispatcher(setting);
     } else {
+      let wired = false;
       try {
         const durable = await import('@adonis-agora/durable');
         const durableEngine = await this.app.container.make(durable.WorkflowEngine);
@@ -1517,13 +1529,28 @@ export default class AgentProvider {
           '../src/memory/durable-workflows.js'
         );
         memoryService.setDispatcher(createDurableMemoryDispatcher(durableEngine, memoryService));
+        wired = true;
       } catch (error) {
         if (setting === 'durable') {
           const message = error instanceof Error ? error.message : String(error);
           throw new Error(
-            `[@adonis-agora/agent] memoryEngine.dispatcher is set to 'durable' but @adonis-agora/durable could not be resolved (${message}). Install and register @adonis-agora/durable or set dispatcher: 'in-process' / 'auto'.`,
+            `[@adonis-agora/agent] memoryEngine.dispatcher is set to 'durable' but @adonis-agora/durable could not be resolved (${message}). Install and register @adonis-agora/durable or set dispatcher: 'queue' / 'in-process' / 'auto'.`,
           );
         }
+      }
+
+      if (!wired && this.app.container.hasBinding('queue.manager' as never)) {
+        try {
+          const queueDispatcher = new QueueMemoryDispatcher(memoryService);
+          await queueDispatcher.setup();
+          memoryService.setDispatcher(queueDispatcher);
+          wired = true;
+        } catch {
+          // `@adonisjs/queue` peer unavailable — fall through to in-process.
+        }
+      }
+
+      if (!wired) {
         memoryService.setDispatcher(new InProcessMemoryDispatcher(memoryService));
       }
     }

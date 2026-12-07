@@ -432,11 +432,12 @@ export interface MemoryEngineOptions {
   reranker?: Reranker;
   /**
    * How async `retain` / `consolidate` jobs are dispatched (mirrors `@adonis-agora/payments` & `@adonis-agora/flags`):
-   * - `'auto'` (default): uses `@adonis-agora/durable` when its provider is registered, else `'in-process'`
+   * - `'auto'` (default): `@adonis-agora/durable` → `@adonisjs/queue` → `'in-process'`
    * - `'durable'`: requires `@adonis-agora/durable` (throws at boot if missing)
+   * - `'queue'` (or `memoryDispatchers.queue({ queue, adapter, maxRetries, backoff })`): requires `@adonisjs/queue`
    * - `'in-process'`: in-process debounced timers (zero external dependencies)
    * - `'sync'`: execute inline without background queueing
-   * - custom `MemoryJobDispatcher` (or factory) for BullMQ, `@adonisjs/queue`, pg-boss, SQS, etc.
+   * - custom `MemoryJobDispatcher` (or factory) for BullMQ, pg-boss, SQS, etc.
    */
   dispatcher?: import('./dispatchers.js').MemoryDispatcherSetting;
   /** Default auto-retain mode for agents that opt into structured memory (default `'debounced'`). */

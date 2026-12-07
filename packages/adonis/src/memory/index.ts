@@ -8,6 +8,7 @@ export { type ConsolidateDeps, consolidateBank } from './consolidation.js';
 export {
   InProcessMemoryDispatcher,
   type InProcessMemoryDispatcherOptions,
+  type MemoryDispatcherContext,
   type MemoryDispatcherSetting,
   type MemoryJobDispatcher,
   memoryDispatchers,
@@ -37,6 +38,11 @@ export {
   type MemoryToolEntry,
   type MemoryToolScope,
 } from './memory-service.js';
+export {
+  type AdonisQueueModuleLike,
+  QueueMemoryDispatcher,
+  type QueueMemoryDispatcherOptions,
+} from './queue-dispatcher.js';
 export {
   estimateTokens,
   type HybridRecallDeps,

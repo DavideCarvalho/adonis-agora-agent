@@ -429,7 +429,7 @@ export interface AgentConfig {
    * Hindsight-style structured memory engine (`@adonis-agora/agent/memory`):
    * atomic `world`/`experience`/`observation` units, entity graph, bitemporal supersession,
    * 4-way hybrid RRF `recall`, `reflect`, and background `consolidate` with pluggable
-   * `embedder` and `dispatcher` (`'auto'` | `'durable'` | `'in-process'` | `'sync'` | custom).
+   * `embedder` and `dispatcher` (`'auto'` | `'durable'` | `'queue'` | `'in-process'` | `'sync'` | custom).
    * Use `structuredMemory({ ... })` from `@adonis-agora/agent/memory`.
    */
   memoryEngine?: MemoryEngineOptions | (() => MemoryEngineOptions | Promise<MemoryEngineOptions>);

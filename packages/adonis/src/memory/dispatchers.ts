@@ -1,6 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import type { MemoryService } from './memory-service.js';
+import { QueueMemoryDispatcher, type QueueMemoryDispatcherOptions } from './queue-dispatcher.js';
 import type { ConsolidateInput, RetainInput } from './types.js';
+
+/** Runtime context passed to a custom or built-in dispatcher factory inside `AgentProvider`. */
+export interface MemoryDispatcherContext {
+  app?: {
+    container: {
+      hasBinding(binding: never): boolean;
+      make(binding: never): Promise<unknown>;
+    };
+  };
+}
 
 /**
  * Pluggable background job dispatcher for `retain` and `consolidate`.
@@ -163,17 +174,21 @@ export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
 export type MemoryDispatcherSetting =
   | 'auto'
   | 'durable'
+  | 'queue'
   | 'in-process'
   | 'sync'
   | MemoryJobDispatcher
-  | ((service: MemoryService) => MemoryJobDispatcher | Promise<MemoryJobDispatcher>);
+  | ((
+      service: MemoryService,
+      context?: MemoryDispatcherContext,
+    ) => MemoryJobDispatcher | Promise<MemoryJobDispatcher>);
 
 /**
  * Idiomatic factories matching `stores.*` / `retrievers.*` for configuring how background
  * `retain` and `consolidate` jobs run in `config/agent.ts`.
  */
 export const memoryDispatchers = {
-  /** Auto-detect `@adonis-agora/durable`, falling back to `'in-process'` when absent. */
+  /** Auto-detect `@adonis-agora/durable` → `@adonisjs/queue` → `'in-process'`. */
   auto(): 'auto' {
     return 'auto';
   },
@@ -181,6 +196,23 @@ export const memoryDispatchers = {
   /** In-process debounced timers (zero external dependencies; works with any setup). */
   inProcess(options?: InProcessMemoryDispatcherOptions): MemoryDispatcherSetting {
     return (service) => new InProcessMemoryDispatcher(service, options);
+  },
+
+  /**
+   * Run memory extraction & consolidation as `@adonisjs/queue` jobs (`node ace queue:work`),
+   * with native delay + debounce deduplication and per-job retries/backoff.
+   */
+  queue(options?: QueueMemoryDispatcherOptions): MemoryDispatcherSetting {
+    return async (service, context) => {
+      if (context?.app && !context.app.container.hasBinding('queue.manager' as never)) {
+        throw new Error(
+          '[@adonis-agora/agent] memoryEngine dispatcher "queue" needs @adonisjs/queue configured (node ace add @adonisjs/queue).',
+        );
+      }
+      const dispatcher = new QueueMemoryDispatcher(service, options);
+      await dispatcher.setup();
+      return dispatcher;
+    };
   },
 
   /** Run extraction and consolidation synchronously inline (no background queue). */
@@ -202,7 +234,7 @@ export const memoryDispatchers = {
     };
   },
 
-  /** Plug any external queue/scheduler (BullMQ, `@adonisjs/queue`, pg-boss, SQS, Trigger.dev). */
+  /** Plug any external queue/scheduler (BullMQ, pg-boss, SQS, Trigger.dev, etc.). */
   custom(dispatcher: MemoryJobDispatcher): MemoryJobDispatcher {
     return dispatcher;
   },
