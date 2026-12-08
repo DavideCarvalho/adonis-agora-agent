@@ -1,5 +1,11 @@
 import { openAiEmbeddings } from '../rag/openai-embeddings.js';
 import type { EmbeddingProvider } from '../spi/embedding-provider.js';
+import {
+  driveModelCache,
+  type LocalModelCacheOptions,
+  type ModelCacheDisk,
+  type TransformersCustomCache,
+} from './model-cache.js';
 
 /**
  * Who turns memories into vectors — the memory engine owns this, the way Hindsight does: add
@@ -45,8 +51,15 @@ export interface RemoteEmbeddingsOptions {
 export interface LocalEmbeddingsOptions {
   /** Hugging Face model id with ONNX weights. Default `Xenova/multilingual-e5-small`. */
   model?: string;
-  /** Where downloaded models are cached (transformers.js `env.cacheDir`). */
+  /** Where downloaded models are cached (transformers.js `env.cacheDir`). Shorthand for `cache.dir`. */
   cacheDir?: string;
+  /**
+   * Keep the model across deploys on an AdonisJS Drive disk (S3, GCS…):
+   * `{ disk: 's3', prefix: 'agent-models' }`. Downloaded once from Hugging Face, then pulled
+   * from the disk into a local folder (`dir`, default the OS temp dir) on each new container.
+   * A disk name needs `@adonisjs/drive`; any flydrive `Disk`-like object works too.
+   */
+  cache?: LocalModelCacheOptions;
   /** Weight precision (`'fp32'`, `'fp16'`, `'q8'`…). Default `'q8'` — ~4× smaller, near-equal quality. */
   dtype?: string;
   /**
@@ -88,7 +101,11 @@ interface TransformersModuleLike {
       tolist(): number[][];
     }>
   >;
-  env?: { cacheDir?: string };
+  env?: {
+    cacheDir?: string | null;
+    useCustomCache?: boolean;
+    customCache?: TransformersCustomCache | null;
+  };
 }
 
 type TransformersLoader = () => Promise<TransformersModuleLike>;
@@ -135,7 +152,25 @@ export function localEmbeddings(
           }`,
         );
       }
-      if (options.cacheDir && transformers.env) transformers.env.cacheDir = options.cacheDir;
+      const dir = options.cache?.dir ?? options.cacheDir;
+      const disk = options.cache?.disk;
+      if (disk !== undefined && typeof disk === 'string') {
+        throw new MemoryEmbeddingsConfigError(
+          `cache.disk '${disk}' is a Drive disk name: resolve it with resolveMemoryEmbeddings (which reads @adonisjs/drive) or pass the Disk itself.`,
+        );
+      }
+      if (transformers.env) {
+        if (disk !== undefined) {
+          transformers.env.useCustomCache = true;
+          transformers.env.customCache = driveModelCache({
+            disk,
+            dir,
+            prefix: options.cache?.prefix,
+          });
+        } else if (dir) {
+          transformers.env.cacheDir = dir;
+        }
+      }
       return transformers.pipeline('feature-extraction', model, { dtype: options.dtype ?? 'q8' });
     })();
     // A failed load (no network, bad model id) must not poison every later call.
@@ -206,28 +241,36 @@ function modelOf(embedder: EmbeddingProvider): string {
   return typeof name === 'string' && name.length > 0 ? `custom:${name}` : 'custom';
 }
 
+export interface ResolveMemoryEmbeddingsDeps {
+  env?: Record<string, string | undefined>;
+  loader?: TransformersLoader;
+  /** Turns a Drive disk name (`cache.disk: 's3'`) into the disk. Wired to `@adonisjs/drive` by the provider. */
+  resolveDisk?: (name: string) => Promise<ModelCacheDisk>;
+}
+
 /**
  * Turns the `embeddings` setting into an embedder + model id. `null` means embeddings are off
  * (`false`). Throws {@link MemoryEmbeddingsConfigError} when the setting cannot be honored, at boot.
  */
 export async function resolveMemoryEmbeddings(
   setting: MemoryEmbeddingsSetting = 'auto',
-  env: Record<string, string | undefined> = process.env,
-  loader: TransformersLoader = loadTransformers,
+  deps: ResolveMemoryEmbeddingsDeps = {},
 ): Promise<ResolvedMemoryEmbeddings | null> {
+  const env = deps.env ?? process.env;
+  const loader = deps.loader ?? loadTransformers;
   if (setting === false) return null;
 
   if (setting === 'auto') {
     if (await hasLocalEmbeddingRuntime(loader)) {
-      return resolveMemoryEmbeddings('local', env, loader);
+      return resolveMemoryEmbeddings('local', deps);
     }
-    if (env.OPENAI_API_KEY) return resolveMemoryEmbeddings('openai', env, loader);
+    if (env.OPENAI_API_KEY) return resolveMemoryEmbeddings('openai', deps);
     throw new MemoryEmbeddingsConfigError(
       "no embedder available for 'auto'. Install @huggingface/transformers for local embeddings (no API key), set OPENAI_API_KEY, choose a provider ('openai' | 'openrouter' | { provider: 'tei', url }), pass your own EmbeddingProvider, or set `embeddings: false` to recall without semantic search.",
     );
   }
 
-  if (setting === 'local') return resolveMemoryEmbeddings({ provider: 'local' }, env, loader);
+  if (setting === 'local') return resolveMemoryEmbeddings({ provider: 'local' }, deps);
   if (setting === 'openai' || setting === 'openrouter') return remote(setting, {}, env);
 
   if (typeof setting === 'function') {
@@ -243,7 +286,16 @@ export async function resolveMemoryEmbeddings(
             "'local' needs @huggingface/transformers (pnpm add @huggingface/transformers).",
           );
         }
-        const embedder = localEmbeddings(setting, loader);
+        let cache = setting.cache;
+        if (typeof cache?.disk === 'string') {
+          if (!deps.resolveDisk) {
+            throw new MemoryEmbeddingsConfigError(
+              `cache.disk '${cache.disk}' needs @adonisjs/drive (node ace add @adonisjs/drive), or pass the Disk itself.`,
+            );
+          }
+          cache = { ...cache, disk: await deps.resolveDisk(cache.disk) };
+        }
+        const embedder = localEmbeddings({ ...setting, ...(cache ? { cache } : {}) }, loader);
         return { embedder, model: `local:${embedder.model}` };
       }
       case 'openai':

@@ -28,7 +28,7 @@ const missing = async () => {
 describe('memory embeddings — the engine embeds on its own', () => {
   it("'auto' picks the local ONNX model when @huggingface/transformers is installed", async () => {
     const { loader, calls } = fakeTransformers();
-    const resolved = await resolveMemoryEmbeddings('auto', {}, loader);
+    const resolved = await resolveMemoryEmbeddings('auto', { env: {}, loader: loader });
     expect(resolved?.model).toBe('local:Xenova/multilingual-e5-small');
 
     const vectors = await resolved?.embedder.embed(['a tese', 'b']);
@@ -42,52 +42,63 @@ describe('memory embeddings — the engine embeds on its own', () => {
   });
 
   it("'auto' falls back to OpenAI with OPENAI_API_KEY, and fails loudly with neither", async () => {
-    const openai = await resolveMemoryEmbeddings('auto', { OPENAI_API_KEY: 'sk-x' }, missing);
+    const openai = await resolveMemoryEmbeddings('auto', {
+      env: { OPENAI_API_KEY: 'sk-x' },
+      loader: missing,
+    });
     expect(openai?.model).toBe('openai:text-embedding-3-small');
 
-    await expect(resolveMemoryEmbeddings('auto', {}, missing)).rejects.toBeInstanceOf(
-      MemoryEmbeddingsConfigError,
-    );
+    await expect(
+      resolveMemoryEmbeddings('auto', { env: {}, loader: missing }),
+    ).rejects.toBeInstanceOf(MemoryEmbeddingsConfigError);
   });
 
   it('`false` turns semantic recall off; remote providers need their key', async () => {
-    expect(await resolveMemoryEmbeddings(false, {}, missing)).toBeNull();
-    await expect(resolveMemoryEmbeddings('openrouter', {}, missing)).rejects.toThrow(
-      /OPENROUTER_API_KEY/,
-    );
-    const openrouter = await resolveMemoryEmbeddings(
-      'openrouter',
-      { OPENROUTER_API_KEY: 'k' },
-      missing,
-    );
+    expect(await resolveMemoryEmbeddings(false, { env: {}, loader: missing })).toBeNull();
+    await expect(
+      resolveMemoryEmbeddings('openrouter', { env: {}, loader: missing }),
+    ).rejects.toThrow(/OPENROUTER_API_KEY/);
+    const openrouter = await resolveMemoryEmbeddings('openrouter', {
+      env: { OPENROUTER_API_KEY: 'k' },
+      loader: missing,
+    });
     expect(openrouter?.model).toBe('openrouter:openai/text-embedding-3-small');
   });
 
   it('dimensions are part of the model id (two widths are two vector spaces)', async () => {
     const resolved = await resolveMemoryEmbeddings(
       { provider: 'openai', apiKey: 'k', dimensions: 512 },
-      {},
-      missing,
+      { loader: missing },
     );
     expect(resolved?.model).toBe('openai:text-embedding-3-small@512');
   });
 
   it("'local' without the runtime says how to install it", async () => {
-    await expect(resolveMemoryEmbeddings('local', {}, missing)).rejects.toThrow(
+    await expect(resolveMemoryEmbeddings('local', { env: {}, loader: missing })).rejects.toThrow(
       /pnpm add @huggingface\/transformers/,
     );
   });
 
   it('custom providers are stamped with their model', async () => {
     const embedder = { model: 'bge-m3', embed: vi.fn(async (t: string[]) => t.map(() => [1])) };
-    expect((await resolveMemoryEmbeddings(embedder, {}, missing))?.model).toBe('custom:bge-m3');
+    expect((await resolveMemoryEmbeddings(embedder, { env: {}, loader: missing }))?.model).toBe(
+      'custom:bge-m3',
+    );
     expect(
-      (await resolveMemoryEmbeddings({ provider: 'custom', embedder, model: 'mine' }, {}, missing))
-        ?.model,
+      (
+        await resolveMemoryEmbeddings(
+          { provider: 'custom', embedder, model: 'mine' },
+          { loader: missing },
+        )
+      )?.model,
     ).toBe('custom:mine');
     expect(
-      (await resolveMemoryEmbeddings({ provider: 'tei', url: 'http://tei:8080/' }, {}, missing))
-        ?.model,
+      (
+        await resolveMemoryEmbeddings(
+          { provider: 'tei', url: 'http://tei:8080/' },
+          { loader: missing },
+        )
+      )?.model,
     ).toBe('tei:tei');
   });
 

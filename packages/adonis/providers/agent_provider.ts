@@ -1462,8 +1462,22 @@ export default class AgentProvider {
     // The engine owns embeddings and where vectors live (Hindsight's model): both resolved — and
     // provisioned — here, so a missing runtime, key or pgvector fails the boot with the fix.
     const { resolveMemoryEmbeddings } = await import('../src/memory/embeddings.js');
+    type ModelCacheDisk = import('../src/memory/model-cache.js').ModelCacheDisk;
     const { resolveMemoryVectorIndex } = await import('../src/memory/engine-setup.js');
-    const embeddings = await resolveMemoryEmbeddings(opts.embeddings);
+    const embeddings = await resolveMemoryEmbeddings(opts.embeddings, {
+      // `cache: { disk: 's3' }` on the local model reads the disk from @adonisjs/drive.
+      resolveDisk: async (name) => {
+        if (!this.app.container.hasBinding('drive.manager' as never)) {
+          throw new Error(
+            `[@adonis-agora/agent] memoryEngine.embeddings cache.disk '${name}' needs @adonisjs/drive (node ace add @adonisjs/drive).`,
+          );
+        }
+        const drive = (await this.app.container.make('drive.manager' as never)) as {
+          use(disk: string): ModelCacheDisk;
+        };
+        return drive.use(name);
+      },
+    });
     const vectorIndex = await resolveMemoryVectorIndex(opts.vectorIndex, memoryStore);
 
     const userOnUsage = opts.onUsage;
