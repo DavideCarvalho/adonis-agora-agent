@@ -1,5 +1,17 @@
 # @adonis-agora/agent
 
+## 1.3.0
+
+### Minor Changes
+
+- [#740](https://github.com/DavideCarvalho/adonis-agora-agent/pull/740) [`c5e5e34`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/c5e5e34c729e1c76be438d6b28e0dc5ea17fbf61) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory:
+  - **Forgotten facts stay forgotten.** `forget({ unitId })` on a fact extracted from a document records a suppression (a hash and the vector, never the text), and later retains of that document skip it, worded the same or close enough. Pass `suppress: false` to opt out. Adds the `agent_memory_suppression` table, created at boot like the other memory tables.
+  - **Tag-wide operations:**
+    - `retag({ from, to, actorRef? })` moves a scope tag across banks (account split);
+    - `forgetByTag({ tag })` erases one person's units and suppressions everywhere (LGPD/GDPR);
+    - `renameBank(from, to)` moves a whole bank.
+  - Optional `retag` and `renameBank` hooks on `MemoryVectorIndex` for external indexes.
+
 ## 1.2.0
 
 ### Minor Changes
