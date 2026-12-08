@@ -147,4 +147,36 @@ describe('agent loop with structured memory', () => {
     // Only the two seeded units: nothing was retained.
     expect(all.total).toBe(2);
   });
+
+  it('beforeRetain can redact what is retained, and the bank gets its mission', async () => {
+    const { store, service } = await seeded();
+    const seen: string[] = [];
+    const { threadId } = await turn(
+      service,
+      {
+        resolveBank: () => ({
+          bankId: 'novo',
+          scopeTags: ['user:u1'],
+          bank: { name: 'Banco novo', mission: 'Nunca guarde CPF' },
+        }),
+        autoRetain: 'after_turn',
+        beforeRetain: ({ content, scope }) => {
+          seen.push(scope.bankId);
+          return content.replace(/\d{3}\.\d{3}\.\d{3}-\d{2}/g, '[CPF]');
+        },
+      },
+      'meu CPF é 123.456.789-00 e a banca é em março',
+    );
+    expect(seen).toEqual(['novo']);
+    expect((await store.getBank('novo'))?.mission).toBe('Nunca guarde CPF');
+    const written = await store.listUnits({ bankId: 'novo', documentId: `thread:${threadId}` });
+    expect(written.items.length).toBeGreaterThan(0);
+    expect(written.items.map((u) => u.content).join(' ')).not.toContain('123.456.789-00');
+  });
+
+  it('beforeRetain returning null skips the retain', async () => {
+    const { store, service } = await seeded();
+    await turn(service, { ...scoped, beforeRetain: () => null }, 'lembra que a banca é em março');
+    expect((await store.listUnits({ bankId: 'g1', limit: 50 })).total).toBe(2);
+  });
 });

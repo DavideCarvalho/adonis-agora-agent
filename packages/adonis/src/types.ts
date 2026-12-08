@@ -546,6 +546,21 @@ export interface DelegateEdge {
  * store, sink and governance are shared from the module config unless overridden here.
  */
 /** Per-agent opt-in for Hindsight-style structured memory (`memoryEngine`). */
+/** Where a turn's structured memory lives and who may read it (see `AgentStructuredMemoryConfig.resolveBank`). */
+export interface StructuredMemoryScope {
+  bankId: string;
+  tenantId?: string | null;
+  /** Tags stamped on what this turn retains. */
+  scopeTags?: string[];
+  /** What this turn may recall (defaults to `{ allowedTags: scopeTags }`). */
+  scopeFilter?: import('./memory/types.js').RecallScopeFilter;
+  /**
+   * Bank metadata used when auto-retain creates the bank — notably `mission`, which steers the
+   * extraction model ("never keep patient data", "focus on the group's decisions").
+   */
+  bank?: Omit<import('./memory/types.js').UpsertMemoryBankInput, 'id' | 'tenantId'>;
+}
+
 export interface AgentStructuredMemoryConfig {
   /**
    * Resolves the bank and scope tags for a turn or memory tool call.
@@ -556,20 +571,7 @@ export interface AgentStructuredMemoryConfig {
     threadId: string;
     agentName?: string;
     pageContext?: PageContext;
-  }) =>
-    | {
-        bankId: string;
-        tenantId?: string | null;
-        scopeTags?: string[];
-        scopeFilter?: import('./memory/types.js').RecallScopeFilter;
-      }
-    | null
-    | Promise<{
-        bankId: string;
-        tenantId?: string | null;
-        scopeTags?: string[];
-        scopeFilter?: import('./memory/types.js').RecallScopeFilter;
-      } | null>;
+  }) => StructuredMemoryScope | null | Promise<StructuredMemoryScope | null>;
   /** Auto-recall relevant memories into the system prompt before each turn (default `true`). */
   autoRecall?:
     | boolean
@@ -588,6 +590,19 @@ export interface AgentStructuredMemoryConfig {
   autoRetain?: import('./memory/types.js').AutoRetainMode;
   /** Override debounce window (ms) for `'debounced'` auto-retain. */
   debounceMs?: number;
+  /**
+   * Last word on what auto-retain sends to extraction. Return the (possibly redacted) transcript,
+   * or `null` to skip retaining this turn (e.g. a consultation, an exhausted quota). Runs after
+   * the turn, inside the retain step; a throw skips the retain like any other retain failure.
+   */
+  beforeRetain?: (input: {
+    content: string;
+    actor: Actor;
+    threadId: string;
+    agentName?: string;
+    pageContext?: PageContext;
+    scope: StructuredMemoryScope;
+  }) => string | null | Promise<string | null>;
   /** Expose `memory__recall` and `memory__reflect` tools to this agent (default `true`). */
   tools?: boolean | { roles?: string[]; ability?: string };
 }

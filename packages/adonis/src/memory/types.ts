@@ -195,6 +195,44 @@ export interface RetainInput {
   consolidate?: boolean;
 }
 
+/**
+ * A fact written as-is, without the extraction model: what a person (or a tool) states
+ * explicitly ("lembra que sou alérgica a dipirona"), or memory imported from another system.
+ *
+ * Keyed: a new `remember` with the same `key` and the same `scopeTags` SUPERSEDES the previous
+ * one (`validUntil` / `supersededBy`, Hindsight's contradiction handling) — recall only returns
+ * the newest, and `includeSuperseded` lists the history.
+ */
+export interface RememberInput {
+  bankId: string;
+  tenantId?: string | null;
+  /** Stable subject of the fact (e.g. `alergia`, `horario_preferido`). */
+  key: string;
+  content: string;
+  /** Short origin summary shown next to the fact. */
+  context?: string | null;
+  /** Defaults to `'world'`. */
+  kind?: MemoryNetwork;
+  scopeTags?: string[];
+  /** Defaults to `{ type: 'manual' }`. */
+  source?: RetainSource;
+  documentId?: string | null;
+  actorRef?: string | null;
+  occurredAt?: string | Date;
+  pinned?: boolean;
+  confidence?: number;
+  /** Optional bank metadata auto-created if the bank does not exist yet. */
+  bank?: Omit<UpsertMemoryBankInput, 'id' | 'tenantId'>;
+}
+
+export interface RememberResult {
+  unit: MemoryUnit;
+  /** The unit this one replaced (same key and scope tags), if any. */
+  superseded: MemoryUnit | null;
+  /** `true` when the same content was already the current fact: nothing was written. */
+  unchanged: boolean;
+}
+
 export interface RetainResult {
   bankId: string;
   documentId: string | null;
@@ -334,6 +372,8 @@ export interface ListUnitsFilter {
   tenantId?: string | null;
   kind?: MemoryNetwork;
   documentId?: string;
+  /** Only units with this exact `key` (keyed facts written by `MemoryService.remember`). */
+  key?: string;
   includeSuperseded?: boolean;
   scopeFilter?: RecallScopeFilter;
   query?: string;
