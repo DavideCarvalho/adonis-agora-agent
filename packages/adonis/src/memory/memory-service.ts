@@ -43,6 +43,8 @@ import {
   type ReflectCitation,
   type ReflectInput,
   type ReflectResult,
+  type RememberInput,
+  type RememberResult,
   type RetainInput,
   type RetainResult,
   type UpsertMemoryBankInput,
@@ -500,6 +502,102 @@ export class MemoryService {
     const deleted = await this.#store.deleteUnits(input);
     await this.#dropVectors(input.bankId, deleted);
     return deleted.length;
+  }
+
+  /**
+   * Writes one keyed fact as-is — no extraction model. For what someone states explicitly (a
+   * `lembrar` tool) and for importing memory from another system. A previous fact with the same
+   * `key` and the same `scopeTags` is superseded (kept as history, never recalled again); the
+   * same content again is a no-op. The fact is embedded with the engine's embedder, like retained
+   * ones.
+   */
+  async remember(input: RememberInput): Promise<RememberResult> {
+    const bankId = input.bankId?.trim();
+    if (!bankId) throw new MemoryScopeError('memory.remember requires a non-empty bankId');
+    const key = input.key?.trim();
+    if (!key) throw new MemoryScopeError('memory.remember requires a non-empty key');
+    const content = input.content?.trim();
+    if (!content) throw new MemoryScopeError('memory.remember requires non-empty content');
+    const tenantId = input.tenantId ?? null;
+    const scopeTags = [...new Set((input.scopeTags ?? []).map((t) => t.trim()).filter(Boolean))];
+    const sameTags = (tags: readonly string[]) =>
+      tags.length === scopeTags.length && tags.every((tag) => scopeTags.includes(tag));
+
+    const bank = await this.#store.upsertBank({ id: bankId, tenantId, ...input.bank });
+    const current = await this.#store.listUnits({
+      bankId,
+      tenantId,
+      key,
+      includeSuperseded: false,
+      limit: 50,
+    });
+    const previous = current.items.find((unit) => sameTags(unit.scopeTags)) ?? null;
+    if (
+      previous &&
+      previous.content === content &&
+      previous.pinned === (input.pinned ?? previous.pinned)
+    ) {
+      return { unit: previous, superseded: null, unchanged: true };
+    }
+
+    let embedding: number[] | undefined;
+    const embedder = await this.#getEmbedder();
+    if (embedder) {
+      const embedded = await embedCountingUsage(embedder, [
+        input.context ? `${content} (${input.context})` : content,
+      ]);
+      embedding = embedded.vectors[0];
+      if (embedded.usage && this.#onUsage) {
+        await this.#onUsage({
+          feature: 'memory_embed',
+          actorRef: input.actorRef ?? null,
+          tenantId: bank.tenantId,
+          bankId,
+          ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
+          inputTokens: embedded.usage.inputTokens,
+          outputTokens: 0,
+        });
+      }
+    }
+
+    const now = this.#now().toISOString();
+    const occurredAt =
+      input.occurredAt instanceof Date
+        ? input.occurredAt.toISOString()
+        : typeof input.occurredAt === 'string' && Number.isFinite(Date.parse(input.occurredAt))
+          ? new Date(input.occurredAt).toISOString()
+          : now;
+    const [inserted] = await this.#store.insertUnits([
+      {
+        id: randomUUID(),
+        bankId,
+        tenantId: bank.tenantId,
+        kind: input.kind ?? 'world',
+        key,
+        content,
+        context: input.context ?? null,
+        scopeTags,
+        sourceType: input.source?.type ?? 'manual',
+        sourceId: input.source?.id ?? null,
+        documentId: input.documentId ?? null,
+        actorRef: input.actorRef ?? null,
+        occurredAt,
+        observedAt: now,
+        validFrom: occurredAt,
+        validUntil: null,
+        supersededBy: null,
+        confidence: input.confidence ?? 1,
+        pinned: input.pinned ?? previous?.pinned ?? false,
+        embedding: null,
+        embeddingModel: null,
+      },
+    ]);
+    if (!inserted) throw new Error('memory.remember: the store did not return the inserted unit');
+    await this.#storeVectors([inserted], [embedding]);
+    if (previous) {
+      await this.#store.supersedeUnit(bankId, previous.id, inserted.id, now);
+    }
+    return { unit: inserted, superseded: previous, unchanged: false };
   }
 
   /**
@@ -1021,69 +1119,27 @@ export class MemoryService {
 
       write: async (input: StoreMemoryInput): Promise<MemoryRecord> => {
         const { bankId, tenantId } = resolveBank(input.ctx);
-        await this.#store.upsertBank({
-          id: bankId,
-          ...(tenantId !== undefined ? { tenantId } : {}),
-        });
-        const scopeTag = `scope:${input.scope}`;
-        const existing = await this.#store.listUnits({
+        const { unit } = await this.remember({
           bankId,
           ...(tenantId !== undefined ? { tenantId } : {}),
-          includeSuperseded: false,
-          scopeFilter: { allowedTags: [scopeTag], strictTagsOnly: true },
-          limit: 500,
+          key: input.key,
+          content: input.text,
+          scopeTags: [`scope:${input.scope}`],
+          source:
+            input.origin.author === 'human'
+              ? { type: 'manual' }
+              : { type: 'thread', ...(input.origin.threadId ? { id: input.origin.threadId } : {}) },
+          actorRef: input.origin.actorRef ?? input.ctx.actor.id,
         });
-        const previous = existing.items.find((unit) => unit.key === input.key);
-        const now = this.#now().toISOString();
-
-        let embedding: number[] | null = null;
-        const embedder = await this.#getEmbedder();
-        if (embedder) {
-          const embedded = await embedCountingUsage(embedder, [input.text]);
-          embedding = embedded.vectors[0] ?? null;
-        }
-
-        const newId = randomUUID();
-        const [inserted] = await this.#store.insertUnits([
-          {
-            id: newId,
-            bankId,
-            tenantId: tenantId ?? null,
-            kind: 'world',
-            key: input.key,
-            content: input.text,
-            context: null,
-            scopeTags: [scopeTag],
-            sourceType: input.origin.author === 'human' ? 'manual' : 'thread',
-            sourceId: input.origin.threadId ?? null,
-            documentId: null,
-            actorRef: input.origin.actorRef ?? input.ctx.actor.id,
-            occurredAt: now,
-            observedAt: now,
-            validFrom: now,
-            validUntil: null,
-            supersededBy: null,
-            confidence: 1,
-            pinned: previous?.pinned ?? false,
-            embedding: null,
-            embeddingModel: null,
-          },
-        ]);
-        if (inserted && embedding) await this.#storeVectors([inserted], [embedding]);
-
-        if (previous && inserted) {
-          await this.#store.supersedeUnit(bankId, previous.id, inserted.id, now);
-        }
-
         return (
-          (inserted ? unitToRecord(inserted) : null) ?? {
-            id: newId,
+          unitToRecord(unit) ?? {
+            id: unit.id,
             key: input.key,
             text: input.text,
             scope: input.scope,
             origin: input.origin,
-            updatedAt: now,
-            ...(previous?.pinned ? { pinned: true } : {}),
+            updatedAt: unit.updatedAt,
+            ...(unit.pinned ? { pinned: true } : {}),
           }
         );
       },

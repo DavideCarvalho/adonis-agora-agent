@@ -3561,15 +3561,7 @@ async function runAgentTurn<TOutput = unknown>(
   }
 
   // Hindsight-style structured memory auto-recall (opt-in per agent via `structuredMemory`).
-  let structuredMemoryScope:
-    | {
-        bankId: string;
-        tenantId?: string | null;
-        scopeTags?: string[];
-        scopeFilter?: import('./memory/types.js').RecallScopeFilter;
-      }
-    | null
-    | undefined;
+  let structuredMemoryScope: import('./types.js').StructuredMemoryScope | null | undefined;
   if (deps.structuredMemory !== undefined) {
     const sm = deps.structuredMemory;
     structuredMemoryScope = await hooks.step('structured_memory:scope', async () =>
@@ -4421,13 +4413,26 @@ async function runAgentTurn<TOutput = unknown>(
             })
             .filter(Boolean);
           transcriptLines.push(`Assistant: ${lastText.trim()}`);
+          let content: string | null = transcriptLines.join('\n\n');
+          if (sm.config.beforeRetain) {
+            content = await sm.config.beforeRetain({
+              content,
+              actor: input.actor,
+              threadId: input.threadId,
+              ...(input.agentName !== undefined ? { agentName: input.agentName } : {}),
+              ...(input.pageContext !== undefined ? { pageContext: input.pageContext } : {}),
+              scope,
+            });
+          }
+          if (content === null || !content.trim()) return true;
           const debounceMs =
             mode === 'debounced' ? (sm.config.debounceMs ?? sm.service.defaultDebounceMs) : 0;
           await sm.service.retain({
             bankId: scope.bankId,
             tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
-            content: transcriptLines.join('\n\n'),
+            content,
             documentId: `thread:${input.threadId}`,
+            ...(scope.bank !== undefined ? { bank: scope.bank } : {}),
             source: { type: 'thread', id: input.threadId },
             ...(scope.scopeTags !== undefined ? { scopeTags: scope.scopeTags } : {}),
             actorRef: input.actor.id,

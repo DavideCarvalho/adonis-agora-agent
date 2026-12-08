@@ -497,6 +497,10 @@ export class LucidMemoryStore implements MemoryStore {
       where += ` AND "document_id" = ?`;
       bindings.push(filter.documentId);
     }
+    if (filter.key !== undefined) {
+      where += ` AND "key" = ?`;
+      bindings.push(filter.key);
+    }
     if (!filter.includeSuperseded) {
       where += ` AND "valid_until" IS NULL`;
     }
