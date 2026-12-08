@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.2.0
+
+### Minor Changes
+
+- [#739](https://github.com/DavideCarvalho/adonis-agora-agent/pull/739) [`c348742`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/c348742b415659bb625649329ca08cd47cb118c7) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory: `MemoryService.remember()` writes a keyed fact as-is (no extraction model) and supersedes the previous fact with the same key and scope tags — for explicit "remember this" tools and for importing memory from another system. `listUnits` filters by `key`. `structuredMemory.resolveBank` may return `bank` metadata (its `mission` steers extraction when auto-retain creates the bank), and the new `beforeRetain` hook redacts or skips what auto-retain sends.
+
 ## 1.1.0
 
 ### Minor Changes
