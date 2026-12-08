@@ -19,6 +19,10 @@ allowBuilds:
   # effect (under @opencode/client, a dev dependency) pulls msgpackr's optional native speedup; it
   # runs without it.
   msgpackr-extract: false
+  # @huggingface/transformers (dev dependency, the memory engine's local embeddings) pulls
+  # onnxruntime-node, whose install script only downloads the CUDA execution provider; the CPU
+  # binaries are bundled in the package, so it runs without it.
+  onnxruntime-node: false
   protobufjs: false
   ssh2: false
 minimumReleaseAgeExclude:
