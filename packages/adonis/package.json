@@ -508,7 +508,7 @@
     "@adonis-agora/diagnostics": "0.4.0",
     "@adonis-agora/durable": "0.60.1",
     "@adonis-agora/telescope": "0.28.0",
-    "@adonisjs/assembler": "8.6.1",
+    "@adonisjs/assembler": "8.6.2",
     "@adonisjs/auth": "10.1.1",
     "@adonisjs/core": "7.7.1",
     "@adonisjs/lucid": "22.5.1",
