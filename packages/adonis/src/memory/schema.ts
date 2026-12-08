@@ -16,6 +16,7 @@ export const MEMORY_TABLES = {
   links: 'agent_memory_link',
   mentalModels: 'agent_memory_mental_model',
   ingests: 'agent_memory_ingest',
+  suppressions: 'agent_memory_suppression',
 } as const;
 
 export type MemoryTableKey = keyof typeof MEMORY_TABLES;
@@ -33,7 +34,7 @@ export function memoryTablesSql(schema?: string): Record<MemoryTableKey, string>
   ) as Record<MemoryTableKey, string>;
 }
 
-/** Portable DDL for all 7 `agent_memory_*` tables (Postgres, SQLite, and MySQL). */
+/** Portable DDL for all 8 `agent_memory_*` tables (Postgres, SQLite, and MySQL). */
 export function memoryTableStatements(schema?: string): {
   tables: Array<{ key: MemoryTableKey; table: string; sql: string }>;
   indexes: Array<{ name: string; sql: string }>;
@@ -155,6 +156,21 @@ export function memoryTableStatements(schema?: string): {
         "document_id" VARCHAR(255) NULL,
         "created_at" VARCHAR(64) NOT NULL,
         PRIMARY KEY ("bank_id", "idempotency_key")
+      )`,
+    },
+    {
+      // Facts someone forgot, per document: a re-retain of the document skips them. No text.
+      key: 'suppressions',
+      table: MEMORY_TABLES.suppressions,
+      sql: `CREATE TABLE IF NOT EXISTS ${q.suppressions} (
+        "bank_id" VARCHAR(255) NOT NULL,
+        "document_id" VARCHAR(255) NOT NULL,
+        "content_hash" VARCHAR(64) NOT NULL,
+        "scope_tags" TEXT NOT NULL DEFAULT '[]',
+        "embedding" TEXT NULL,
+        "embedding_model" VARCHAR(255) NULL,
+        "created_at" VARCHAR(64) NOT NULL,
+        PRIMARY KEY ("bank_id", "document_id", "content_hash")
       )`,
     },
   ];

@@ -365,6 +365,48 @@ export interface ForgetInput {
   unitId?: string;
   sourceId?: string;
   documentId?: string;
+  /**
+   * When forgetting single units (`unitId`) that were extracted from a document (a conversation,
+   * a meeting), remember that they were forgotten so a later `retain` of the SAME document does
+   * not extract them again. Default `true`. Only a hash and the vector are kept — never the text.
+   */
+  suppress?: boolean;
+}
+
+/**
+ * A forgotten fact of a document: re-retaining the document skips facts matching it (same
+ * normalized text, or a vector this close). Holds no text — only a hash and the vector.
+ */
+export interface MemorySuppression {
+  bankId: string;
+  documentId: string;
+  contentHash: string;
+  scopeTags: string[];
+  embedding: number[] | null;
+  embeddingModel: string | null;
+  createdAt: string;
+}
+
+/** A unit reference across banks (what tag-wide operations touch). */
+export interface MemoryUnitRef {
+  bankId: string;
+  id: string;
+}
+
+export interface RetagInput {
+  /** Limit to one bank; omitted = every bank. */
+  bankId?: string;
+  /** The tag to replace (exact). */
+  from: string;
+  to: string;
+  /** Also move `actorRef` of the retagged units from one actor to another (an account split). */
+  actorRef?: { from: string; to: string };
+}
+
+export interface ForgetByTagInput {
+  /** Limit to one bank; omitted = every bank. */
+  bankId?: string;
+  tag: string;
 }
 
 export interface ListUnitsFilter {
@@ -374,6 +416,8 @@ export interface ListUnitsFilter {
   documentId?: string;
   /** Only units with this exact `key` (keyed facts written by `MemoryService.remember`). */
   key?: string;
+  /** Only units from this source id. */
+  sourceId?: string;
   includeSuperseded?: boolean;
   scopeFilter?: RecallScopeFilter;
   query?: string;
@@ -452,6 +496,17 @@ export interface MemoryStore {
     limit: number;
   }): Promise<MemoryUnit[]>;
 
+  /** Units carrying `tag` (all banks unless `bankId`). Needed by `forgetByTag`. */
+  unitRefsByTag?(input: ForgetByTagInput): Promise<MemoryUnitRef[]>;
+  /** Replaces a tag on every unit carrying it; returns the touched units. Needed by `retag`. */
+  retagUnits?(input: RetagInput): Promise<MemoryUnit[]>;
+  /** Moves everything of a bank to a new id. Needed by `renameBank`. */
+  renameBank?(from: string, to: string): Promise<boolean>;
+  /** Forgotten-fact suppressions (see {@link MemorySuppression}). */
+  recordSuppressions?(rows: readonly Omit<MemorySuppression, 'createdAt'>[]): Promise<void>;
+  listSuppressions?(bankId: string, documentId: string): Promise<MemorySuppression[]>;
+  /** Drops the suppressions carrying `tag` (erasure). */
+  deleteSuppressionsByTag?(input: ForgetByTagInput): Promise<number>;
   /**
    * OPTIONAL database-side candidate selection for recall. A store that implements these lets
    * recall rank only the matches instead of the bank's most recent units.

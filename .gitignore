@@ -10,3 +10,6 @@ coverage/
 
 .aviary-preview/
 *.orig
+
+# Restos do build de estilos do kit nos testes de genui
+packages/adonis/test/fixtures/.kit-styles-*/
