@@ -1,5 +1,6 @@
 import type { ActionApprovalMode } from './action-proposal-receipt.js';
 import type { AgentIntake } from './elicitation.js';
+import type { MemoryService } from './memory/memory-service.js';
 import type { MemoryConfig } from './memory.js';
 import type { MessageTimestampsConfig } from './message-timestamps.js';
 import type { ResolveToolUiCatalog, ToolUiChannelGuide } from './negotiated-tool-ui.js';
@@ -18,7 +19,7 @@ import type { TokenStreamSink } from './spi/token-stream-sink.js';
 import type { PresentationErrorHandler } from './spi/tool.js';
 import type { ToolRegistry } from './tool-registry.js';
 import type { ToolTransientRetrySetting } from './tool-retry.js';
-import type { Actor, Persona, PromptBuilder } from './types.js';
+import type { Actor, AgentStructuredMemoryConfig, Persona, PromptBuilder } from './types.js';
 
 /** Everything `runAgentLoop` needs, minus the per-run `day` the runner stamps. */
 export interface AgentDeps {
@@ -96,6 +97,11 @@ export interface AgentDeps {
    * tokens skills use. Omit → no memory block and no `remember` tool.
    */
   memory?: MemoryConfig;
+  /** Structured Hindsight-style memory bound to this agent when opted in via `AgentDefinition.structuredMemory`. */
+  structuredMemory?: {
+    service: MemoryService;
+    config: AgentStructuredMemoryConfig;
+  };
   /** Rewrite every prompt before each model call — see `AgentLoopDeps.inputProcessors`. */
   inputProcessors?: InputProcessor[];
   /** Rule on every step's answer — see `AgentLoopDeps.outputProcessors`. */

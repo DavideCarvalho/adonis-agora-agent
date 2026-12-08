@@ -11,6 +11,15 @@ import type {
   GovernanceThreadDetail,
   ListRunsFilter,
   ListRunsResult,
+  MemoryBankStatsRow,
+  MemoryConsolidateResponse,
+  MemoryEntityRow,
+  MemoryMentalModelRow,
+  MemoryNetworkKind,
+  MemoryRecallBudget,
+  MemoryRecallDebugResponse,
+  MemoryReembedResponse,
+  MemoryUnitsPage,
   ModelPriceInput,
   ModelSpendRow,
   PendingApprovalRow,
@@ -183,6 +192,22 @@ export class AgentClient {
     return (await response.json()) as T;
   }
 
+  private async del<T>(path: string): Promise<T> {
+    const params = new URLSearchParams();
+    this.scope(path, params);
+    const search = params.toString();
+    const url = `${this.base}${path}${search ? `?${search}` : ''}`;
+    const response = await this.doFetch(url, {
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+      credentials: 'same-origin',
+    });
+    if (!response.ok) {
+      throw new AgentApiError(`DELETE ${path} failed (${response.status})`, response.status);
+    }
+    return (await response.json()) as T;
+  }
+
   /** The apps this console shows (the federated console's selector), from `GET /governance/apps`. */
   apps(): Promise<ConsoleAppsView> {
     return this.get<ConsoleAppsView>('/governance/apps');
@@ -340,6 +365,102 @@ export class AgentClient {
   /** `POST /agent/governance/pricing` — upsert one model's rate (atomic supersede). */
   upsertPrice(input: ModelPriceInput): Promise<{ ok: boolean }> {
     return this.post<{ ok: boolean }>('/governance/pricing', input);
+  }
+
+  // ── Structured Memory governance (`501` when `memoryEngine` is not configured) ──
+
+  /** `GET /agent/governance/memory/banks` — every memory bank with unit/entity/model rollups. */
+  async listMemoryBanks(): Promise<MemoryBankStatsRow[]> {
+    const res = await this.get<{ banks: MemoryBankStatsRow[] }>('/governance/memory/banks');
+    return res.banks;
+  }
+
+  /** `GET /agent/governance/memory/banks/:bankId/units` — inspect memory units in a bank. */
+  listMemoryUnits(
+    bankId: string,
+    filter: {
+      kind?: MemoryNetworkKind | '';
+      includeSuperseded?: boolean;
+      q?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): Promise<MemoryUnitsPage> {
+    const query: Record<string, string> = {};
+    if (filter.kind) query.kind = filter.kind;
+    if (filter.includeSuperseded) query.includeSuperseded = 'true';
+    if (filter.q) query.q = filter.q;
+    if (filter.limit !== undefined) query.limit = String(filter.limit);
+    if (filter.offset !== undefined) query.offset = String(filter.offset);
+    return this.get<MemoryUnitsPage>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/units`,
+      query,
+    );
+  }
+
+  /** `DELETE /agent/governance/memory/banks/:bankId/units/:unitId` — forget a single memory unit. */
+  deleteMemoryUnit(bankId: string, unitId: string): Promise<{ ok: boolean; deleted: number }> {
+    return this.del<{ ok: boolean; deleted: number }>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/units/${encodeURIComponent(unitId)}`,
+    );
+  }
+
+  /** `DELETE /agent/governance/memory/banks/:bankId` — purge an entire memory bank. */
+  purgeMemoryBank(bankId: string): Promise<{ ok: boolean; bankId: string }> {
+    return this.del<{ ok: boolean; bankId: string }>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}`,
+    );
+  }
+
+  /** `GET /agent/governance/memory/banks/:bankId/entities` — entities tracked in a bank. */
+  async listMemoryEntities(bankId: string): Promise<MemoryEntityRow[]> {
+    const res = await this.get<{ bankId: string; entities: MemoryEntityRow[] }>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/entities`,
+    );
+    return res.entities;
+  }
+
+  /** `GET /agent/governance/memory/banks/:bankId/mental-models` — consolidated mental models. */
+  async listMemoryMentalModels(bankId: string): Promise<MemoryMentalModelRow[]> {
+    const res = await this.get<{ bankId: string; mentalModels: MemoryMentalModelRow[] }>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/mental-models`,
+    );
+    return res.mentalModels;
+  }
+
+  /** `POST /agent/governance/memory/banks/:bankId/recall` — debug 4-way hybrid recall with per-channel scores. */
+  recallMemory(
+    bankId: string,
+    input: {
+      query: string;
+      budget?: MemoryRecallBudget;
+      includeSuperseded?: boolean;
+      limit?: number;
+    },
+  ): Promise<MemoryRecallDebugResponse> {
+    return this.post<MemoryRecallDebugResponse>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/recall`,
+      input,
+    );
+  }
+
+  /** `POST /agent/governance/memory/banks/:bankId/consolidate` — run consolidation for a bank. */
+  consolidateMemoryBank(
+    bankId: string,
+    options: { async?: boolean } = {},
+  ): Promise<MemoryConsolidateResponse> {
+    return this.post<MemoryConsolidateResponse>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/consolidate`,
+      options,
+    );
+  }
+
+  /** `POST /agent/governance/memory/banks/:bankId/reembed` — re-embed stale vectors after a model switch. */
+  reembedMemoryBank(bankId: string): Promise<MemoryReembedResponse> {
+    return this.post<MemoryReembedResponse>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/reembed`,
+      {},
+    );
   }
 }
 

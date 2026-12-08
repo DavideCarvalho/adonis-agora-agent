@@ -169,6 +169,15 @@ import {
 } from '../src/list-api.js';
 import type { McpToolImporter } from '../src/mcp-client/index.js';
 import {
+  createGovernanceMemoryHandlers,
+  InMemoryMemoryStore,
+  InProcessMemoryDispatcher,
+  LucidMemoryStore,
+  MemoryService,
+  type MemoryStore,
+  QueueMemoryDispatcher,
+} from '../src/memory/index.js';
+import {
   createToolUiChannelGuide,
   type ResolveToolUiCatalog,
   type ToolUiChannelGuide,
@@ -176,12 +185,14 @@ import {
 import { ensureModelPricing } from '../src/pricing/boot-pricing.js';
 import { PRICE_INPUT_SHAPE, parseModelPriceInput } from '../src/pricing/price-input.js';
 import type { ListActionProposals } from '../src/spi/action-proposal-store.js';
+import { PLATFORM_ACTOR_REF } from '../src/spi/agent-store.js';
 import { catalogModelIds, staticCatalogView } from '../src/spi/model-catalog.js';
 import type { DescribedModel } from '../src/spi/model-provider.js';
 import { toModelPriceDto } from '../src/spi/pricing-store.js';
 import type { PresentationErrorHandler } from '../src/spi/tool.js';
 import { describeStackUse, modelProviderUses } from '../src/stack.js';
 import { assertSchemaName } from '../src/stores/db-schema.js';
+import type { LucidRawRunner } from '../src/stores/lucid.js';
 import { setTelescopeGovernanceQueries } from '../src/telescope/governance-registry.js';
 import { isValidThreadId } from '../src/thread-id.js';
 import {
@@ -191,6 +202,7 @@ import {
 } from '../src/tool-call-decision.js';
 import type { UiCapabilities } from '../src/ui-capabilities.js';
 import { validateUiCapabilities } from '../src/ui-capabilities.js';
+import { recordUsageRow } from '../src/usage-ledger.js';
 
 interface ChatBody {
   message: string;
@@ -408,6 +420,7 @@ function attachmentRefs(claimed: unknown): { mediaId: string }[] | string {
  */
 export default class AgentProvider {
   #store: AgentStore | null = null;
+  #memoryService: MemoryService | null = null;
   /** The agent's resolved `tenancy` (off unless `config/context.ts` turns it on). */
   #tenancy: ResolvedAgentTenancy = { enabled: false, nullRows: 'tenantless' };
   #actionProposalWorker: ActionProposalWorker | null = null;
@@ -548,6 +561,18 @@ export default class AgentProvider {
     // carries what the resolved provider runs on (`anthropic` / `claude-sonnet-4-5`, …).
     describeModelThunk(config.model, model);
     const store = await this.#resolveStore(config);
+    const memoryService = await this.#resolveMemoryEngine(
+      config,
+      model,
+      store,
+      agents,
+      registry,
+      defaultRoles,
+    );
+    this.#memoryService = memoryService ?? null;
+    if (memoryService !== undefined) {
+      this.app.container.bindValue(MemoryService, memoryService);
+    }
     const sink = await this.#resolveSink(config);
     // One budget: `{ limits }` over the usage ledger, or a `QuotaProvider` of your own — reported by
     // `GET <path>/quota` and gating a send (`429`). Omitted → reported off the ledger, never gated.
@@ -641,6 +666,7 @@ export default class AgentProvider {
       ...(config.memory !== undefined
         ? { memory: { ...config.memory, scopes: personalAgentScopes(config.memory.scopes) } }
         : {}),
+      ...(memoryService !== undefined ? { memoryService } : {}),
       ...(config.inputProcessors !== undefined ? { inputProcessors: config.inputProcessors } : {}),
       ...(config.outputProcessors !== undefined
         ? { outputProcessors: config.outputProcessors }
@@ -747,6 +773,7 @@ export default class AgentProvider {
         : {}),
       ...(catalog !== undefined ? { models: catalog } : {}),
       ...(attachmentStaging !== undefined ? { attachments: attachmentStaging } : {}),
+      ...(memoryService !== undefined ? { memory: memoryService } : {}),
       quota:
         quotaProvider !== undefined
           ? { provider: quotaProvider, gated: true }
@@ -1191,6 +1218,8 @@ export default class AgentProvider {
     this.#federated.clear();
     await Promise.all(federated.map((app) => app.then((a) => a.close()).catch(() => undefined)));
     this.#store = null;
+    this.#memoryService?.dispose();
+    this.#memoryService = null;
     this.#sink = null;
     this.#actorDirectory = null;
     this.#schemaOwners = [];
@@ -1381,6 +1410,219 @@ export default class AgentProvider {
    * unresolvable engine, or any wiring error logs a warning and degrades to the in-process runner
    * rather than breaking boot.
    */
+  async #resolveMemoryEngine(
+    config: AgentConfig,
+    model: ModelProvider,
+    store: AgentStore,
+    agents: AgentRegistry,
+    registry: ToolRegistry,
+    defaultRoles: string[],
+  ): Promise<MemoryService | undefined> {
+    if (config.memoryEngine === undefined) return undefined;
+    const opts =
+      typeof config.memoryEngine === 'function' ? await config.memoryEngine() : config.memoryEngine;
+
+    let memoryStore: MemoryStore;
+    if (opts.store && typeof opts.store === 'object') {
+      memoryStore = opts.store;
+    } else if (opts.store === 'memory') {
+      memoryStore = new InMemoryMemoryStore();
+    } else if (opts.lucidDb !== undefined) {
+      memoryStore = new LucidMemoryStore(opts.lucidDb, {
+        schema: opts.schema ?? config.schema,
+        autoCreateTables: opts.autoCreateTables,
+      });
+    } else {
+      const wantLucid = opts.store === 'lucid' || config.store === 'lucid';
+      let resolvedDb: LucidRawRunner | null = null;
+      if (wantLucid) {
+        try {
+          const manager = (await this.app.container.make('lucid.db')) as unknown as {
+            connection?: (name?: string) => LucidRawRunner;
+            rawQuery?: LucidRawRunner['rawQuery'];
+          };
+          resolvedDb =
+            opts.connection && typeof manager.connection === 'function'
+              ? manager.connection(opts.connection)
+              : (manager as unknown as LucidRawRunner);
+        } catch (error) {
+          if (opts.store === 'lucid') throw error;
+          resolvedDb = null;
+        }
+      }
+      memoryStore =
+        resolvedDb !== null
+          ? new LucidMemoryStore(resolvedDb, {
+              schema: opts.schema ?? config.schema,
+              autoCreateTables: opts.autoCreateTables,
+            })
+          : new InMemoryMemoryStore();
+    }
+
+    // The engine owns embeddings and where vectors live (Hindsight's model): both resolved — and
+    // provisioned — here, so a missing runtime, key or pgvector fails the boot with the fix.
+    const { resolveMemoryEmbeddings } = await import('../src/memory/embeddings.js');
+    type ModelCacheDisk = import('../src/memory/model-cache.js').ModelCacheDisk;
+    const { resolveMemoryVectorIndex } = await import('../src/memory/engine-setup.js');
+    const embeddings = await resolveMemoryEmbeddings(opts.embeddings, {
+      // `cache: { disk: 's3' }` on the local model reads the disk from @adonisjs/drive.
+      resolveDisk: async (name) => {
+        if (!this.app.container.hasBinding('drive.manager' as never)) {
+          throw new Error(
+            `[@adonis-agora/agent] memoryEngine.embeddings cache.disk '${name}' needs @adonisjs/drive (node ace add @adonisjs/drive).`,
+          );
+        }
+        const drive = (await this.app.container.make('drive.manager' as never)) as {
+          use(disk: string): ModelCacheDisk;
+        };
+        return drive.use(name);
+      },
+    });
+    const vectorIndex = await resolveMemoryVectorIndex(opts.vectorIndex, memoryStore);
+
+    const userOnUsage = opts.onUsage;
+    const memoryService = new MemoryService({
+      store: memoryStore,
+      embedder: embeddings?.embedder,
+      embeddingModel: embeddings?.model,
+      vectorIndex,
+      modelProvider: opts.modelProvider ?? model,
+      extractionModel: opts.extractionModel,
+      reflectionModel: opts.reflectionModel,
+      reranker: opts.reranker,
+      maxExtractFacts: opts.maxExtractFacts,
+      defaultMaxTokens: opts.defaultMaxTokens,
+      autoRetain: opts.autoRetain,
+      debounceMs: opts.debounceMs,
+      onUsage: async (event) => {
+        try {
+          await recordUsageRow(store, {
+            actorRef: event.actorRef ?? PLATFORM_ACTOR_REF,
+            ...(event.tenantId !== null ? { tenantRef: event.tenantId } : {}),
+            modelId: event.modelId ?? opts.extractionModel ?? 'memory',
+            purpose: event.feature === 'memory_embed' ? 'embedding' : 'external',
+            feature: event.feature,
+            usage: {
+              inputTokens: event.inputTokens,
+              outputTokens: event.outputTokens,
+            },
+            ...(event.costUsd !== undefined
+              ? { costUsd: event.costUsd, costSource: 'provider' as const }
+              : {}),
+            countsTowardsQuota: false,
+          });
+        } catch {
+          // Usage ledger write failure must not break memory extraction/recall.
+        }
+        await userOnUsage?.(event);
+      },
+    });
+
+    // Pluggable background job dispatcher (mirrors `@adonis-agora/payments` & `@adonis-agora/flags`):
+    // - `'auto'` (default): `@adonis-agora/durable` → `@adonisjs/queue` → `'in-process'`
+    // - `'durable'`: requires `@adonis-agora/durable` (throws at boot if missing)
+    // - `'queue'` (or `memoryDispatchers.queue(...)`): requires `@adonisjs/queue` (throws at boot if missing)
+    // - `'in-process'`: in-process debounced timers (zero external peer dependencies)
+    // - `'sync'`: runs inline synchronously (no background dispatcher)
+    // - custom `MemoryJobDispatcher` or factory (BullMQ, pg-boss, SQS, etc.)
+    const setting = opts.dispatcher ?? 'auto';
+    if (setting === 'sync') {
+      // leave dispatcher undefined
+    } else if (setting === 'in-process') {
+      memoryService.setDispatcher(new InProcessMemoryDispatcher(memoryService));
+    } else if (setting === 'queue') {
+      if (!this.app.container.hasBinding('queue.manager' as never)) {
+        throw new Error(
+          '[@adonis-agora/agent] memoryEngine.dispatcher is set to "queue" but @adonisjs/queue is not configured (node ace add @adonisjs/queue).',
+        );
+      }
+      const queueDispatcher = new QueueMemoryDispatcher(memoryService);
+      await queueDispatcher.setup();
+      memoryService.setDispatcher(queueDispatcher);
+    } else if (typeof setting === 'function') {
+      memoryService.setDispatcher(await setting(memoryService, { app: this.app as never }));
+    } else if (typeof setting === 'object') {
+      memoryService.setDispatcher(setting);
+    } else {
+      let wired = false;
+      try {
+        const durable = await import('@adonis-agora/durable');
+        const durableEngine = await this.app.container.make(durable.WorkflowEngine);
+        const { createDurableMemoryDispatcher } = await import(
+          '../src/memory/durable-workflows.js'
+        );
+        memoryService.setDispatcher(createDurableMemoryDispatcher(durableEngine, memoryService));
+        wired = true;
+      } catch (error) {
+        if (setting === 'durable') {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `[@adonis-agora/agent] memoryEngine.dispatcher is set to 'durable' but @adonis-agora/durable could not be resolved (${message}). Install and register @adonis-agora/durable or set dispatcher: 'queue' / 'in-process' / 'auto'.`,
+          );
+        }
+      }
+
+      if (!wired && this.app.container.hasBinding('queue.manager' as never)) {
+        try {
+          const queueDispatcher = new QueueMemoryDispatcher(memoryService);
+          await queueDispatcher.setup();
+          memoryService.setDispatcher(queueDispatcher);
+          wired = true;
+        } catch {
+          // `@adonisjs/queue` peer unavailable — fall through to in-process.
+        }
+      }
+
+      if (!wired) {
+        memoryService.setDispatcher(new InProcessMemoryDispatcher(memoryService));
+      }
+    }
+
+    // Auto-register `memory__recall` and `memory__reflect` tools when any agent enables structuredMemory tools.
+    const optedAgents = agents
+      .list()
+      .filter((def) => def.structuredMemory !== undefined && def.structuredMemory.tools !== false);
+    if (optedAgents.length > 0) {
+      const toolOpts = optedAgents
+        .map((def) => def.structuredMemory?.tools)
+        .find((t): t is { roles?: string[]; ability?: string } => typeof t === 'object');
+      const tools = memoryService.createTools({
+        roles: toolOpts?.roles ?? (defaultRoles.length > 0 ? defaultRoles : undefined),
+        ability: toolOpts?.ability,
+        resolveScope: async (toolCtx) => {
+          const def =
+            (toolCtx.agentName ? agents.get(toolCtx.agentName) : undefined) ??
+            agents.get(config.defaultAgent?.name ?? 'default') ??
+            optedAgents[0];
+          if (!def?.structuredMemory) return null;
+          const scope = await def.structuredMemory.resolveBank({
+            actor: toolCtx.actor,
+            threadId: toolCtx.threadId,
+            ...(toolCtx.agentName !== undefined ? { agentName: toolCtx.agentName } : {}),
+            ...(toolCtx.pageContext !== undefined ? { pageContext: toolCtx.pageContext } : {}),
+          });
+          if (!scope) return null;
+          return {
+            bankId: scope.bankId,
+            tenantId: scope.tenantId,
+            scopeFilter:
+              scope.scopeFilter ??
+              (scope.scopeTags && scope.scopeTags.length > 0
+                ? { allowedTags: scope.scopeTags }
+                : undefined),
+          };
+        },
+      });
+      for (const entry of tools) {
+        if (!registry.has(entry.spec.name)) {
+          registry.register(entry.spec, entry.handler);
+        }
+      }
+    }
+
+    return memoryService;
+  }
+
   async #resolveDurableRunner(
     factory: AgentDepsFactory,
     store: AgentStore,
@@ -2730,6 +2972,151 @@ export default class AgentProvider {
           if (pricing === undefined) return noPricing(ctx);
           await pricing.upsertModelPrice(price);
           return ctx.response.json({ ok: true });
+        });
+      }
+
+      // ── Structured Memory Governance (/agent/governance/memory/*) ────────────────────────────
+      {
+        const memHandlers = createGovernanceMemoryHandlers(service.memory);
+        const resolveMemoryTenant = (
+          ctx: HttpContext,
+          verdict: { tenants?: ConsoleTenants },
+        ): { ok: true; tenantId?: string | null | undefined } | { ok: false } => {
+          const scope = this.#consoleTenants(ctx, verdict.tenants);
+          if (scope.forged) return { ok: false };
+          const raw = ctx.request.input('tenant');
+          if (typeof raw === 'string' && raw.trim()) return { ok: true, tenantId: raw.trim() };
+          if (this.#tenancy.enabled && scope.scope?.tenants && scope.scope.tenants.length === 1) {
+            return { ok: true, tenantId: scope.scope.tenants[0] };
+          }
+          return { ok: true };
+        };
+
+        // GET /agent/governance/memory/banks
+        router.get(g('memory/banks'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok) return ctx.response.json({ banks: [] });
+          const res = await memHandlers.listBanks(
+            tenant.tenantId !== undefined ? { tenantId: tenant.tenantId } : {},
+          );
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // POST /agent/governance/memory/banks
+        router.post(g('memory/banks'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const res = await memHandlers.upsertBank(ctx.request.body());
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // DELETE /agent/governance/memory/banks/:bankId
+        router.delete(g('memory/banks/:bankId'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok)
+            return ctx.response.status(404).json({ message: 'memory bank not found' });
+          const res = await memHandlers.purgeBank(ctx.params.bankId, tenant.tenantId);
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // GET /agent/governance/memory/banks/:bankId/units
+        router.get(g('memory/banks/:bankId/units'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok)
+            return ctx.response.json({ bankId: ctx.params.bankId, total: 0, items: [] });
+          const res = await memHandlers.listUnits(ctx.params.bankId, {
+            ...(tenant.tenantId !== undefined ? { tenantId: tenant.tenantId } : {}),
+            kind: ctx.request.input('kind'),
+            includeSuperseded: ctx.request.input('includeSuperseded'),
+            q: ctx.request.input('q'),
+            limit: ctx.request.input('limit'),
+            offset: ctx.request.input('offset'),
+          });
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // DELETE /agent/governance/memory/banks/:bankId/units/:unitId
+        router.delete(g('memory/banks/:bankId/units/:unitId'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok)
+            return ctx.response.status(404).json({ message: 'memory unit not found' });
+          const res = await memHandlers.deleteUnit(
+            ctx.params.bankId,
+            ctx.params.unitId,
+            tenant.tenantId,
+          );
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // GET /agent/governance/memory/banks/:bankId/entities
+        router.get(g('memory/banks/:bankId/entities'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok) return ctx.response.json({ bankId: ctx.params.bankId, entities: [] });
+          const res = await memHandlers.listEntities(ctx.params.bankId, tenant.tenantId);
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // GET /agent/governance/memory/banks/:bankId/mental-models
+        router.get(g('memory/banks/:bankId/mental-models'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok) return ctx.response.json({ bankId: ctx.params.bankId, mentalModels: [] });
+          const res = await memHandlers.listMentalModels(ctx.params.bankId, tenant.tenantId);
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // POST /agent/governance/memory/banks/:bankId/recall
+        router.post(g('memory/banks/:bankId/recall'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok)
+            return ctx.response.status(404).json({ message: 'memory bank not found' });
+          const res = await memHandlers.recallDebug(
+            ctx.params.bankId,
+            ctx.request.body(),
+            tenant.tenantId,
+          );
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // POST /agent/governance/memory/banks/:bankId/consolidate
+        router.post(g('memory/banks/:bankId/consolidate'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok)
+            return ctx.response.status(404).json({ message: 'memory bank not found' });
+          const actorId = await this.#consoleActorId(ctx, actorResolver, verdict.actor);
+          const res = await memHandlers.triggerConsolidate(
+            ctx.params.bankId,
+            ctx.request.body(),
+            tenant.tenantId,
+            actorId,
+          );
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // POST /agent/governance/memory/banks/:bankId/reembed
+        router.post(g('memory/banks/:bankId/reembed'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok)
+            return ctx.response.status(404).json({ message: 'memory bank not found' });
+          const res = await memHandlers.triggerReembed(ctx.params.bankId, tenant.tenantId);
+          return ctx.response.status(res.status).json(res.body);
         });
       }
     }

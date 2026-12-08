@@ -262,8 +262,16 @@ describe('attachments over HTTP', () => {
           await fetch(`${url}/agent/threads/${threadId}`, { headers: json('u1') })
         ).json()) as ThreadDetail
       ).messages[0]?.attachments?.[0]?.url;
-    expect(await read()).toBe('https://s3.test/v2');
-    expect(await read()).toBe('https://s3.test/v3');
+    // Each read mints a fresh url. Not exact numbers: the turn itself also re-mints the history
+    // url inside `load:thread` (#734), so how many were minted before the first read depends on it.
+    const first = await read();
+    const second = await read();
+    expect(first).toMatch(/^https:\/\/s3\.test\/v\d+$/);
+    expect(second).toMatch(/^https:\/\/s3\.test\/v\d+$/);
+    expect(second).not.toBe(first);
+    expect(Number(second?.slice('https://s3.test/v'.length))).toBe(
+      Number(first?.slice('https://s3.test/v'.length)) + 1,
+    );
   });
 
   it('answers 501 for refs when attachments are off', async () => {

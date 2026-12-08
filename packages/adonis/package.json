@@ -78,6 +78,16 @@
       "import": "./dist/src/mcp/index.js",
       "default": "./dist/src/mcp/index.js"
     },
+    "./memory": {
+      "types": "./dist/src/memory/index.d.ts",
+      "import": "./dist/src/memory/index.js",
+      "default": "./dist/src/memory/index.js"
+    },
+    "./memory/durable": {
+      "types": "./dist/src/memory/durable-workflows.d.ts",
+      "import": "./dist/src/memory/durable-workflows.js",
+      "default": "./dist/src/memory/durable-workflows.js"
+    },
     "./dev-tools": {
       "types": "./dist/src/dev-tools/index.d.ts",
       "import": "./dist/src/dev-tools/index.js",
@@ -344,8 +354,10 @@
     "@adonisjs/assembler": "^8.4.0",
     "@adonisjs/core": "^7.3.0",
     "@adonisjs/lucid": "^22.4.0",
+    "@adonisjs/queue": ">=0.7.0 <1.0.0",
     "@adonisjs/redis": "^9.2.0 || ^10.0.0 || ^11.0.0",
     "@ai-sdk/react": "^4.0.0",
+    "@huggingface/transformers": ">=3.0.0 <5.0.0",
     "@json-render/react": ">=0.21.0 <1.0.0",
     "@qdrant/js-client-rest": "^1.11.0",
     "@resvg/resvg-js": "^2.6.0",
@@ -386,6 +398,9 @@
       "optional": true
     },
     "@adonisjs/lucid": {
+      "optional": true
+    },
+    "@adonisjs/queue": {
       "optional": true
     },
     "@adonisjs/redis": {
@@ -480,6 +495,9 @@
     },
     "@adonis-agora/authkit-client": {
       "optional": true
+    },
+    "@huggingface/transformers": {
+      "optional": true
     }
   },
   "devDependencies": {
@@ -502,6 +520,7 @@
     "@emotion/react": "11.14.0",
     "@emotion/styled": "11.14.1",
     "@fontsource-variable/geist": "5.3.0",
+    "@huggingface/transformers": "4.3.2",
     "@json-render/core": "0.23.2",
     "@json-render/react": "0.23.2",
     "@mui/material": "9.6.0",

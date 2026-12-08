@@ -1,0 +1,627 @@
+import { keywordTerms } from '../rag/lexical-query.js';
+import { cosineSimilarity } from '../rag/memory-vector-store.js';
+import { type EmbeddingProvider, embedCountingUsage } from '../spi/embedding-provider.js';
+import type { Reranker } from '../spi/reranker.js';
+import {
+  type MemoryBudget,
+  type MemoryEntity,
+  type MemoryMentalModel,
+  type MemoryNetwork,
+  MemoryScopeError,
+  type MemoryStore,
+  type MemoryUnit,
+  type MemoryUsageEvent,
+  type RecallableNetwork,
+  type RecallHit,
+  type RecallInput,
+  type RecallResult,
+  type RecallScopeFilter,
+} from './types.js';
+import type { MemoryVectorIndex } from './vector-index.js';
+
+const RRF_K = 60;
+/** How many candidates each database-side leg (vector, text, time) brings to the fusion. */
+const CANDIDATES_PER_LEG = 100;
+/** Without a vector index, recall ranks this many of the bank's most recent units in process. */
+const SCAN_WINDOW = 500;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Approximate token count (conservative 4 chars/token) for budget enforcement. */
+export function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+/** Hard scope-tag gate applied BEFORE ranking so cross-channel/tenant data never leaks. */
+export function matchesScopeFilter(
+  unitScopeTags: readonly string[],
+  filter?: RecallScopeFilter,
+): boolean {
+  if (!filter) return true;
+  if (filter.deniedTags && filter.deniedTags.length > 0) {
+    const denied = new Set(filter.deniedTags);
+    for (const tag of unitScopeTags) {
+      if (denied.has(tag)) return false;
+    }
+  }
+  if (unitScopeTags.length === 0) {
+    return filter.strictTagsOnly !== true;
+  }
+  if (!filter.allowedTags) {
+    // Fail-closed: tagged units require an explicit `allowedTags` list to be visible.
+    return false;
+  }
+  const allowed = new Set(filter.allowedTags);
+  return unitScopeTags.some((tag) => allowed.has(tag));
+}
+
+/**
+ * Lightweight bilingual (PT-BR + EN) temporal cue parser for the 4th retrieval channel.
+ * Detects relative windows ("ontem", "semana passada", "last month", "hoje") and ISO dates.
+ */
+export function inferTemporalRange(
+  query: string,
+  now: Date = new Date(),
+): { from?: string; to?: string } | null {
+  const lower = query.toLowerCase();
+  const isoMatch = /\b(\d{4})-(\d{2})(?:-(\d{2}))?\b/.exec(lower);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]) - 1;
+    if (isoMatch[3]) {
+      const day = Number(isoMatch[3]);
+      const start = new Date(Date.UTC(year, month, day, 0, 0, 0));
+      const end = new Date(Date.UTC(year, month, day, 23, 59, 59, 999));
+      return { from: start.toISOString(), to: end.toISOString() };
+    }
+    const start = new Date(Date.UTC(year, month, 1, 0, 0, 0));
+    const end = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59, 999));
+    return { from: start.toISOString(), to: end.toISOString() };
+  }
+
+  const nowMs = now.getTime();
+  if (/\b(hoje|today)\b/.test(lower)) {
+    return { from: new Date(nowMs - DAY_MS).toISOString(), to: now.toISOString() };
+  }
+  if (/\b(ontem|yesterday)\b/.test(lower)) {
+    return {
+      from: new Date(nowMs - 2 * DAY_MS).toISOString(),
+      to: new Date(nowMs).toISOString(),
+    };
+  }
+  if (/\b(semana passada|última semana|ultima semana|last week|past week)\b/.test(lower)) {
+    return { from: new Date(nowMs - 10 * DAY_MS).toISOString(), to: now.toISOString() };
+  }
+  if (/\b(mês passado|mes passado|último mês|ultimo mes|last month|past month)\b/.test(lower)) {
+    return { from: new Date(nowMs - 35 * DAY_MS).toISOString(), to: now.toISOString() };
+  }
+  return null;
+}
+
+function normalizeDateBound(value?: string | Date): number | null {
+  if (value === undefined) return null;
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function normalizeForMatch(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase();
+}
+
+/** Matches entities mentioned by canonical name or alias inside `query`. */
+export function matchQueryEntities(
+  query: string,
+  entities: readonly MemoryEntity[],
+): MemoryEntity[] {
+  const normalizedQuery = normalizeForMatch(query);
+  if (!normalizedQuery.trim()) return [];
+  const matched: MemoryEntity[] = [];
+  for (const entity of entities) {
+    const names = [entity.canonicalName, ...entity.aliases]
+      .map(normalizeForMatch)
+      .filter((name) => name.length >= 2);
+    if (names.some((name) => normalizedQuery.includes(name))) {
+      matched.push(entity);
+    }
+  }
+  return matched;
+}
+
+/** BM25-style IDF-weighted lexical match over candidate texts using `keywordTerms`. */
+function lexicalScores(
+  queryTerms: readonly string[],
+  docs: ReadonlyArray<{ id: string; text: string }>,
+): Map<string, number> {
+  const scores = new Map<string, number>();
+  if (queryTerms.length === 0 || docs.length === 0) return scores;
+
+  const normalizedTerms = queryTerms.map(normalizeForMatch);
+  const docTokens = docs.map((doc) => ({
+    id: doc.id,
+    normalized: normalizeForMatch(doc.text),
+  }));
+
+  const df = new Map<string, number>();
+  for (const term of normalizedTerms) {
+    let count = 0;
+    for (const doc of docTokens) {
+      if (doc.normalized.includes(term)) count++;
+    }
+    df.set(term, count);
+  }
+
+  const totalDocs = docs.length;
+  for (const doc of docTokens) {
+    let score = 0;
+    for (const term of normalizedTerms) {
+      const freq = df.get(term) ?? 0;
+      if (freq === 0) continue;
+      if (doc.normalized.includes(term)) {
+        const idf = Math.log(1 + (totalDocs - freq + 0.5) / (freq + 0.5));
+        score += Math.max(0.1, idf);
+      }
+    }
+    if (score > 0) scores.set(doc.id, score);
+  }
+  return scores;
+}
+
+function rankMap(scores: ReadonlyMap<string, number>): Map<string, number> {
+  const sorted = [...scores.entries()].filter(([, value]) => value > 0).sort((a, b) => b[1] - a[1]);
+  const ranks = new Map<string, number>();
+  for (let idx = 0; idx < sorted.length; idx++) {
+    const entry = sorted[idx];
+    if (entry) ranks.set(entry[0], idx + 1);
+  }
+  return ranks;
+}
+
+function budgetSettings(budget: MemoryBudget): {
+  defaultLimit: number;
+  maxHops: number;
+  useReranker: boolean;
+} {
+  if (budget === 'low') return { defaultLimit: 8, maxHops: 1, useReranker: false };
+  if (budget === 'high') return { defaultLimit: 24, maxHops: 2, useReranker: true };
+  return { defaultLimit: 14, maxHops: 2, useReranker: true };
+}
+
+export interface HybridRecallDeps {
+  store: MemoryStore;
+  embedder?: () => Promise<EmbeddingProvider | undefined>;
+  /** The model id stamped on vectors by `embedder`: only same-model vectors are compared. */
+  embeddingModel?: string | undefined;
+  /**
+   * Where unit vectors live. With one, every leg selects its candidates in the database and only
+   * those are loaded; without one, the bank's {@link SCAN_WINDOW} most recent units are ranked.
+   */
+  vectorIndex?: MemoryVectorIndex | undefined;
+  reranker?: Reranker;
+  defaultMaxTokens?: number;
+  onUsage?: (event: MemoryUsageEvent) => void | Promise<void>;
+  now?: () => Date;
+}
+
+/**
+ * 4-way parallel hybrid recall (semantic + lexical + entity graph + temporal) fused with RRF,
+ * optional cross-encoder reranking, and strict fail-closed bank + scope-tag isolation.
+ */
+export async function hybridRecall(
+  input: RecallInput,
+  deps: HybridRecallDeps,
+): Promise<RecallResult> {
+  const bankId = input.bankId?.trim();
+  if (!bankId) {
+    throw new MemoryScopeError('memory.recall requires a non-empty bankId');
+  }
+
+  const budget: MemoryBudget = input.budget ?? 'mid';
+  const { defaultLimit, maxHops, useReranker } = budgetSettings(budget);
+  const limit = Math.max(1, input.limit ?? defaultLimit);
+  const maxTokens = input.maxTokens ?? deps.defaultMaxTokens ?? 1200;
+  const now = deps.now ? deps.now() : new Date();
+
+  const requestedKinds: ReadonlySet<RecallableNetwork> = new Set(
+    input.kinds && input.kinds.length > 0
+      ? input.kinds
+      : (['world', 'experience', 'observation', 'mental_model'] as const),
+  );
+  const wantUnits =
+    requestedKinds.has('world') ||
+    requestedKinds.has('experience') ||
+    requestedKinds.has('observation');
+  const wantMentalModels = requestedKinds.has('mental_model');
+
+  const inferredTime = input.timeRange ? null : inferTemporalRange(input.query, now);
+  const fromMs = normalizeDateBound(input.timeRange?.from ?? inferredTime?.from);
+  const toMs = normalizeDateBound(input.timeRange?.to ?? inferredTime?.to);
+
+  const unitKinds = (['world', 'experience', 'observation'] as const).filter((kind) =>
+    requestedKinds.has(kind),
+  ) as MemoryNetwork[];
+  const includeSuperseded = input.includeSuperseded ?? false;
+  const candidateQuery = {
+    bankId,
+    ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+    kinds: unitKinds,
+    includeSuperseded,
+    ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+    limit: CANDIDATES_PER_LEG,
+  };
+  const terms = keywordTerms(input.query, 24);
+
+  // Entities, mental models and the query embedding are needed by every path.
+  const [allEntities, allMentalModels, queryEmbedding] = await Promise.all([
+    deps.store.listEntities(bankId, input.tenantId),
+    wantMentalModels
+      ? deps.store.listMentalModels(bankId, input.tenantId)
+      : Promise.resolve([] as MemoryMentalModel[]),
+    (async (): Promise<number[] | null> => {
+      if (!deps.embedder || !input.query.trim()) return null;
+      const provider = await deps.embedder();
+      if (!provider) return null;
+      const res = await embedCountingUsage(provider, [input.query]);
+      if (res.usage && deps.onUsage) {
+        await deps.onUsage({
+          feature: 'memory_embed',
+          actorRef: input.actorRef ?? null,
+          tenantId: input.tenantId ?? null,
+          bankId,
+          ...(res.usage.modelId !== undefined ? { modelId: res.usage.modelId } : {}),
+          inputTokens: res.usage.inputTokens,
+          outputTokens: 0,
+        });
+      }
+      return res.vectors[0] ?? null;
+    })(),
+  ]);
+
+  // Channel 3: Entity graph seeds + 1-2 hop traversal
+  const matchedEntities = matchQueryEntities(input.query, allEntities);
+  const entityUnitIds =
+    matchedEntities.length > 0
+      ? await deps.store.getUnitIdsByEntityIds(
+          bankId,
+          matchedEntities.map((entity) => entity.id),
+        )
+      : [];
+
+  const graphWeights =
+    entityUnitIds.length > 0
+      ? await deps.store.getLinkedUnitIds(bankId, entityUnitIds, maxHops)
+      : new Map<string, number>();
+
+  // Direct entity mentions receive score 1.0; 1-hop neighbors keep decayed link weight.
+  const graphScores = new Map<string, number>();
+  for (const unitId of entityUnitIds) {
+    graphScores.set(unitId, 1.0);
+  }
+  for (const [unitId, weight] of graphWeights.entries()) {
+    graphScores.set(unitId, Math.max(graphScores.get(unitId) ?? 0, weight));
+  }
+
+  // Channel 1 (units): semantic scores, from the vector index or computed in process below.
+  const semanticScores = new Map<string, number>();
+  let loadedUnits: MemoryUnit[] = [];
+
+  if (wantUnits && deps.vectorIndex) {
+    const fromIso = fromMs !== null ? new Date(fromMs).toISOString() : undefined;
+    const toIso = toMs !== null ? new Date(toMs).toISOString() : undefined;
+    const [vectorHits, lexicalIds, temporalIds] = await Promise.all([
+      queryEmbedding && deps.embeddingModel
+        ? deps.vectorIndex.search({
+            ...candidateQuery,
+            model: deps.embeddingModel,
+            vector: queryEmbedding,
+            topK: CANDIDATES_PER_LEG,
+          })
+        : Promise.resolve([]),
+      deps.store.lexicalCandidateIds
+        ? deps.store.lexicalCandidateIds({ ...candidateQuery, terms })
+        : Promise.resolve(null),
+      deps.store.temporalCandidateIds
+        ? deps.store.temporalCandidateIds({ ...candidateQuery, from: fromIso, to: toIso })
+        : Promise.resolve([] as string[]),
+    ]);
+    for (const hit of vectorHits) {
+      if (hit.score > 0) semanticScores.set(hit.unitId, hit.score);
+    }
+    const ids = new Set<string>([
+      ...vectorHits.map((hit) => hit.unitId),
+      ...(lexicalIds ?? []),
+      ...temporalIds,
+      ...graphScores.keys(),
+    ]);
+    loadedUnits = await deps.store.getUnitsByIds(bankId, [...ids]);
+    if (lexicalIds === null) {
+      // The store cannot search text (SQLite, MySQL): the lexical leg scans the recent window.
+      const recent = await deps.store.listUnits({
+        bankId,
+        ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+        includeSuperseded,
+        ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+        limit: SCAN_WINDOW,
+      });
+      const seen = new Set(loadedUnits.map((unit) => unit.id));
+      loadedUnits.push(...recent.items.filter((unit) => !seen.has(unit.id)));
+    }
+  } else if (wantUnits) {
+    loadedUnits = (
+      await deps.store.listUnits({
+        bankId,
+        ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+        includeSuperseded,
+        ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+        limit: SCAN_WINDOW,
+      })
+    ).items;
+  }
+
+  // Hard filter units by bank, tenant, kind & scopeFilter (defense in depth: a vector index or a
+  // store may filter loosely, never leak).
+  const candidateUnits = loadedUnits.filter(
+    (unit) =>
+      unit.bankId === bankId &&
+      unit.deletedAt === null &&
+      (input.tenantId === undefined || unit.tenantId === input.tenantId) &&
+      requestedKinds.has(unit.kind) &&
+      (includeSuperseded || unit.validUntil === null) &&
+      matchesScopeFilter(unit.scopeTags, input.scopeFilter),
+  );
+
+  // If caller asked for strict tag isolation, mental models (bank-wide) are excluded.
+  const candidateModels = input.scopeFilter?.strictTagsOnly ? [] : allMentalModels;
+
+  // Build unified candidate list (units + mental models)
+  type Candidate =
+    | {
+        id: string;
+        type: 'unit';
+        unit: MemoryUnit;
+        text: string;
+        occurredAt: string;
+        embedding: number[] | null;
+      }
+    | {
+        id: string;
+        type: 'mental_model';
+        model: MemoryMentalModel;
+        text: string;
+        occurredAt: string;
+        embedding: number[] | null;
+      };
+
+  const candidates: Candidate[] = [
+    ...candidateUnits.map((unit) => ({
+      id: unit.id,
+      type: 'unit' as const,
+      unit,
+      text: unit.context ? `${unit.content} ${unit.context}` : unit.content,
+      occurredAt: unit.occurredAt,
+      embedding: unit.embedding,
+    })),
+    ...candidateModels.map((model) => ({
+      id: `mm:${model.id}`,
+      type: 'mental_model' as const,
+      model,
+      text: `${model.title}: ${model.content}`,
+      occurredAt: model.lastRefreshedAt,
+      embedding: model.embedding,
+    })),
+  ];
+
+  // Channel 1: Semantic similarity for what the index did not score (mental models, scan mode).
+  if (queryEmbedding) {
+    for (const candidate of candidates) {
+      if (semanticScores.has(candidate.id)) continue;
+      if (candidate.type === 'unit' && deps.vectorIndex) continue;
+      if (!candidate.embedding || candidate.embedding.length !== queryEmbedding.length) continue;
+      if (
+        candidate.type === 'unit' &&
+        deps.embeddingModel !== undefined &&
+        candidate.unit.embeddingModel !== null &&
+        candidate.unit.embeddingModel !== deps.embeddingModel
+      ) {
+        continue;
+      }
+      const sim = cosineSimilarity(queryEmbedding, candidate.embedding);
+      if (sim > 0) semanticScores.set(candidate.id, sim);
+    }
+  }
+
+  // Channel 2: Lexical search
+  const lexScores = lexicalScores(
+    terms,
+    candidates.map((c) => ({ id: c.id, text: c.text })),
+  );
+
+  // Channel 4: Temporal match + recency
+  const temporalScores = new Map<string, number>();
+  const nowMs = now.getTime();
+  for (const candidate of candidates) {
+    const ts = Date.parse(candidate.occurredAt);
+    if (!Number.isFinite(ts)) continue;
+    if (fromMs !== null || toMs !== null) {
+      const inFrom = fromMs === null || ts >= fromMs;
+      const inTo = toMs === null || ts <= toMs;
+      if (inFrom && inTo) {
+        temporalScores.set(candidate.id, 1.0);
+      } else {
+        const distDays = Math.min(
+          fromMs !== null && ts < fromMs ? (fromMs - ts) / DAY_MS : Number.POSITIVE_INFINITY,
+          toMs !== null && ts > toMs ? (ts - toMs) / DAY_MS : Number.POSITIVE_INFINITY,
+        );
+        const decay = 1 / (1 + distDays / 7);
+        if (decay > 0.1) temporalScores.set(candidate.id, decay * 0.4);
+      }
+    } else {
+      const ageDays = Math.max(0, (nowMs - ts) / DAY_MS);
+      // Gentle recency tie-breaker (half-life ~30 days)
+      temporalScores.set(candidate.id, 1 / (1 + ageDays / 30));
+    }
+  }
+
+  // Reciprocal Rank Fusion (RRF) across all 4 channels
+  const semRanks = rankMap(semanticScores);
+  const lexRanks = rankMap(lexScores);
+  const graphRanks = rankMap(graphScores);
+  const tempRanks = rankMap(temporalScores);
+
+  const scored: Array<{
+    candidate: Candidate;
+    hasContentMatch: boolean;
+    scores: {
+      semantic: number;
+      lexical: number;
+      graph: number;
+      temporal: number;
+      rrf: number;
+      rerank?: number;
+    };
+  }> = candidates.map((candidate) => {
+    const semR = semRanks.get(candidate.id);
+    const lexR = lexRanks.get(candidate.id);
+    const graphR = graphRanks.get(candidate.id);
+    const tempR = tempRanks.get(candidate.id);
+
+    const hasContentMatch =
+      semR !== undefined || lexR !== undefined || graphR !== undefined || !input.query.trim();
+
+    let rrf = 0;
+    if (semR !== undefined) rrf += 1.2 / (RRF_K + semR);
+    if (lexR !== undefined) rrf += 1.0 / (RRF_K + lexR);
+    if (graphR !== undefined) rrf += 1.1 / (RRF_K + graphR);
+    // Temporal boost adds strongly when an explicit/inferred time range was requested, otherwise tie-breaks.
+    if (tempR !== undefined) {
+      const weight = fromMs !== null || toMs !== null ? 0.9 : 0.25;
+      rrf += weight / (RRF_K + tempR);
+    }
+
+    // Pinned units always surface cleanly
+    if (candidate.type === 'unit' && candidate.unit.pinned) {
+      rrf += 0.05;
+    }
+
+    return {
+      candidate,
+      hasContentMatch,
+      scores: {
+        semantic: semanticScores.get(candidate.id) ?? 0,
+        lexical: lexScores.get(candidate.id) ?? 0,
+        graph: graphScores.get(candidate.id) ?? 0,
+        temporal: temporalScores.get(candidate.id) ?? 0,
+        rrf,
+      },
+    };
+  });
+
+  // Keep relevant candidates (or all when query is empty / temporal-only)
+  const relevant = scored
+    .filter((entry) => {
+      if (entry.candidate.type === 'unit' && entry.candidate.unit.pinned) return true;
+      if (entry.hasContentMatch) return true;
+      if (fromMs !== null || toMs !== null) return entry.scores.temporal >= 0.9;
+      return false;
+    })
+    .sort((a, b) => b.scores.rrf - a.scores.rrf);
+
+  let topSlice = relevant.slice(0, Math.min(relevant.length, limit * 2));
+
+  // Optional cross-encoder reranker on mid/high budgets
+  if (useReranker && deps.reranker && input.query.trim() && topSlice.length > 1) {
+    const passages = topSlice.map((entry) => ({
+      id: entry.candidate.id,
+      text: entry.candidate.text,
+      score: entry.scores.rrf,
+    }));
+    const reranked = await deps.reranker.rerank(input.query, passages, { topK: limit });
+    const byId = new Map(topSlice.map((entry) => [entry.candidate.id, entry]));
+    const ordered: typeof topSlice = [];
+    for (const passage of reranked) {
+      const found = byId.get(passage.id ?? '');
+      if (found) {
+        ordered.push({
+          ...found,
+          scores: {
+            ...found.scores,
+            ...(passage.score !== undefined ? { rerank: passage.score } : {}),
+          },
+        });
+      }
+    }
+    if (ordered.length > 0) topSlice = ordered;
+  }
+
+  // Fetch entity names for the winning units
+  const winningUnitIds = topSlice
+    .filter((entry) => entry.candidate.type === 'unit')
+    .map((entry) => entry.candidate.id);
+  const entityNamesByUnit =
+    winningUnitIds.length > 0
+      ? await deps.store.getUnitEntityNames(bankId, winningUnitIds)
+      : new Map<string, string[]>();
+
+  // Enforce limit + token budget
+  const hits: RecallHit[] = [];
+  let usedTokens = 0;
+  let truncatedByTokens = false;
+
+  for (const entry of topSlice) {
+    if (hits.length >= limit) break;
+    const hit: RecallHit =
+      entry.candidate.type === 'unit'
+        ? {
+            type: 'unit',
+            id: entry.candidate.unit.id,
+            kind: entry.candidate.unit.kind,
+            content: entry.candidate.unit.content,
+            context: entry.candidate.unit.context,
+            occurredAt: entry.candidate.unit.occurredAt,
+            validUntil: entry.candidate.unit.validUntil,
+            supersededBy: entry.candidate.unit.supersededBy,
+            confidence: entry.candidate.unit.confidence,
+            sourceType: entry.candidate.unit.sourceType,
+            sourceId: entry.candidate.unit.sourceId,
+            scopeTags: entry.candidate.unit.scopeTags,
+            entities: entityNamesByUnit.get(entry.candidate.unit.id) ?? [],
+            scores: entry.scores,
+          }
+        : {
+            type: 'mental_model',
+            id: entry.candidate.model.id,
+            kind: 'mental_model',
+            content: `${entry.candidate.model.title}: ${entry.candidate.model.content}`,
+            context: `mental_model:${entry.candidate.model.key}`,
+            occurredAt: entry.candidate.model.lastRefreshedAt,
+            validUntil: null,
+            supersededBy: null,
+            confidence: entry.candidate.model.confidence,
+            sourceType: 'mental_model',
+            sourceId: entry.candidate.model.key,
+            scopeTags: [],
+            entities: [],
+            scores: entry.scores,
+          };
+
+    const cost = estimateTokens(hit.content);
+    if (hits.length > 0 && usedTokens + cost > maxTokens) {
+      truncatedByTokens = true;
+      break;
+    }
+    usedTokens += cost;
+    hits.push(hit);
+  }
+
+  return {
+    bankId,
+    query: input.query,
+    budget,
+    inferredTimeRange: inferredTime,
+    matchedEntities,
+    hits,
+    totalCandidates: candidates.length,
+    truncatedByTokens,
+  };
+}

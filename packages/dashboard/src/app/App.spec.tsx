@@ -73,6 +73,7 @@ describe('<App> shell', () => {
       '#genui',
       '#approvals',
       '#quota',
+      '#memory',
       '#toolstats',
       '#pricing',
     ]);

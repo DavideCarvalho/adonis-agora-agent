@@ -1,0 +1,581 @@
+import { randomUUID } from 'node:crypto';
+import { matchesScopeFilter } from './retrieval.js';
+import type {
+  ForgetInput,
+  ListUnitsFilter,
+  ListUnitsResult,
+  MemoryBank,
+  MemoryBankStats,
+  MemoryEntity,
+  MemoryEntityType,
+  MemoryLink,
+  MemoryMentalModel,
+  MemoryStore,
+  MemoryUnit,
+  UpsertMemoryBankInput,
+} from './types.js';
+
+function normalizeEntityName(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function slugify(value: string): string {
+  const slug = value
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'bank';
+}
+
+function matchesTenant(recordTenantId: string | null, filterTenantId?: string | null): boolean {
+  if (filterTenantId === undefined) return true;
+  return recordTenantId === filterTenantId;
+}
+
+/**
+ * In-memory implementation of {@link MemoryStore} for unit tests, local prototypes,
+ * and zero-database setups. Implements the full bitemporal, entity-graph, and scope-tag contract.
+ */
+export class InMemoryMemoryStore implements MemoryStore {
+  readonly #banks = new Map<string, MemoryBank>();
+  readonly #units = new Map<string, MemoryUnit>();
+  readonly #entities = new Map<string, MemoryEntity>();
+  readonly #unitEntities = new Map<string, Set<string>>(); // unitId -> Set<entityId>
+  readonly #entityUnits = new Map<string, Set<string>>(); // entityId -> Set<unitId>
+  readonly #links = new Map<string, MemoryLink>();
+  readonly #mentalModels = new Map<string, MemoryMentalModel>(); // `${bankId}::${key}`
+  readonly #ingests = new Set<string>(); // `${bankId}::${idempotencyKey}`
+
+  async upsertBank(input: UpsertMemoryBankInput): Promise<MemoryBank> {
+    const now = new Date().toISOString();
+    const existing = this.#banks.get(input.id);
+    if (existing) {
+      const updated: MemoryBank = {
+        ...existing,
+        tenantId: input.tenantId !== undefined ? input.tenantId : existing.tenantId,
+        slug: input.slug ?? existing.slug,
+        name: input.name ?? existing.name,
+        kind: input.kind ?? existing.kind,
+        mission: input.mission !== undefined ? input.mission : existing.mission,
+        disposition: input.disposition !== undefined ? input.disposition : existing.disposition,
+        metadata: input.metadata !== undefined ? { ...input.metadata } : existing.metadata,
+        updatedAt: now,
+      };
+      this.#banks.set(input.id, updated);
+      return { ...updated };
+    }
+
+    const bank: MemoryBank = {
+      id: input.id,
+      tenantId: input.tenantId ?? null,
+      slug: input.slug ?? slugify(input.name ?? input.id),
+      name: input.name ?? input.id,
+      kind: input.kind ?? 'custom',
+      mission: input.mission ?? null,
+      disposition: input.disposition ?? null,
+      metadata: input.metadata ? { ...input.metadata } : {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.#banks.set(bank.id, bank);
+    return { ...bank };
+  }
+
+  async getBank(bankId: string, tenantId?: string | null): Promise<MemoryBank | null> {
+    const bank = this.#banks.get(bankId);
+    if (!bank) return null;
+    if (!matchesTenant(bank.tenantId, tenantId)) return null;
+    return { ...bank };
+  }
+
+  async listBanks(filter?: { tenantId?: string | null }): Promise<MemoryBankStats[]> {
+    const stats: MemoryBankStats[] = [];
+    for (const bank of this.#banks.values()) {
+      if (!matchesTenant(bank.tenantId, filter?.tenantId)) continue;
+      let total = 0;
+      let world = 0;
+      let experience = 0;
+      let observation = 0;
+      let superseded = 0;
+      let lastObservedAt: string | null = null;
+
+      for (const unit of this.#units.values()) {
+        if (unit.bankId !== bank.id || unit.deletedAt !== null) continue;
+        total++;
+        if (unit.kind === 'world') world++;
+        else if (unit.kind === 'experience') experience++;
+        else if (unit.kind === 'observation') observation++;
+        if (unit.validUntil !== null) superseded++;
+        if (lastObservedAt === null || unit.observedAt > lastObservedAt) {
+          lastObservedAt = unit.observedAt;
+        }
+      }
+
+      let entityCount = 0;
+      for (const entity of this.#entities.values()) {
+        if (entity.bankId === bank.id) entityCount++;
+      }
+
+      let mentalModelCount = 0;
+      for (const model of this.#mentalModels.values()) {
+        if (model.bankId === bank.id) mentalModelCount++;
+      }
+
+      stats.push({
+        bank: { ...bank },
+        unitCounts: { total, world, experience, observation, superseded },
+        entityCount,
+        mentalModelCount,
+        lastObservedAt,
+      });
+    }
+    return stats.sort((a, b) => b.bank.updatedAt.localeCompare(a.bank.updatedAt));
+  }
+
+  async purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
+    const bank = this.#banks.get(bankId);
+    if (!bank || !matchesTenant(bank.tenantId, tenantId)) return false;
+    this.#banks.delete(bankId);
+
+    for (const [id, unit] of this.#units.entries()) {
+      if (unit.bankId === bankId) {
+        this.#units.delete(id);
+        this.#removeUnitReferences(id);
+      }
+    }
+    for (const [id, entity] of this.#entities.entries()) {
+      if (entity.bankId === bankId) {
+        this.#entities.delete(id);
+        this.#entityUnits.delete(id);
+      }
+    }
+    for (const [id, link] of this.#links.entries()) {
+      if (link.bankId === bankId) this.#links.delete(id);
+    }
+    for (const [key, model] of this.#mentalModels.entries()) {
+      if (model.bankId === bankId) this.#mentalModels.delete(key);
+    }
+    const prefix = `${bankId}::`;
+    for (const key of [...this.#ingests]) {
+      if (key.startsWith(prefix)) this.#ingests.delete(key);
+    }
+    return true;
+  }
+
+  async hasIngested(bankId: string, idempotencyKey: string): Promise<boolean> {
+    return this.#ingests.has(`${bankId}::${idempotencyKey}`);
+  }
+
+  async recordIngest(
+    bankId: string,
+    idempotencyKey: string,
+    _documentId: string | null,
+  ): Promise<void> {
+    this.#ingests.add(`${bankId}::${idempotencyKey}`);
+  }
+
+  async insertUnits(
+    units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
+  ): Promise<MemoryUnit[]> {
+    const now = new Date().toISOString();
+    const created: MemoryUnit[] = [];
+    for (const input of units) {
+      const unit: MemoryUnit = {
+        ...input,
+        scopeTags: [...input.scopeTags],
+        embedding: input.embedding ? [...input.embedding] : null,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      };
+      this.#units.set(unit.id, unit);
+      created.push({ ...unit });
+    }
+    return created;
+  }
+
+  async replaceDocumentUnits(
+    bankId: string,
+    documentId: string,
+    units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
+  ): Promise<{ units: MemoryUnit[]; removedIds: string[] }> {
+    const removedIds: string[] = [];
+    for (const [id, unit] of this.#units.entries()) {
+      if (unit.bankId === bankId && unit.documentId === documentId) {
+        this.#units.delete(id);
+        this.#removeUnitReferences(id);
+        removedIds.push(id);
+      }
+    }
+    return { units: await this.insertUnits(units), removedIds };
+  }
+
+  async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
+    const normalizedQuery = filter.query?.trim().toLowerCase() ?? '';
+    const matching: MemoryUnit[] = [];
+
+    for (const unit of this.#units.values()) {
+      if (unit.bankId !== filter.bankId) continue;
+      if (unit.deletedAt !== null) continue;
+      if (!matchesTenant(unit.tenantId, filter.tenantId)) continue;
+      if (filter.kind && unit.kind !== filter.kind) continue;
+      if (filter.documentId !== undefined && unit.documentId !== filter.documentId) continue;
+      if (!filter.includeSuperseded && unit.validUntil !== null) continue;
+      if (!matchesScopeFilter(unit.scopeTags, filter.scopeFilter)) continue;
+      if (normalizedQuery) {
+        const hay = `${unit.content} ${unit.context ?? ''}`.toLowerCase();
+        if (!hay.includes(normalizedQuery)) continue;
+      }
+      matching.push({ ...unit });
+    }
+
+    matching.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+    const offset = Math.max(0, filter.offset ?? 0);
+    const limit = Math.max(1, filter.limit ?? 50);
+    return {
+      items: matching.slice(offset, offset + limit),
+      total: matching.length,
+    };
+  }
+
+  async getUnitsByIds(bankId: string, ids: readonly string[]): Promise<MemoryUnit[]> {
+    const out: MemoryUnit[] = [];
+    for (const id of ids) {
+      const unit = this.#units.get(id);
+      if (unit && unit.bankId === bankId && unit.deletedAt === null) {
+        out.push({ ...unit });
+      }
+    }
+    return out;
+  }
+
+  async supersedeUnit(
+    bankId: string,
+    unitId: string,
+    supersededByUnitId: string,
+    validUntil: string,
+  ): Promise<void> {
+    const unit = this.#units.get(unitId);
+    if (!unit || unit.bankId !== bankId) return;
+    unit.validUntil = validUntil;
+    unit.supersededBy = supersededByUnitId;
+    unit.updatedAt = new Date().toISOString();
+  }
+
+  async deleteUnits(input: ForgetInput): Promise<string[]> {
+    if (!input.unitId && !input.sourceId && !input.documentId) return [];
+    const deleted: string[] = [];
+    for (const [id, unit] of this.#units.entries()) {
+      if (unit.bankId !== input.bankId) continue;
+      if (!matchesTenant(unit.tenantId, input.tenantId)) continue;
+      const hit =
+        (input.unitId !== undefined && unit.id === input.unitId) ||
+        (input.sourceId !== undefined && unit.sourceId === input.sourceId) ||
+        (input.documentId !== undefined && unit.documentId === input.documentId);
+      if (!hit) continue;
+      this.#units.delete(id);
+      this.#removeUnitReferences(id);
+      deleted.push(id);
+    }
+    return deleted;
+  }
+
+  async setUnitEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{ id: string; embedding: number[] | null; model: string | null }>,
+  ): Promise<void> {
+    for (const item of items) {
+      const unit = this.#units.get(item.id);
+      if (!unit || unit.bankId !== bankId) continue;
+      unit.embedding = item.embedding ? [...item.embedding] : null;
+      unit.embeddingModel = item.model;
+      unit.updatedAt = new Date().toISOString();
+    }
+  }
+
+  async listUnitsForReembed(input: {
+    model: string;
+    bankId?: string | undefined;
+    limit: number;
+  }): Promise<MemoryUnit[]> {
+    return [...this.#units.values()]
+      .filter(
+        (unit) =>
+          unit.deletedAt === null &&
+          (input.bankId === undefined || unit.bankId === input.bankId) &&
+          unit.embeddingModel !== input.model,
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .slice(0, Math.max(1, input.limit))
+      .map((unit) => ({ ...unit }));
+  }
+
+  async upsertEntities(
+    bankId: string,
+    tenantId: string | null,
+    entities: Array<{
+      canonicalName: string;
+      entityType: MemoryEntityType;
+      aliases?: string[];
+      summary?: string | null;
+      seenAt: string;
+    }>,
+  ): Promise<MemoryEntity[]> {
+    const byNorm = new Map<string, MemoryEntity>();
+    for (const existing of this.#entities.values()) {
+      if (existing.bankId !== bankId) continue;
+      byNorm.set(normalizeEntityName(existing.canonicalName), existing);
+      for (const alias of existing.aliases) {
+        const normAlias = normalizeEntityName(alias);
+        if (normAlias) byNorm.set(normAlias, existing);
+      }
+    }
+
+    const result: MemoryEntity[] = [];
+    for (const entry of entities) {
+      const canonical = entry.canonicalName.trim();
+      const norm = normalizeEntityName(canonical);
+      if (!norm) continue;
+
+      let existing = byNorm.get(norm);
+      if (!existing && entry.aliases) {
+        for (const alias of entry.aliases) {
+          const found = byNorm.get(normalizeEntityName(alias));
+          if (found) {
+            existing = found;
+            break;
+          }
+        }
+      }
+
+      if (existing) {
+        const aliasSet = new Set(existing.aliases);
+        if (normalizeEntityName(existing.canonicalName) !== norm) {
+          aliasSet.add(canonical);
+        }
+        for (const alias of entry.aliases ?? []) {
+          const trimmed = alias.trim();
+          if (
+            trimmed &&
+            normalizeEntityName(trimmed) !== normalizeEntityName(existing.canonicalName)
+          ) {
+            aliasSet.add(trimmed);
+          }
+        }
+        existing.aliases = [...aliasSet];
+        existing.mentionCount += 1;
+        if (entry.seenAt > existing.lastSeenAt) existing.lastSeenAt = entry.seenAt;
+        if (entry.seenAt < existing.firstSeenAt) existing.firstSeenAt = entry.seenAt;
+        if (entry.summary && !existing.summary) existing.summary = entry.summary;
+        byNorm.set(norm, existing);
+        result.push({ ...existing, aliases: [...existing.aliases] });
+      } else {
+        const entity: MemoryEntity = {
+          id: randomUUID(),
+          bankId,
+          tenantId,
+          canonicalName: canonical,
+          entityType: entry.entityType,
+          aliases: [
+            ...new Set(
+              (entry.aliases ?? [])
+                .map((a) => a.trim())
+                .filter((a) => a && normalizeEntityName(a) !== norm),
+            ),
+          ],
+          summary: entry.summary ?? null,
+          firstSeenAt: entry.seenAt,
+          lastSeenAt: entry.seenAt,
+          mentionCount: 1,
+        };
+        this.#entities.set(entity.id, entity);
+        byNorm.set(norm, entity);
+        for (const alias of entity.aliases) {
+          const normAlias = normalizeEntityName(alias);
+          if (normAlias) byNorm.set(normAlias, entity);
+        }
+        result.push({ ...entity, aliases: [...entity.aliases] });
+      }
+    }
+    return result;
+  }
+
+  async listEntities(bankId: string, tenantId?: string | null): Promise<MemoryEntity[]> {
+    const out: MemoryEntity[] = [];
+    for (const entity of this.#entities.values()) {
+      if (entity.bankId !== bankId) continue;
+      if (!matchesTenant(entity.tenantId, tenantId)) continue;
+      out.push({ ...entity, aliases: [...entity.aliases] });
+    }
+    return out.sort((a, b) => b.mentionCount - a.mentionCount);
+  }
+
+  async updateEntitySummary(bankId: string, entityId: string, summary: string): Promise<void> {
+    const entity = this.#entities.get(entityId);
+    if (!entity || entity.bankId !== bankId) return;
+    entity.summary = summary;
+  }
+
+  async linkUnitEntities(
+    _bankId: string,
+    entries: Array<{ unitId: string; entityId: string; role?: string }>,
+  ): Promise<void> {
+    for (const entry of entries) {
+      let ents = this.#unitEntities.get(entry.unitId);
+      if (!ents) {
+        ents = new Set();
+        this.#unitEntities.set(entry.unitId, ents);
+      }
+      ents.add(entry.entityId);
+
+      let units = this.#entityUnits.get(entry.entityId);
+      if (!units) {
+        units = new Set();
+        this.#entityUnits.set(entry.entityId, units);
+      }
+      units.add(entry.unitId);
+    }
+  }
+
+  async getUnitEntityNames(
+    bankId: string,
+    unitIds: readonly string[],
+  ): Promise<Map<string, string[]>> {
+    const map = new Map<string, string[]>();
+    for (const unitId of unitIds) {
+      const entityIds = this.#unitEntities.get(unitId);
+      if (!entityIds) continue;
+      const names: string[] = [];
+      for (const entityId of entityIds) {
+        const entity = this.#entities.get(entityId);
+        if (entity && entity.bankId === bankId) {
+          names.push(entity.canonicalName);
+        }
+      }
+      if (names.length > 0) map.set(unitId, names);
+    }
+    return map;
+  }
+
+  async getUnitIdsByEntityIds(bankId: string, entityIds: readonly string[]): Promise<string[]> {
+    const unitIds = new Set<string>();
+    for (const entityId of entityIds) {
+      const entity = this.#entities.get(entityId);
+      if (!entity || entity.bankId !== bankId) continue;
+      const linked = this.#entityUnits.get(entityId);
+      if (!linked) continue;
+      for (const uid of linked) {
+        const unit = this.#units.get(uid);
+        if (unit && unit.bankId === bankId && unit.deletedAt === null) {
+          unitIds.add(uid);
+        }
+      }
+    }
+    return [...unitIds];
+  }
+
+  async insertLinks(links: Array<Omit<MemoryLink, 'createdAt'>>): Promise<void> {
+    const now = new Date().toISOString();
+    for (const link of links) {
+      if (link.fromUnitId === link.toUnitId) continue;
+      this.#links.set(link.id, { ...link, createdAt: now });
+    }
+  }
+
+  async getLinkedUnitIds(
+    bankId: string,
+    seedUnitIds: readonly string[],
+    maxHops = 2,
+  ): Promise<Map<string, number>> {
+    const scores = new Map<string, number>();
+    if (seedUnitIds.length === 0 || maxHops <= 0) return scores;
+
+    const bankLinks = [...this.#links.values()].filter((link) => link.bankId === bankId);
+    const seedSet = new Set(seedUnitIds);
+    let frontier = new Map<string, number>(seedUnitIds.map((id) => [id, 1.0]));
+
+    for (let hop = 1; hop <= maxHops; hop++) {
+      const next = new Map<string, number>();
+      const decay = 0.65 ** hop;
+      for (const link of bankLinks) {
+        const fromScore = frontier.get(link.fromUnitId);
+        if (fromScore !== undefined) {
+          const w = Math.min(1, fromScore * link.weight * decay);
+          if (!seedSet.has(link.toUnitId)) {
+            const prev = scores.get(link.toUnitId) ?? 0;
+            if (w > prev) {
+              scores.set(link.toUnitId, w);
+              next.set(link.toUnitId, Math.max(next.get(link.toUnitId) ?? 0, w));
+            }
+          }
+        }
+        const toScore = frontier.get(link.toUnitId);
+        if (toScore !== undefined) {
+          const w = Math.min(1, toScore * link.weight * decay);
+          if (!seedSet.has(link.fromUnitId)) {
+            const prev = scores.get(link.fromUnitId) ?? 0;
+            if (w > prev) {
+              scores.set(link.fromUnitId, w);
+              next.set(link.fromUnitId, Math.max(next.get(link.fromUnitId) ?? 0, w));
+            }
+          }
+        }
+      }
+      if (next.size === 0) break;
+      frontier = next;
+    }
+
+    return scores;
+  }
+
+  async upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel> {
+    const now = new Date().toISOString();
+    const composite = `${model.bankId}::${model.key}`;
+    const existing = this.#mentalModels.get(composite);
+    const saved: MemoryMentalModel = {
+      ...model,
+      id: existing?.id ?? model.id,
+      sourceUnitIds: [...model.sourceUnitIds],
+      embedding: model.embedding ? [...model.embedding] : null,
+      updatedAt: now,
+    };
+    this.#mentalModels.set(composite, saved);
+    return { ...saved };
+  }
+
+  async listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]> {
+    const out: MemoryMentalModel[] = [];
+    for (const model of this.#mentalModels.values()) {
+      if (model.bankId !== bankId) continue;
+      if (!matchesTenant(model.tenantId, tenantId)) continue;
+      out.push({ ...model, sourceUnitIds: [...model.sourceUnitIds] });
+    }
+    return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async deleteMentalModel(bankId: string, key: string): Promise<boolean> {
+    return this.#mentalModels.delete(`${bankId}::${key}`);
+  }
+
+  #removeUnitReferences(unitId: string): void {
+    const ents = this.#unitEntities.get(unitId);
+    if (ents) {
+      for (const eid of ents) {
+        this.#entityUnits.get(eid)?.delete(unitId);
+      }
+      this.#unitEntities.delete(unitId);
+    }
+    for (const [linkId, link] of this.#links.entries()) {
+      if (link.fromUnitId === unitId || link.toUnitId === unitId) {
+        this.#links.delete(linkId);
+      }
+    }
+  }
+}

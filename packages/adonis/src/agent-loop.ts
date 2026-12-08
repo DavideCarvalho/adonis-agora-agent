@@ -14,7 +14,6 @@ import { resolveActionProposalApproval } from './action-proposal-approval.js';
 import { prepareActionProposal } from './action-proposal-preparation.js';
 import { type ActionApprovalMode, actionProposalReceipt } from './action-proposal-receipt.js';
 import { danglingToolCallIds, settleDanglingToolCalls } from './dangling-tool-calls.js';
-import type { AttachmentStagingStore } from './spi/attachment-staging.js';
 import {
   type DetachedDelegationReceipt,
   detachedDelivered,
@@ -48,6 +47,7 @@ import {
   settleElicitation,
 } from './elicitation.js';
 import { renderHistorySummary } from './history-window.js';
+import { formatRecallBlock } from './memory/memory-service.js';
 import {
   buildMemoryBlock,
   type MemoryConfig,
@@ -98,6 +98,7 @@ import type {
 } from './spi/action-proposal-store.js';
 import type { AgentStore, RunStepTiming, ThreadTurnReader } from './spi/agent-store.js';
 import { type ApprovalPolicy, DefaultApprovalPolicy } from './spi/approval-policy.js';
+import type { AttachmentStagingStore } from './spi/attachment-staging.js';
 import type { HistoryWindow, HistoryWindowContext } from './spi/history-window.js';
 import { withSelectedModel } from './spi/model-catalog.js';
 import type { ModelProvider, ModelTurnResult } from './spi/model-provider.js';
@@ -394,6 +395,8 @@ export interface AgentLoopDeps<TOutput = unknown> {
    * one line per memory, bounded by `maxMemories` here and by `maxFactChars` at write time.
    */
   memory?: MemoryConfig;
+  /** Structured Hindsight-style memory bound to this agent when opted in via `AgentDefinition.structuredMemory`. */
+  structuredMemory?: import('./agent-deps.js').AgentDeps['structuredMemory'];
 }
 
 /**
@@ -1189,7 +1192,7 @@ async function readThreadForTurn(
           messages: await reMintAttachments(
             deps,
             input.actor,
-            await settleHistory(deps, page.messages.map(toModel))
+            await settleHistory(deps, page.messages.map(toModel)),
           ),
           title: page.title,
           hasAssistantMessage: page.hasAssistantMessage,
@@ -1205,7 +1208,7 @@ async function readThreadForTurn(
     messages: await reMintAttachments(
       deps,
       input.actor,
-      await settleHistory(deps, window.map(toModel))
+      await settleHistory(deps, window.map(toModel)),
     ),
     title: thread?.title ?? null,
     hasAssistantMessage: stored.some((message) => message.role === 'assistant'),
@@ -3557,6 +3560,70 @@ async function runAgentTurn<TOutput = unknown>(
     }
   }
 
+  // Hindsight-style structured memory auto-recall (opt-in per agent via `structuredMemory`).
+  let structuredMemoryScope:
+    | {
+        bankId: string;
+        tenantId?: string | null;
+        scopeTags?: string[];
+        scopeFilter?: import('./memory/types.js').RecallScopeFilter;
+      }
+    | null
+    | undefined;
+  if (deps.structuredMemory !== undefined) {
+    const sm = deps.structuredMemory;
+    structuredMemoryScope = await hooks.step('structured_memory:scope', async () =>
+      sm.config.resolveBank({
+        actor: input.actor,
+        threadId: input.threadId,
+        ...(input.agentName !== undefined ? { agentName: input.agentName } : {}),
+        ...(input.pageContext !== undefined ? { pageContext: input.pageContext } : {}),
+      }),
+    );
+    if (
+      structuredMemoryScope?.bankId.trim() &&
+      sm.config.autoRecall !== false &&
+      input.userText.trim()
+    ) {
+      const recallOpts = typeof sm.config.autoRecall === 'object' ? sm.config.autoRecall : {};
+      const scope = structuredMemoryScope;
+      const scopeFilter =
+        scope.scopeFilter ??
+        (scope.scopeTags && scope.scopeTags.length > 0
+          ? { allowedTags: scope.scopeTags }
+          : undefined);
+      // Best-effort, like auto-retain: memory that cannot be read (an embedding API down, a
+      // database hiccup) must not take the turn down with it — the agent answers without it.
+      const recallBlock = await hooks.step('structured_memory:recall', async () => {
+        try {
+          return formatRecallBlock(await recallForTurn());
+        } catch (error) {
+          console.warn(
+            `[@adonis-agora/agent] structured_memory auto-recall skipped for thread ${input.threadId}:`,
+            error instanceof Error ? error.message : String(error),
+          );
+          return '';
+        }
+      });
+      async function recallForTurn() {
+        return sm.service.recall({
+          bankId: scope.bankId,
+          tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
+          query: input.userText,
+          budget: recallOpts.budget ?? 'low',
+          limit: recallOpts.limit ?? 8,
+          ...(recallOpts.maxTokens !== undefined ? { maxTokens: recallOpts.maxTokens } : {}),
+          ...(recallOpts.kinds !== undefined ? { kinds: recallOpts.kinds } : {}),
+          ...(scopeFilter !== undefined ? { scopeFilter } : {}),
+          actorRef: input.actor.id,
+        });
+      }
+      if (recallBlock) {
+        system = `${system}\n\n${recallBlock}`;
+      }
+    }
+  }
+
   // Inject-mode RAG: retrieve once for the user message and fold the passages into the system prompt.
   // Wrapped in `hooks.step` so a durable replay reuses the SAME passages (no re-query, deterministic
   // prompt). Recorded below as a synthetic auto-executed `retrieve` tool call on the first assistant
@@ -4331,6 +4398,53 @@ async function runAgentTurn<TOutput = unknown>(
       timings,
     }),
   );
+
+  // Hindsight-style post-turn auto-retain by `documentId = "thread:<threadId>"` (best-effort).
+  if (
+    deps.structuredMemory !== undefined &&
+    structuredMemoryScope?.bankId.trim() &&
+    lastText.trim()
+  ) {
+    const sm = deps.structuredMemory;
+    const mode = sm.config.autoRetain ?? sm.service.defaultAutoRetain;
+    if (mode !== 'manual') {
+      const scope = structuredMemoryScope;
+      await hooks.step('structured_memory:retain', async () => {
+        try {
+          const transcriptLines = thread.messages
+            .filter((msg) => msg.role === 'user' || msg.role === 'assistant')
+            .slice(-22)
+            .map((msg) => {
+              const label = msg.role === 'user' ? 'User' : 'Assistant';
+              const text = typeof msg.content === 'string' ? msg.content : '';
+              return text.trim() ? `${label}: ${text.trim()}` : '';
+            })
+            .filter(Boolean);
+          transcriptLines.push(`Assistant: ${lastText.trim()}`);
+          const debounceMs =
+            mode === 'debounced' ? (sm.config.debounceMs ?? sm.service.defaultDebounceMs) : 0;
+          await sm.service.retain({
+            bankId: scope.bankId,
+            tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
+            content: transcriptLines.join('\n\n'),
+            documentId: `thread:${input.threadId}`,
+            source: { type: 'thread', id: input.threadId },
+            ...(scope.scopeTags !== undefined ? { scopeTags: scope.scopeTags } : {}),
+            actorRef: input.actor.id,
+            debounceMs,
+            async: sm.service.hasDurableDispatcher,
+            consolidate: true,
+          });
+        } catch (error) {
+          console.warn(
+            `[@adonis-agora/agent] structured_memory auto-retain skipped for thread ${input.threadId}:`,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        return true;
+      });
+    }
+  }
 
   await writer.end();
   publishAgentRunFinished({

@@ -2,6 +2,7 @@ import type { StandardSchemaV1 } from '@standard-schema/spec';
 import type { ActionApprovalMode } from './action-proposal-receipt.js';
 import type { AgentDeps } from './agent-deps.js';
 import type { AgentRegistry } from './agent-registry.js';
+import type { MemoryService } from './memory/memory-service.js';
 import type { MemoryConfig } from './memory.js';
 import type { MessageTimestampsConfig } from './message-timestamps.js';
 import type { ResolveToolUiCatalog, ToolUiChannelGuide } from './negotiated-tool-ui.js';
@@ -223,6 +224,8 @@ export interface AgentDepsFactoryConfig {
    * normally sharing its resolver. Omit → no memory block and no `remember` tool for any agent.
    */
   memory?: MemoryConfig;
+  /** Structured Hindsight-style memory service (`memoryEngine` in `config/agent.ts`). */
+  memoryService?: MemoryService;
   /** Shared input processors, run for every agent's turn — see `AgentLoopDeps.inputProcessors`. */
   inputProcessors?: InputProcessor[];
   /** Shared output processors, run for every agent's turn — see `AgentLoopDeps.outputProcessors`. */
@@ -373,9 +376,7 @@ export class AgentDepsFactory {
         : {}),
       model: this.config.model,
       store: this.config.store,
-      ...(this.config.attachments !== undefined
-        ? { attachments: this.config.attachments }
-        : {}),
+      ...(this.config.attachments !== undefined ? { attachments: this.config.attachments } : {}),
       sink: this.config.sink,
       rolesPolicy: this.config.rolesPolicy,
       registry: this.config.registry,
@@ -426,6 +427,14 @@ export class AgentDepsFactory {
         : {}),
       ...(this.config.skills !== undefined ? { skills: this.config.skills } : {}),
       ...(this.config.memory !== undefined ? { memory: this.config.memory } : {}),
+      ...(this.config.memoryService !== undefined && definition?.structuredMemory !== undefined
+        ? {
+            structuredMemory: {
+              service: this.config.memoryService,
+              config: definition.structuredMemory,
+            },
+          }
+        : {}),
       ...(this.config.inputProcessors !== undefined
         ? { inputProcessors: this.config.inputProcessors }
         : {}),

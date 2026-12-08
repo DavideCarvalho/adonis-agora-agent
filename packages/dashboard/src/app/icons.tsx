@@ -101,3 +101,11 @@ export const CalendarIcon = glyph(
     <path d="M2.5 6.5h11M5.5 2v3M10.5 2v3" />
   </>,
 );
+
+/** Memory: connected nodes / brain graph. */
+export const BrainIcon = glyph(
+  <>
+    <path d="M5.5 3.5a2.25 2.25 0 0 0-2 3.3 2.25 2.25 0 0 0 .5 4.2 2 2 0 0 0 3.5 1V3.5a2 2 0 0 0-2 0z" />
+    <path d="M10.5 3.5a2.25 2.25 0 0 1 2 3.3 2.25 2.25 0 0 1-.5 4.2 2 2 0 0 1-3.5 1V3.5a2 2 0 0 1 2 0z" />
+  </>,
+);

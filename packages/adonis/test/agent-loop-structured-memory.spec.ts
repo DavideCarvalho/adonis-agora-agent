@@ -1,0 +1,150 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  AgentLoopDeps,
+  AgentLoopHooks,
+  ModelProvider,
+  ModelTurnArgs,
+  ModelTurnResult,
+} from '../src/index.js';
+import { DefaultRolesPolicy, runAgentLoop, ToolRegistry } from '../src/index.js';
+import { InMemoryMemoryStore } from '../src/memory/in-memory-store.js';
+import { MemoryService } from '../src/memory/memory-service.js';
+import type { MemoryUnit } from '../src/memory/types.js';
+import { InMemoryAgentStore, InMemoryTokenStreamSink } from '../src/testing/index.js';
+import type { AgentStructuredMemoryConfig } from '../src/types.js';
+
+const ACTOR = { id: 'u1', roles: ['ADMIN'] };
+
+class EchoModel implements ModelProvider {
+  readonly systems: string[] = [];
+  async runTurn(args: ModelTurnArgs): Promise<ModelTurnResult> {
+    this.systems.push(args.system);
+    const text = 'A tese terá quatro capítulos, segundo o grupo.';
+    await args.sink.write({ t: 'text', v: text });
+    return { text, toolCalls: [], usage: { inputTokens: 1, outputTokens: 1 } };
+  }
+}
+
+function unit(
+  id: string,
+  content: string,
+  scopeTags: string[],
+): Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'> {
+  return {
+    id,
+    bankId: 'g1',
+    tenantId: null,
+    kind: 'world',
+    key: null,
+    content,
+    context: null,
+    scopeTags,
+    sourceType: 'meeting',
+    sourceId: null,
+    documentId: null,
+    actorRef: null,
+    occurredAt: '2026-11-01T00:00:00.000Z',
+    observedAt: '2026-11-01T00:00:00.000Z',
+    validFrom: '2026-11-01T00:00:00.000Z',
+    validUntil: null,
+    supersededBy: null,
+    confidence: 1,
+    pinned: false,
+    embedding: null,
+    embeddingModel: null,
+  };
+}
+
+async function turn(service: MemoryService, config: AgentStructuredMemoryConfig, text: string) {
+  const store = new InMemoryAgentStore();
+  const sink = new InMemoryTokenStreamSink();
+  const thread = await store.createThread({ actor: ACTOR, persona: 'default' });
+  const model = new EchoModel();
+  const deps: AgentLoopDeps = {
+    model,
+    store,
+    registry: new ToolRegistry(),
+    rolesPolicy: new DefaultRolesPolicy(),
+    modelId: 'fake-1',
+    day: '2026-12-08',
+    systemPrompt: 'Você é o assistente do grupo.',
+    structuredMemory: { service, config },
+  };
+  const hooks: AgentLoopHooks = {
+    runId: 'run-1',
+    openSink: () => sink.open('run-1'),
+    awaitApproval: async () => ({ approved: true }),
+    step: (_name, fn) => fn(),
+  };
+  const result = await runAgentLoop(
+    deps,
+    { threadId: thread.id, actor: ACTOR, userText: text },
+    hooks,
+  );
+  return { model, result, threadId: thread.id };
+}
+
+async function seeded() {
+  const store = new InMemoryMemoryStore();
+  await store.upsertBank({ id: 'g1', name: 'Grupo' });
+  await store.insertUnits([
+    unit('aberto', 'Decidimos que a tese terá quatro capítulos', ['channel:geral']),
+    unit('dm', 'Na DM: a tese terá cinco capítulos, segredo', ['channel:dm-1']),
+  ]);
+  return { store, service: new MemoryService({ store }) };
+}
+
+const scoped: AgentStructuredMemoryConfig = {
+  // Writes are private to the person; reads see #geral and the person's own memories.
+  resolveBank: () => ({
+    bankId: 'g1',
+    scopeTags: ['user:u1'],
+    scopeFilter: { allowedTags: ['channel:geral', 'user:u1'] },
+  }),
+  autoRetain: 'after_turn',
+};
+
+describe('agent loop with structured memory', () => {
+  it('recalls into the prompt only what the scope filter allows', async () => {
+    const { service } = await seeded();
+    const { model } = await turn(service, scoped, 'quantos capítulos a tese terá?');
+    const system = model.systems[0] ?? '';
+    expect(system).toContain('quatro capítulos');
+    expect(system).not.toContain('segredo');
+  });
+
+  it('retains the turn under the write tags (document = the thread)', async () => {
+    const { store, service } = await seeded();
+    const { threadId } = await turn(service, scoped, 'lembra que a banca é em março');
+    const written = await store.listUnits({
+      bankId: 'g1',
+      scopeFilter: { allowedTags: ['user:u1'], strictTagsOnly: true },
+      documentId: `thread:${threadId}`,
+    });
+    expect(written.items.length).toBeGreaterThan(0);
+    expect(written.items.every((u) => u.scopeTags.join() === 'user:u1')).toBe(true);
+  });
+
+  it('a recall that fails does not take the turn down', async () => {
+    const { store, service } = await seeded();
+    store.listEntities = async () => {
+      throw new Error('database hiccup');
+    };
+    const { result, model } = await turn(service, scoped, 'quantos capítulos?');
+    expect(result.text).toContain('quatro capítulos');
+    expect(model.systems[0]).not.toContain('Decidimos');
+  });
+
+  it('resolveBank returning null skips recall and retain (fail-closed)', async () => {
+    const { store, service } = await seeded();
+    const { model } = await turn(
+      service,
+      { resolveBank: () => null, autoRetain: 'after_turn' },
+      'quantos capítulos a tese terá?',
+    );
+    expect(model.systems[0]).not.toContain('quatro capítulos');
+    const all = await store.listUnits({ bankId: 'g1', limit: 50 });
+    // Only the two seeded units: nothing was retained.
+    expect(all.total).toBe(2);
+  });
+});

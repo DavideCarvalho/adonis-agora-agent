@@ -1,0 +1,1022 @@
+import { randomUUID } from 'node:crypto';
+import { anyTermTsquery } from '../rag/lexical-query.js';
+import type { LucidRawRunner } from '../stores/lucid.js';
+import { rowsOf } from '../stores/lucid-schema.js';
+import { portableSql } from '../stores/sql-dialect.js';
+import { isPostgresDb, pgScopeClause, unitFilterClause } from './pg-sql.js';
+import { matchesScopeFilter } from './retrieval.js';
+import { ensureMemoryTables, MEMORY_UNIT_TSVECTOR, memoryTablesSql } from './schema.js';
+import type {
+  ForgetInput,
+  ListUnitsFilter,
+  ListUnitsResult,
+  MemoryBank,
+  MemoryBankKind,
+  MemoryBankStats,
+  MemoryCandidateQuery,
+  MemoryDisposition,
+  MemoryEntity,
+  MemoryEntityType,
+  MemoryLink,
+  MemoryMentalModel,
+  MemoryNetwork,
+  MemorySourceType,
+  MemoryStore,
+  MemoryUnit,
+  UpsertMemoryBankInput,
+} from './types.js';
+
+function normalizeEntityName(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function slugify(value: string): string {
+  const slug = value
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'bank';
+}
+
+function parseJson<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value !== 'string') return value as T;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function asString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function asNullableString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function rowToBank(row: Record<string, unknown>): MemoryBank {
+  return {
+    id: asString(row.id),
+    tenantId: asNullableString(row.tenant_id),
+    slug: asString(row.slug),
+    name: asString(row.name),
+    kind: asString(row.kind, 'custom') as MemoryBankKind,
+    mission: asNullableString(row.mission),
+    disposition: parseJson<MemoryDisposition | null>(row.disposition, null),
+    metadata: parseJson<Record<string, unknown>>(row.metadata, {}),
+    createdAt: asString(row.created_at),
+    updatedAt: asString(row.updated_at),
+  };
+}
+
+function rowToUnit(row: Record<string, unknown>): MemoryUnit {
+  return {
+    id: asString(row.id),
+    bankId: asString(row.bank_id),
+    tenantId: asNullableString(row.tenant_id),
+    kind: asString(row.kind, 'world') as MemoryNetwork,
+    key: asNullableString(row.key),
+    content: asString(row.content),
+    context: asNullableString(row.context),
+    scopeTags: parseJson<string[]>(row.scope_tags, []),
+    sourceType: asString(row.source_type, 'manual') as MemorySourceType,
+    sourceId: asNullableString(row.source_id),
+    documentId: asNullableString(row.document_id),
+    actorRef: asNullableString(row.actor_ref),
+    occurredAt: asString(row.occurred_at),
+    observedAt: asString(row.observed_at),
+    validFrom: asString(row.valid_from),
+    validUntil: asNullableString(row.valid_until),
+    supersededBy: asNullableString(row.superseded_by),
+    confidence: asNumber(row.confidence, 1),
+    pinned: Number(row.pinned) === 1 || row.pinned === true,
+    embedding: parseJson<number[] | null>(row.embedding, null),
+    embeddingModel: asNullableString(row.embedding_model),
+    createdAt: asString(row.created_at),
+    updatedAt: asString(row.updated_at),
+    deletedAt: asNullableString(row.deleted_at),
+  };
+}
+
+function rowToEntity(row: Record<string, unknown>): MemoryEntity {
+  return {
+    id: asString(row.id),
+    bankId: asString(row.bank_id),
+    tenantId: asNullableString(row.tenant_id),
+    canonicalName: asString(row.canonical_name),
+    entityType: asString(row.entity_type, 'other') as MemoryEntityType,
+    aliases: parseJson<string[]>(row.aliases, []),
+    summary: asNullableString(row.summary),
+    firstSeenAt: asString(row.first_seen_at),
+    lastSeenAt: asString(row.last_seen_at),
+    mentionCount: asNumber(row.mention_count, 1),
+  };
+}
+
+function rowToMentalModel(row: Record<string, unknown>): MemoryMentalModel {
+  return {
+    id: asString(row.id),
+    bankId: asString(row.bank_id),
+    tenantId: asNullableString(row.tenant_id),
+    key: asString(row.key),
+    title: asString(row.title),
+    content: asString(row.content),
+    confidence: asNumber(row.confidence, 0.8),
+    sourceUnitIds: parseJson<string[]>(row.source_unit_ids, []),
+    embedding: parseJson<number[] | null>(row.embedding, null),
+    autoRefresh: Number(row.auto_refresh) !== 0 && row.auto_refresh !== false,
+    lastRefreshedAt: asString(row.last_refreshed_at),
+    updatedAt: asString(row.updated_at),
+  };
+}
+
+export interface LucidMemoryStoreOptions {
+  schema?: string | undefined;
+  autoCreateTables?: boolean | undefined;
+}
+
+/**
+ * SQL-backed {@link MemoryStore} built on top of Lucid's raw query runner.
+ * Runs identically across PostgreSQL, SQLite, and MySQL using portable SQL + auto-created tables.
+ */
+export class LucidMemoryStore implements MemoryStore {
+  readonly #db: LucidRawRunner;
+  readonly #schema: string | undefined;
+  readonly #autoCreate: boolean;
+  readonly #t: ReturnType<typeof memoryTablesSql>;
+
+  /** The raw runner (the built-in pgvector index shares it). */
+  get db(): LucidRawRunner {
+    return this.#db;
+  }
+
+  /** The schema of the `agent_memory_*` tables, when one is set. */
+  get schema(): string | undefined {
+    return this.#schema;
+  }
+
+  constructor(db: LucidRawRunner, options: LucidMemoryStoreOptions = {}) {
+    this.#db = db;
+    this.#schema = options.schema;
+    this.#autoCreate = options.autoCreateTables ?? true;
+    this.#t = memoryTablesSql(options.schema);
+  }
+
+  async #ready(): Promise<void> {
+    if (this.#autoCreate) {
+      await ensureMemoryTables(
+        this.#db,
+        this.#schema !== undefined ? { schema: this.#schema } : {},
+      );
+    }
+  }
+
+  async #query(sql: string, bindings: unknown[] = []): Promise<Record<string, unknown>[]> {
+    await this.#ready();
+    const res = await this.#db.rawQuery(portableSql(this.#db, sql), bindings);
+    return rowsOf(res);
+  }
+
+  #tenantClause(
+    tenantId: string | null | undefined,
+    bindings: unknown[],
+    column = '"tenant_id"',
+  ): string {
+    if (tenantId === undefined) return '';
+    if (tenantId === null) return ` AND ${column} IS NULL`;
+    bindings.push(tenantId);
+    return ` AND ${column} = ?`;
+  }
+
+  async upsertBank(input: UpsertMemoryBankInput): Promise<MemoryBank> {
+    const now = new Date().toISOString();
+    const existingRows = await this.#query(
+      `SELECT * FROM ${this.#t.banks} WHERE "id" = ? LIMIT 1`,
+      [input.id],
+    );
+    const existing = existingRows[0] ? rowToBank(existingRows[0]) : null;
+
+    if (existing) {
+      const updated: MemoryBank = {
+        ...existing,
+        tenantId: input.tenantId !== undefined ? input.tenantId : existing.tenantId,
+        slug: input.slug ?? existing.slug,
+        name: input.name ?? existing.name,
+        kind: input.kind ?? existing.kind,
+        mission: input.mission !== undefined ? input.mission : existing.mission,
+        disposition: input.disposition !== undefined ? input.disposition : existing.disposition,
+        metadata: input.metadata !== undefined ? { ...input.metadata } : existing.metadata,
+        updatedAt: now,
+      };
+      await this.#query(
+        `UPDATE ${this.#t.banks}
+         SET "tenant_id" = ?, "slug" = ?, "name" = ?, "kind" = ?, "mission" = ?, "disposition" = ?, "metadata" = ?, "updated_at" = ?
+         WHERE "id" = ?`,
+        [
+          updated.tenantId,
+          updated.slug,
+          updated.name,
+          updated.kind,
+          updated.mission,
+          updated.disposition ? JSON.stringify(updated.disposition) : null,
+          JSON.stringify(updated.metadata),
+          updated.updatedAt,
+          updated.id,
+        ],
+      );
+      return updated;
+    }
+
+    const created: MemoryBank = {
+      id: input.id,
+      tenantId: input.tenantId ?? null,
+      slug: input.slug ?? slugify(input.name ?? input.id),
+      name: input.name ?? input.id,
+      kind: input.kind ?? 'custom',
+      mission: input.mission ?? null,
+      disposition: input.disposition ?? null,
+      metadata: input.metadata ? { ...input.metadata } : {},
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.#query(
+      `INSERT INTO ${this.#t.banks}
+       ("id", "tenant_id", "slug", "name", "kind", "mission", "disposition", "metadata", "created_at", "updated_at")
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        created.id,
+        created.tenantId,
+        created.slug,
+        created.name,
+        created.kind,
+        created.mission,
+        created.disposition ? JSON.stringify(created.disposition) : null,
+        JSON.stringify(created.metadata),
+        created.createdAt,
+        created.updatedAt,
+      ],
+    );
+    return created;
+  }
+
+  async getBank(bankId: string, tenantId?: string | null): Promise<MemoryBank | null> {
+    const bindings: unknown[] = [bankId];
+    const tenantSql = this.#tenantClause(tenantId, bindings);
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.banks} WHERE "id" = ?${tenantSql} LIMIT 1`,
+      bindings,
+    );
+    return rows[0] ? rowToBank(rows[0]) : null;
+  }
+
+  async listBanks(filter?: { tenantId?: string | null }): Promise<MemoryBankStats[]> {
+    const bindings: unknown[] = [];
+    const tenantSql = this.#tenantClause(filter?.tenantId, bindings);
+    const bankRows = await this.#query(
+      `SELECT * FROM ${this.#t.banks} WHERE 1=1${tenantSql} ORDER BY "updated_at" DESC`,
+      bindings,
+    );
+    if (bankRows.length === 0) return [];
+
+    const unitAgg = await this.#query(
+      `SELECT "bank_id", "kind",
+              COUNT(*) AS "cnt",
+              SUM(CASE WHEN "valid_until" IS NOT NULL THEN 1 ELSE 0 END) AS "superseded_cnt",
+              MAX("observed_at") AS "last_observed_at"
+       FROM ${this.#t.units}
+       WHERE "deleted_at" IS NULL
+       GROUP BY "bank_id", "kind"`,
+    );
+    const entityAgg = await this.#query(
+      `SELECT "bank_id", COUNT(*) AS "cnt" FROM ${this.#t.entities} GROUP BY "bank_id"`,
+    );
+    const mmAgg = await this.#query(
+      `SELECT "bank_id", COUNT(*) AS "cnt" FROM ${this.#t.mentalModels} GROUP BY "bank_id"`,
+    );
+
+    const entityMap = new Map<string, number>();
+    for (const row of entityAgg) {
+      entityMap.set(asString(row.bank_id), asNumber(row.cnt));
+    }
+    const mmMap = new Map<string, number>();
+    for (const row of mmAgg) {
+      mmMap.set(asString(row.bank_id), asNumber(row.cnt));
+    }
+
+    const unitMap = new Map<
+      string,
+      {
+        total: number;
+        world: number;
+        experience: number;
+        observation: number;
+        superseded: number;
+        lastObservedAt: string | null;
+      }
+    >();
+    for (const row of unitAgg) {
+      const bid = asString(row.bank_id);
+      const cur = unitMap.get(bid) ?? {
+        total: 0,
+        world: 0,
+        experience: 0,
+        observation: 0,
+        superseded: 0,
+        lastObservedAt: null,
+      };
+      const cnt = asNumber(row.cnt);
+      const kind = asString(row.kind);
+      cur.total += cnt;
+      if (kind === 'world') cur.world += cnt;
+      else if (kind === 'experience') cur.experience += cnt;
+      else if (kind === 'observation') cur.observation += cnt;
+      cur.superseded += asNumber(row.superseded_cnt);
+      const obs = asNullableString(row.last_observed_at);
+      if (obs && (!cur.lastObservedAt || obs > cur.lastObservedAt)) {
+        cur.lastObservedAt = obs;
+      }
+      unitMap.set(bid, cur);
+    }
+
+    return bankRows.map((row) => {
+      const bank = rowToBank(row);
+      const counts = unitMap.get(bank.id) ?? {
+        total: 0,
+        world: 0,
+        experience: 0,
+        observation: 0,
+        superseded: 0,
+        lastObservedAt: null,
+      };
+      return {
+        bank,
+        unitCounts: {
+          total: counts.total,
+          world: counts.world,
+          experience: counts.experience,
+          observation: counts.observation,
+          superseded: counts.superseded,
+        },
+        entityCount: entityMap.get(bank.id) ?? 0,
+        mentalModelCount: mmMap.get(bank.id) ?? 0,
+        lastObservedAt: counts.lastObservedAt,
+      };
+    });
+  }
+
+  async purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
+    const bank = await this.getBank(bankId, tenantId);
+    if (!bank) return false;
+    await this.#query(`DELETE FROM ${this.#t.unitEntities} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.links} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.units} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.entities} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.mentalModels} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.ingests} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.banks} WHERE "id" = ?`, [bankId]);
+    return true;
+  }
+
+  async hasIngested(bankId: string, idempotencyKey: string): Promise<boolean> {
+    const rows = await this.#query(
+      `SELECT "idempotency_key" FROM ${this.#t.ingests} WHERE "bank_id" = ? AND "idempotency_key" = ? LIMIT 1`,
+      [bankId, idempotencyKey],
+    );
+    return rows.length > 0;
+  }
+
+  async recordIngest(
+    bankId: string,
+    idempotencyKey: string,
+    documentId: string | null,
+  ): Promise<void> {
+    const exists = await this.hasIngested(bankId, idempotencyKey);
+    if (exists) return;
+    await this.#query(
+      `INSERT INTO ${this.#t.ingests} ("bank_id", "idempotency_key", "document_id", "created_at") VALUES (?, ?, ?, ?)`,
+      [bankId, idempotencyKey, documentId, new Date().toISOString()],
+    );
+  }
+
+  async insertUnits(
+    units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
+  ): Promise<MemoryUnit[]> {
+    const now = new Date().toISOString();
+    const out: MemoryUnit[] = [];
+    for (const unit of units) {
+      await this.#query(
+        `INSERT INTO ${this.#t.units}
+         ("id", "bank_id", "tenant_id", "kind", "key", "content", "context", "scope_tags",
+          "source_type", "source_id", "document_id", "actor_ref", "occurred_at", "observed_at",
+          "valid_from", "valid_until", "superseded_by", "confidence", "pinned", "embedding",
+          "embedding_model", "created_at", "updated_at", "deleted_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          unit.id,
+          unit.bankId,
+          unit.tenantId,
+          unit.kind,
+          unit.key,
+          unit.content,
+          unit.context,
+          JSON.stringify(unit.scopeTags),
+          unit.sourceType,
+          unit.sourceId,
+          unit.documentId,
+          unit.actorRef,
+          unit.occurredAt,
+          unit.observedAt,
+          unit.validFrom,
+          unit.validUntil,
+          unit.supersededBy,
+          unit.confidence,
+          unit.pinned ? 1 : 0,
+          unit.embedding ? JSON.stringify(unit.embedding) : null,
+          unit.embeddingModel,
+          now,
+          now,
+          null,
+        ],
+      );
+      out.push({
+        ...unit,
+        scopeTags: [...unit.scopeTags],
+        embedding: unit.embedding ? [...unit.embedding] : null,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      });
+    }
+    return out;
+  }
+
+  async replaceDocumentUnits(
+    bankId: string,
+    documentId: string,
+    units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
+  ): Promise<{ units: MemoryUnit[]; removedIds: string[] }> {
+    const existing = await this.#query(
+      `SELECT "id" FROM ${this.#t.units} WHERE "bank_id" = ? AND "document_id" = ?`,
+      [bankId, documentId],
+    );
+    const ids = existing.map((row) => asString(row.id)).filter(Boolean);
+    if (ids.length > 0) {
+      await this.#deleteUnitRelations(bankId, ids);
+      await this.#query(`DELETE FROM ${this.#t.units} WHERE "bank_id" = ? AND "document_id" = ?`, [
+        bankId,
+        documentId,
+      ]);
+    }
+    return { units: await this.insertUnits(units), removedIds: ids };
+  }
+
+  async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
+    const bindings: unknown[] = [filter.bankId];
+    let where = `"bank_id" = ? AND "deleted_at" IS NULL`;
+    where += this.#tenantClause(filter.tenantId, bindings);
+    if (filter.kind) {
+      where += ` AND "kind" = ?`;
+      bindings.push(filter.kind);
+    }
+    if (filter.documentId) {
+      where += ` AND "document_id" = ?`;
+      bindings.push(filter.documentId);
+    }
+    if (!filter.includeSuperseded) {
+      where += ` AND "valid_until" IS NULL`;
+    }
+
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.units} WHERE ${where} ORDER BY "occurred_at" DESC`,
+      bindings,
+    );
+
+    const normalizedQuery = filter.query?.trim().toLowerCase() ?? '';
+    const filtered = rows.map(rowToUnit).filter((unit) => {
+      if (!matchesScopeFilter(unit.scopeTags, filter.scopeFilter)) return false;
+      if (normalizedQuery) {
+        const hay = `${unit.content} ${unit.context ?? ''}`.toLowerCase();
+        if (!hay.includes(normalizedQuery)) return false;
+      }
+      return true;
+    });
+
+    const offset = Math.max(0, filter.offset ?? 0);
+    const limit = Math.max(1, filter.limit ?? 50);
+    return {
+      items: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+    };
+  }
+
+  async getUnitsByIds(bankId: string, ids: readonly string[]): Promise<MemoryUnit[]> {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => '?').join(', ');
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.units} WHERE "bank_id" = ? AND "deleted_at" IS NULL AND "id" IN (${placeholders})`,
+      [bankId, ...ids],
+    );
+    return rows.map(rowToUnit);
+  }
+
+  async supersedeUnit(
+    bankId: string,
+    unitId: string,
+    supersededByUnitId: string,
+    validUntil: string,
+  ): Promise<void> {
+    await this.#query(
+      `UPDATE ${this.#t.units}
+       SET "valid_until" = ?, "superseded_by" = ?, "updated_at" = ?
+       WHERE "bank_id" = ? AND "id" = ?`,
+      [validUntil, supersededByUnitId, new Date().toISOString(), bankId, unitId],
+    );
+  }
+
+  async deleteUnits(input: ForgetInput): Promise<string[]> {
+    if (!input.unitId && !input.sourceId && !input.documentId) return [];
+    const bindings: unknown[] = [input.bankId];
+    let where = `"bank_id" = ?`;
+    where += this.#tenantClause(input.tenantId, bindings);
+
+    const predicates: string[] = [];
+    if (input.unitId) {
+      predicates.push(`"id" = ?`);
+      bindings.push(input.unitId);
+    }
+    if (input.sourceId) {
+      predicates.push(`"source_id" = ?`);
+      bindings.push(input.sourceId);
+    }
+    if (input.documentId) {
+      predicates.push(`"document_id" = ?`);
+      bindings.push(input.documentId);
+    }
+    where += ` AND (${predicates.join(' OR ')})`;
+
+    const rows = await this.#query(`SELECT "id" FROM ${this.#t.units} WHERE ${where}`, bindings);
+    const ids = rows.map((row) => asString(row.id)).filter(Boolean);
+    if (ids.length === 0) return [];
+
+    await this.#deleteUnitRelations(input.bankId, ids);
+    const placeholders = ids.map(() => '?').join(', ');
+    await this.#query(
+      `DELETE FROM ${this.#t.units} WHERE "bank_id" = ? AND "id" IN (${placeholders})`,
+      [input.bankId, ...ids],
+    );
+    return ids;
+  }
+
+  async setUnitEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{ id: string; embedding: number[] | null; model: string | null }>,
+  ): Promise<void> {
+    for (const item of items) {
+      await this.#query(
+        `UPDATE ${this.#t.units} SET "embedding" = ?, "embedding_model" = ?, "updated_at" = ?
+         WHERE "bank_id" = ? AND "id" = ?`,
+        [
+          item.embedding ? JSON.stringify(item.embedding) : null,
+          item.model,
+          new Date().toISOString(),
+          bankId,
+          item.id,
+        ],
+      );
+    }
+  }
+
+  async listUnitsForReembed(input: {
+    model: string;
+    bankId?: string | undefined;
+    limit: number;
+  }): Promise<MemoryUnit[]> {
+    const bindings: unknown[] = [input.model];
+    let where = `"deleted_at" IS NULL AND ("embedding_model" IS NULL OR "embedding_model" <> ?)`;
+    if (input.bankId !== undefined) {
+      where += ` AND "bank_id" = ?`;
+      bindings.push(input.bankId);
+    }
+    bindings.push(Math.max(1, input.limit));
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.units} WHERE ${where} ORDER BY "created_at", "id" LIMIT ?`,
+      bindings,
+    );
+    return rows.map(rowToUnit);
+  }
+
+  /** Full-text candidates (PostgreSQL only — the GIN index on {@link MEMORY_UNIT_TSVECTOR}). */
+  async lexicalCandidateIds(
+    input: MemoryCandidateQuery & { terms: readonly string[] },
+  ): Promise<string[] | null> {
+    if (!isPostgresDb(this.#db)) return null;
+    if (input.terms.length === 0) return [];
+    const bindings: unknown[] = [anyTermTsquery([...input.terms])];
+    let where = unitFilterClause(input, bindings);
+    where += pgScopeClause(input.scopeFilter, bindings);
+    bindings.push(Math.max(1, input.limit));
+    const rows = await this.#query(
+      `SELECT "id" FROM ${this.#t.units}, to_tsquery('simple', ?) AS __q(q)
+       WHERE ${MEMORY_UNIT_TSVECTOR} @@ __q.q AND ${where}
+       ORDER BY ts_rank_cd(${MEMORY_UNIT_TSVECTOR}, __q.q) DESC, "id"
+       LIMIT ?`,
+      bindings,
+    );
+    return rows.map((row) => asString(row.id)).filter(Boolean);
+  }
+
+  /** Units in the time range (ISO strings compare in order) plus pinned units, newest first. */
+  async temporalCandidateIds(
+    input: MemoryCandidateQuery & { from?: string | undefined; to?: string | undefined },
+  ): Promise<string[]> {
+    const bindings: unknown[] = [];
+    let where = unitFilterClause(input, bindings);
+    if (isPostgresDb(this.#db)) where += pgScopeClause(input.scopeFilter, bindings);
+    const range: string[] = [];
+    if (input.from !== undefined) {
+      range.push(`"occurred_at" >= ?`);
+      bindings.push(input.from);
+    }
+    if (input.to !== undefined) {
+      range.push(`"occurred_at" <= ?`);
+      bindings.push(input.to);
+    }
+    where +=
+      range.length > 0 ? ` AND ((${range.join(' AND ')}) OR "pinned" = 1)` : ` AND "pinned" = 1`;
+    bindings.push(Math.max(1, input.limit));
+    const rows = await this.#query(
+      `SELECT "id" FROM ${this.#t.units} WHERE ${where} ORDER BY "occurred_at" DESC, "id" LIMIT ?`,
+      bindings,
+    );
+    return rows.map((row) => asString(row.id)).filter(Boolean);
+  }
+
+  async upsertEntities(
+    bankId: string,
+    tenantId: string | null,
+    entities: Array<{
+      canonicalName: string;
+      entityType: MemoryEntityType;
+      aliases?: string[];
+      summary?: string | null;
+      seenAt: string;
+    }>,
+  ): Promise<MemoryEntity[]> {
+    const existingList = await this.listEntities(bankId);
+    const byNorm = new Map<string, MemoryEntity>();
+    for (const existing of existingList) {
+      byNorm.set(normalizeEntityName(existing.canonicalName), existing);
+      for (const alias of existing.aliases) {
+        const normAlias = normalizeEntityName(alias);
+        if (normAlias) byNorm.set(normAlias, existing);
+      }
+    }
+
+    const out: MemoryEntity[] = [];
+    for (const entry of entities) {
+      const canonical = entry.canonicalName.trim();
+      const norm = normalizeEntityName(canonical);
+      if (!norm) continue;
+
+      let existing = byNorm.get(norm);
+      if (!existing && entry.aliases) {
+        for (const alias of entry.aliases) {
+          const found = byNorm.get(normalizeEntityName(alias));
+          if (found) {
+            existing = found;
+            break;
+          }
+        }
+      }
+
+      if (existing) {
+        const aliasSet = new Set(existing.aliases);
+        if (normalizeEntityName(existing.canonicalName) !== norm) {
+          aliasSet.add(canonical);
+        }
+        for (const alias of entry.aliases ?? []) {
+          const trimmed = alias.trim();
+          if (
+            trimmed &&
+            normalizeEntityName(trimmed) !== normalizeEntityName(existing.canonicalName)
+          ) {
+            aliasSet.add(trimmed);
+          }
+        }
+        existing.aliases = [...aliasSet];
+        existing.mentionCount += 1;
+        if (entry.seenAt > existing.lastSeenAt) existing.lastSeenAt = entry.seenAt;
+        if (entry.seenAt < existing.firstSeenAt) existing.firstSeenAt = entry.seenAt;
+        if (entry.summary && !existing.summary) existing.summary = entry.summary;
+
+        await this.#query(
+          `UPDATE ${this.#t.entities}
+           SET "aliases" = ?, "summary" = ?, "first_seen_at" = ?, "last_seen_at" = ?, "mention_count" = ?
+           WHERE "id" = ? AND "bank_id" = ?`,
+          [
+            JSON.stringify(existing.aliases),
+            existing.summary,
+            existing.firstSeenAt,
+            existing.lastSeenAt,
+            existing.mentionCount,
+            existing.id,
+            bankId,
+          ],
+        );
+        byNorm.set(norm, existing);
+        out.push({ ...existing, aliases: [...existing.aliases] });
+      } else {
+        const aliases = [
+          ...new Set(
+            (entry.aliases ?? [])
+              .map((a) => a.trim())
+              .filter((a) => a && normalizeEntityName(a) !== norm),
+          ),
+        ];
+        const created: MemoryEntity = {
+          id: randomUUID(),
+          bankId,
+          tenantId,
+          canonicalName: canonical,
+          entityType: entry.entityType,
+          aliases,
+          summary: entry.summary ?? null,
+          firstSeenAt: entry.seenAt,
+          lastSeenAt: entry.seenAt,
+          mentionCount: 1,
+        };
+        await this.#query(
+          `INSERT INTO ${this.#t.entities}
+           ("id", "bank_id", "tenant_id", "canonical_name", "normalized_name", "entity_type", "aliases", "summary", "first_seen_at", "last_seen_at", "mention_count")
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            created.id,
+            created.bankId,
+            created.tenantId,
+            created.canonicalName,
+            norm,
+            created.entityType,
+            JSON.stringify(created.aliases),
+            created.summary,
+            created.firstSeenAt,
+            created.lastSeenAt,
+            created.mentionCount,
+          ],
+        );
+        byNorm.set(norm, created);
+        for (const alias of created.aliases) {
+          const normAlias = normalizeEntityName(alias);
+          if (normAlias) byNorm.set(normAlias, created);
+        }
+        out.push({ ...created, aliases: [...created.aliases] });
+      }
+    }
+    return out;
+  }
+
+  async listEntities(bankId: string, tenantId?: string | null): Promise<MemoryEntity[]> {
+    const bindings: unknown[] = [bankId];
+    const tenantSql = this.#tenantClause(tenantId, bindings);
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.entities} WHERE "bank_id" = ?${tenantSql} ORDER BY "mention_count" DESC`,
+      bindings,
+    );
+    return rows.map(rowToEntity);
+  }
+
+  async updateEntitySummary(bankId: string, entityId: string, summary: string): Promise<void> {
+    await this.#query(
+      `UPDATE ${this.#t.entities} SET "summary" = ? WHERE "bank_id" = ? AND "id" = ?`,
+      [summary, bankId, entityId],
+    );
+  }
+
+  async linkUnitEntities(
+    bankId: string,
+    entries: Array<{ unitId: string; entityId: string; role?: string }>,
+  ): Promise<void> {
+    for (const entry of entries) {
+      const existing = await this.#query(
+        `SELECT "unit_id" FROM ${this.#t.unitEntities} WHERE "unit_id" = ? AND "entity_id" = ? LIMIT 1`,
+        [entry.unitId, entry.entityId],
+      );
+      if (existing.length > 0) continue;
+      await this.#query(
+        `INSERT INTO ${this.#t.unitEntities} ("bank_id", "unit_id", "entity_id", "role") VALUES (?, ?, ?, ?)`,
+        [bankId, entry.unitId, entry.entityId, entry.role ?? 'mentioned'],
+      );
+    }
+  }
+
+  async getUnitEntityNames(
+    bankId: string,
+    unitIds: readonly string[],
+  ): Promise<Map<string, string[]>> {
+    const map = new Map<string, string[]>();
+    if (unitIds.length === 0) return map;
+    const placeholders = unitIds.map(() => '?').join(', ');
+    const rows = await this.#query(
+      `SELECT ue."unit_id", e."canonical_name"
+       FROM ${this.#t.unitEntities} ue
+       INNER JOIN ${this.#t.entities} e ON e."id" = ue."entity_id"
+       WHERE ue."bank_id" = ? AND ue."unit_id" IN (${placeholders})`,
+      [bankId, ...unitIds],
+    );
+    for (const row of rows) {
+      const unitId = asString(row.unit_id);
+      const name = asString(row.canonical_name);
+      if (!unitId || !name) continue;
+      const list = map.get(unitId) ?? [];
+      list.push(name);
+      map.set(unitId, list);
+    }
+    return map;
+  }
+
+  async getUnitIdsByEntityIds(bankId: string, entityIds: readonly string[]): Promise<string[]> {
+    if (entityIds.length === 0) return [];
+    const placeholders = entityIds.map(() => '?').join(', ');
+    const rows = await this.#query(
+      `SELECT DISTINCT ue."unit_id"
+       FROM ${this.#t.unitEntities} ue
+       INNER JOIN ${this.#t.units} u ON u."id" = ue."unit_id"
+       WHERE ue."bank_id" = ? AND u."deleted_at" IS NULL AND ue."entity_id" IN (${placeholders})`,
+      [bankId, ...entityIds],
+    );
+    return rows.map((row) => asString(row.unit_id)).filter(Boolean);
+  }
+
+  async insertLinks(links: Array<Omit<MemoryLink, 'createdAt'>>): Promise<void> {
+    const now = new Date().toISOString();
+    for (const link of links) {
+      if (link.fromUnitId === link.toUnitId) continue;
+      await this.#query(
+        `INSERT INTO ${this.#t.links}
+         ("id", "bank_id", "from_unit_id", "to_unit_id", "link_type", "weight", "created_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [link.id, link.bankId, link.fromUnitId, link.toUnitId, link.linkType, link.weight, now],
+      );
+    }
+  }
+
+  async getLinkedUnitIds(
+    bankId: string,
+    seedUnitIds: readonly string[],
+    maxHops = 2,
+  ): Promise<Map<string, number>> {
+    const scores = new Map<string, number>();
+    if (seedUnitIds.length === 0 || maxHops <= 0) return scores;
+
+    const seedSet = new Set(seedUnitIds);
+    let frontier = new Map<string, number>(seedUnitIds.map((id) => [id, 1.0]));
+
+    for (let hop = 1; hop <= maxHops; hop++) {
+      const frontierIds = [...frontier.keys()];
+      if (frontierIds.length === 0) break;
+      const placeholders = frontierIds.map(() => '?').join(', ');
+      const rows = await this.#query(
+        `SELECT "from_unit_id", "to_unit_id", "weight"
+         FROM ${this.#t.links}
+         WHERE "bank_id" = ? AND ("from_unit_id" IN (${placeholders}) OR "to_unit_id" IN (${placeholders}))`,
+        [bankId, ...frontierIds, ...frontierIds],
+      );
+
+      const next = new Map<string, number>();
+      const decay = 0.65 ** hop;
+      for (const row of rows) {
+        const fromId = asString(row.from_unit_id);
+        const toId = asString(row.to_unit_id);
+        const weight = asNumber(row.weight, 1);
+
+        const fromScore = frontier.get(fromId);
+        if (fromScore !== undefined && !seedSet.has(toId)) {
+          const w = Math.min(1, fromScore * weight * decay);
+          if (w > (scores.get(toId) ?? 0)) {
+            scores.set(toId, w);
+            next.set(toId, Math.max(next.get(toId) ?? 0, w));
+          }
+        }
+        const toScore = frontier.get(toId);
+        if (toScore !== undefined && !seedSet.has(fromId)) {
+          const w = Math.min(1, toScore * weight * decay);
+          if (w > (scores.get(fromId) ?? 0)) {
+            scores.set(fromId, w);
+            next.set(fromId, Math.max(next.get(fromId) ?? 0, w));
+          }
+        }
+      }
+      if (next.size === 0) break;
+      frontier = next;
+    }
+
+    return scores;
+  }
+
+  async upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel> {
+    const now = new Date().toISOString();
+    const existing = await this.#query(
+      `SELECT "id" FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "key" = ? LIMIT 1`,
+      [model.bankId, model.key],
+    );
+    const id = existing[0] ? asString(existing[0].id) : model.id;
+
+    if (existing.length > 0) {
+      await this.#query(
+        `UPDATE ${this.#t.mentalModels}
+         SET "tenant_id" = ?, "title" = ?, "content" = ?, "confidence" = ?, "source_unit_ids" = ?,
+             "embedding" = ?, "auto_refresh" = ?, "last_refreshed_at" = ?, "updated_at" = ?
+         WHERE "id" = ?`,
+        [
+          model.tenantId,
+          model.title,
+          model.content,
+          model.confidence,
+          JSON.stringify(model.sourceUnitIds),
+          model.embedding ? JSON.stringify(model.embedding) : null,
+          model.autoRefresh ? 1 : 0,
+          model.lastRefreshedAt,
+          now,
+          id,
+        ],
+      );
+    } else {
+      await this.#query(
+        `INSERT INTO ${this.#t.mentalModels}
+         ("id", "bank_id", "tenant_id", "key", "title", "content", "confidence", "source_unit_ids",
+          "embedding", "auto_refresh", "last_refreshed_at", "updated_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          model.bankId,
+          model.tenantId,
+          model.key,
+          model.title,
+          model.content,
+          model.confidence,
+          JSON.stringify(model.sourceUnitIds),
+          model.embedding ? JSON.stringify(model.embedding) : null,
+          model.autoRefresh ? 1 : 0,
+          model.lastRefreshedAt,
+          now,
+        ],
+      );
+    }
+    return {
+      ...model,
+      id,
+      sourceUnitIds: [...model.sourceUnitIds],
+      embedding: model.embedding ? [...model.embedding] : null,
+      updatedAt: now,
+    };
+  }
+
+  async listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]> {
+    const bindings: unknown[] = [bankId];
+    const tenantSql = this.#tenantClause(tenantId, bindings);
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.mentalModels} WHERE "bank_id" = ?${tenantSql} ORDER BY "updated_at" DESC`,
+      bindings,
+    );
+    return rows.map(rowToMentalModel);
+  }
+
+  async deleteMentalModel(bankId: string, key: string): Promise<boolean> {
+    const existing = await this.#query(
+      `SELECT "id" FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "key" = ? LIMIT 1`,
+      [bankId, key],
+    );
+    if (existing.length === 0) return false;
+    await this.#query(`DELETE FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "key" = ?`, [
+      bankId,
+      key,
+    ]);
+    return true;
+  }
+
+  async #deleteUnitRelations(bankId: string, unitIds: readonly string[]): Promise<void> {
+    const placeholders = unitIds.map(() => '?').join(', ');
+    await this.#query(
+      `DELETE FROM ${this.#t.unitEntities} WHERE "bank_id" = ? AND "unit_id" IN (${placeholders})`,
+      [bankId, ...unitIds],
+    );
+    await this.#query(
+      `DELETE FROM ${this.#t.links} WHERE "bank_id" = ? AND ("from_unit_id" IN (${placeholders}) OR "to_unit_id" IN (${placeholders}))`,
+      [bankId, ...unitIds, ...unitIds],
+    );
+  }
+}

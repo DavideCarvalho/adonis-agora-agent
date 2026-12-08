@@ -167,7 +167,7 @@ Source: `packages/adonis/docs/governance/authorization.mdx` ("Object-level owner
 
 ### Pattern 4 — operate the console from the shell
 
-Every console page has an `agent:*` ace command over the same read-model and service:
+Every console page except Memory has an `agent:*` ace command over the same read-model and service (Memory is console-only — no `agent:memory:*` commands exist yet):
 
 ```sh
 node ace agent:approvals:list --json

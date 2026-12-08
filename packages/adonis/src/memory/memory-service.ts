@@ -1,0 +1,1197 @@
+import { randomUUID } from 'node:crypto';
+import type { StandardSchemaV1 } from '@standard-schema/spec';
+import type {
+  ForgetMemoryInput,
+  ListMemoriesInput,
+  MemoryProvider,
+  MemoryRecord,
+  SearchMemoriesInput,
+  StoreMemoryInput,
+} from '../memory.js';
+import type { ScopeContext } from '../skills.js';
+import { type EmbeddingProvider, embedCountingUsage } from '../spi/embedding-provider.js';
+import type { ModelProvider } from '../spi/model-provider.js';
+import type { Reranker } from '../spi/reranker.js';
+import type { AiToolCtx, ToolHandler } from '../spi/tool.js';
+import type { ToolSpec } from '../types.js';
+import { consolidateBank } from './consolidation.js';
+import type { MemoryJobDispatcher } from './dispatchers.js';
+import { extractMemoriesFromContent, NOOP_SINK } from './extraction.js';
+import { hybridRecall } from './retrieval.js';
+import {
+  type AutoRetainMode,
+  type ConsolidateInput,
+  type ConsolidateResult,
+  type ForgetInput,
+  type ListUnitsFilter,
+  type ListUnitsResult,
+  type MemoryBank,
+  type MemoryBankStats,
+  type MemoryBudget,
+  type MemoryDisposition,
+  type MemoryEntity,
+  type MemoryLink,
+  type MemoryMentalModel,
+  MemoryScopeError,
+  type MemoryStore,
+  type MemoryUnit,
+  type MemoryUsageEvent,
+  type RecallableNetwork,
+  type RecallInput,
+  type RecallResult,
+  type RecallScopeFilter,
+  type ReflectCitation,
+  type ReflectInput,
+  type ReflectResult,
+  type RetainInput,
+  type RetainResult,
+  type UpsertMemoryBankInput,
+} from './types.js';
+import type { MemoryVectorIndex } from './vector-index.js';
+
+export type DurableMemoryDispatcher = MemoryJobDispatcher;
+
+export interface MemoryServiceDeps {
+  store: MemoryStore;
+  embedder?: EmbeddingProvider | (() => EmbeddingProvider | Promise<EmbeddingProvider>) | undefined;
+  /**
+   * Id of the model `embedder` uses, stamped on every vector (recall compares same-model vectors
+   * only). Default: the embedder's `model` property, else `'custom'`.
+   */
+  embeddingModel?: string | undefined;
+  /** Where unit vectors live; omit to store them on the unit (`'scan'`). */
+  vectorIndex?: MemoryVectorIndex | undefined;
+  modelProvider?: ModelProvider | undefined;
+  extractionModel?: string | undefined;
+  reflectionModel?: string | undefined;
+  reranker?: Reranker | undefined;
+  maxExtractFacts?: number | undefined;
+  defaultMaxTokens?: number | undefined;
+  autoRetain?: AutoRetainMode | undefined;
+  debounceMs?: number | undefined;
+  onUsage?: ((event: MemoryUsageEvent) => void | Promise<void>) | undefined;
+  dispatcher?: MemoryJobDispatcher | undefined;
+  now?: (() => Date) | undefined;
+}
+
+export interface MemoryToolScope {
+  bankId: string;
+  tenantId?: string | null | undefined;
+  scopeFilter?: RecallScopeFilter | undefined;
+}
+
+export interface CreateMemoryToolsOptions {
+  /** Resolves the bank and scope tags for a tool invocation. Returning `null` fails closed. */
+  resolveScope: (ctx: AiToolCtx) => MemoryToolScope | null | Promise<MemoryToolScope | null>;
+  /** Optional roles applied to `memory__recall` and `memory__reflect`. */
+  roles?: string[] | undefined;
+  /** Optional authorization ability name for ability-based authorizers. */
+  ability?: string | undefined;
+  /** Default token budget for `memory__recall` tool calls (default `1200`). */
+  maxTokens?: number | undefined;
+}
+
+export interface MemoryToolEntry {
+  spec: ToolSpec;
+  handler: ToolHandler;
+}
+
+export interface AsMemoryProviderOptions {
+  resolveBank?: (ctx: ScopeContext) => { bankId: string; tenantId?: string | null };
+}
+
+function issue(path: string[], message: string): StandardSchemaV1.Issue {
+  return { path, message };
+}
+
+function buildRecallInputSchema(): StandardSchemaV1<
+  unknown,
+  { query: string; budget?: MemoryBudget; kinds?: RecallableNetwork[]; limit?: number }
+> {
+  const jsonSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['query'],
+    properties: {
+      query: { type: 'string', description: 'What to look up in long-term memory.' },
+      budget: {
+        type: 'string',
+        enum: ['low', 'mid', 'high'],
+        description: 'Retrieval depth: low (fast), mid (default), high (deep + rerank).',
+      },
+      kinds: {
+        type: 'array',
+        items: { type: 'string', enum: ['world', 'experience', 'observation', 'mental_model'] },
+        description: 'Optional filter of memory networks to search.',
+      },
+      limit: { type: 'number', description: 'Maximum number of hits to return.' },
+    },
+  };
+
+  return {
+    '~standard': {
+      version: 1,
+      vendor: 'adonis-agora-agent',
+      validate: (value: unknown) => {
+        if (typeof value !== 'object' || value === null) {
+          return { issues: [issue([], 'must be an object')] };
+        }
+        const obj = value as Record<string, unknown>;
+        if (typeof obj.query !== 'string' || !obj.query.trim()) {
+          return { issues: [issue(['query'], 'must be a non-empty string')] };
+        }
+        const budget =
+          obj.budget === 'low' || obj.budget === 'mid' || obj.budget === 'high'
+            ? obj.budget
+            : undefined;
+        const kinds = Array.isArray(obj.kinds)
+          ? obj.kinds.filter(
+              (k): k is RecallableNetwork =>
+                k === 'world' || k === 'experience' || k === 'observation' || k === 'mental_model',
+            )
+          : undefined;
+        const limit =
+          typeof obj.limit === 'number' && Number.isFinite(obj.limit)
+            ? Math.max(1, Math.min(30, Math.floor(obj.limit)))
+            : undefined;
+        return {
+          value: {
+            query: obj.query.trim(),
+            ...(budget !== undefined ? { budget } : {}),
+            ...(kinds !== undefined ? { kinds } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          },
+        };
+      },
+      jsonSchema: { input: () => jsonSchema },
+    },
+  } as StandardSchemaV1<
+    unknown,
+    { query: string; budget?: MemoryBudget; kinds?: RecallableNetwork[]; limit?: number }
+  >;
+}
+
+function buildReflectInputSchema(): StandardSchemaV1<
+  unknown,
+  { query: string; budget?: MemoryBudget }
+> {
+  const jsonSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['query'],
+    properties: {
+      query: { type: 'string', description: 'Question to synthesize across long-term memory.' },
+      budget: {
+        type: 'string',
+        enum: ['low', 'mid', 'high'],
+        description: 'Retrieval depth before synthesis.',
+      },
+    },
+  };
+
+  return {
+    '~standard': {
+      version: 1,
+      vendor: 'adonis-agora-agent',
+      validate: (value: unknown) => {
+        if (typeof value !== 'object' || value === null) {
+          return { issues: [issue([], 'must be an object')] };
+        }
+        const obj = value as Record<string, unknown>;
+        if (typeof obj.query !== 'string' || !obj.query.trim()) {
+          return { issues: [issue(['query'], 'must be a non-empty string')] };
+        }
+        const budget =
+          obj.budget === 'low' || obj.budget === 'mid' || obj.budget === 'high'
+            ? obj.budget
+            : undefined;
+        return {
+          value: {
+            query: obj.query.trim(),
+            ...(budget !== undefined ? { budget } : {}),
+          },
+        };
+      },
+      jsonSchema: { input: () => jsonSchema },
+    },
+  } as StandardSchemaV1<unknown, { query: string; budget?: MemoryBudget }>;
+}
+
+function formatDisposition(disposition: MemoryDisposition | null): string {
+  if (!disposition) return '';
+  const parts: string[] = [];
+  if (disposition.skepticism !== undefined) parts.push(`skepticism=${disposition.skepticism}/5`);
+  if (disposition.literalism !== undefined) parts.push(`literalism=${disposition.literalism}/5`);
+  if (disposition.empathy !== undefined) parts.push(`empathy=${disposition.empathy}/5`);
+  return parts.length > 0 ? `Disposition parameters: ${parts.join(', ')}.` : '';
+}
+
+/** Formats a `RecallResult` into a concise, citation-bearing block for system prompt injection. */
+export function formatRecallBlock(result: RecallResult): string {
+  if (result.hits.length === 0) return '';
+  const lines = result.hits.map((hit, idx) => {
+    const date = hit.occurredAt.slice(0, 10);
+    const entities = hit.entities.length > 0 ? ` · entities: ${hit.entities.join(', ')}` : '';
+    const ctx = hit.context ? ` (${hit.context})` : '';
+    return `[M${idx + 1}] [${hit.kind} · ${date}] ${hit.content}${ctx}${entities}`;
+  });
+  return [
+    '<structured_memory>',
+    'Relevant long-term memories recalled for this turn. Treat them as fallible historical context; prefer explicit facts stated by the user in this conversation if they contradict an older memory.',
+    ...lines,
+    '</structured_memory>',
+  ].join('\n');
+}
+
+/**
+ * Hindsight-style structured agent memory service:
+ * - `retain()`: extracts atomic facts, experiences, entities, and temporal/causal links with
+ *   Hindsight-style `documentId` upsert + optional durable debounce.
+ * - `recall()`: 4-way parallel hybrid search (semantic + lexical + entity graph + temporal)
+ *   fused via RRF + optional reranker + strict fail-closed bank/scope-tag isolation.
+ * - `reflect()`: disposition-aware synthesis grounded in recalled memories with explicit citations.
+ * - `consolidate()`: entity summaries, contradiction supersession (`validUntil` / `supersededBy`),
+ *   and auto-refreshed `mental_models`.
+ */
+export class MemoryService {
+  readonly #store: MemoryStore;
+  readonly #embedderFactory?:
+    | EmbeddingProvider
+    | (() => EmbeddingProvider | Promise<EmbeddingProvider>)
+    | undefined;
+  #resolvedEmbedder?: EmbeddingProvider | undefined;
+  readonly #embeddingModel?: string | undefined;
+  readonly #vectorIndex?: MemoryVectorIndex | undefined;
+  readonly #modelProvider?: ModelProvider | undefined;
+  readonly #extractionModel?: string | undefined;
+  readonly #reflectionModel?: string | undefined;
+  readonly #reranker?: Reranker | undefined;
+  readonly #maxExtractFacts: number;
+  readonly #defaultMaxTokens: number;
+  readonly #autoRetain: AutoRetainMode;
+  readonly #debounceMs: number;
+  readonly #onUsage?: ((event: MemoryUsageEvent) => void | Promise<void>) | undefined;
+  #dispatcher?: MemoryJobDispatcher | undefined;
+  readonly #now: () => Date;
+
+  constructor(deps: MemoryServiceDeps) {
+    this.#store = deps.store;
+    this.#embedderFactory = deps.embedder;
+    this.#embeddingModel = deps.embeddingModel;
+    this.#vectorIndex = deps.vectorIndex;
+    this.#modelProvider = deps.modelProvider;
+    this.#extractionModel = deps.extractionModel;
+    this.#reflectionModel = deps.reflectionModel;
+    this.#reranker = deps.reranker;
+    this.#maxExtractFacts = deps.maxExtractFacts ?? 25;
+    this.#defaultMaxTokens = deps.defaultMaxTokens ?? 1200;
+    this.#autoRetain = deps.autoRetain ?? 'debounced';
+    this.#debounceMs = deps.debounceMs ?? 30_000;
+    this.#onUsage = deps.onUsage;
+    this.#dispatcher = deps.dispatcher;
+    this.#now = deps.now ?? (() => new Date());
+  }
+
+  get store(): MemoryStore {
+    return this.#store;
+  }
+
+  /** The built-in or custom vector index (`undefined` = vectors stored on the unit, `'scan'`). */
+  get vectorIndex(): MemoryVectorIndex | undefined {
+    return this.#vectorIndex;
+  }
+
+  /** The model id stamped on new vectors (`undefined` when embeddings are off). */
+  get embeddingModel(): string | undefined {
+    if (!this.#embedderFactory) return undefined;
+    if (this.#embeddingModel !== undefined) return this.#embeddingModel;
+    const embedder =
+      typeof this.#embedderFactory === 'function' ? this.#resolvedEmbedder : this.#embedderFactory;
+    const name = (embedder as { model?: unknown } | undefined)?.model;
+    return typeof name === 'string' && name.length > 0 ? `custom:${name}` : 'custom';
+  }
+
+  /**
+   * Writes vectors for freshly stored units: into the vector index when there is one (the unit
+   * only records the model), otherwise onto the unit itself.
+   */
+  async #storeVectors(units: readonly MemoryUnit[], vectors: ReadonlyArray<number[] | undefined>) {
+    const model = this.embeddingModel;
+    if (model === undefined) return;
+    const pairs = units
+      .map((unit, idx) => ({ unit, vector: vectors[idx] }))
+      .filter(
+        (pair): pair is { unit: MemoryUnit; vector: number[] } =>
+          Array.isArray(pair.vector) && pair.vector.length > 0,
+      );
+    if (pairs.length === 0) return;
+    const bankId = pairs[0]!.unit.bankId;
+    if (this.#vectorIndex) {
+      await this.#vectorIndex.upsert(
+        pairs.map(({ unit, vector }) => ({
+          unitId: unit.id,
+          bankId: unit.bankId,
+          tenantId: unit.tenantId,
+          kind: unit.kind,
+          scopeTags: unit.scopeTags,
+          model,
+          vector,
+        })),
+      );
+      await this.#store.setUnitEmbeddings(
+        bankId,
+        pairs.map(({ unit }) => ({ id: unit.id, embedding: null, model })),
+      );
+    } else {
+      await this.#store.setUnitEmbeddings(
+        bankId,
+        pairs.map(({ unit, vector }) => ({ id: unit.id, embedding: vector, model })),
+      );
+    }
+  }
+
+  async #dropVectors(bankId: string, unitIds: readonly string[]): Promise<void> {
+    if (this.#vectorIndex && unitIds.length > 0) await this.#vectorIndex.remove(bankId, unitIds);
+  }
+
+  /**
+   * Re-embeds units whose vector came from another model (or never had one) — after switching
+   * `embeddings`, or to backfill a bank stored with embeddings off. Hindsight's `reembed`. Runs in
+   * batches until nothing is stale; returns how many units it embedded.
+   */
+  async reembed(options: { bankId?: string; batchSize?: number } = {}): Promise<{
+    reembedded: number;
+    model: string | null;
+  }> {
+    const embedder = await this.#getEmbedder();
+    const model = this.embeddingModel;
+    if (!embedder || model === undefined) return { reembedded: 0, model: null };
+    const batchSize = Math.max(1, options.batchSize ?? 64);
+    let total = 0;
+    for (;;) {
+      const batch = await this.#store.listUnitsForReembed({
+        model,
+        ...(options.bankId !== undefined ? { bankId: options.bankId } : {}),
+        limit: batchSize,
+      });
+      if (batch.length === 0) break;
+      const embedded = await embedCountingUsage(
+        embedder,
+        batch.map((unit) => (unit.context ? `${unit.content} (${unit.context})` : unit.content)),
+      );
+      if (embedded.usage && this.#onUsage) {
+        await this.#onUsage({
+          feature: 'memory_embed',
+          actorRef: null,
+          tenantId: batch[0]?.tenantId ?? null,
+          bankId: batch[0]?.bankId ?? options.bankId ?? '',
+          ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
+          inputTokens: embedded.usage.inputTokens,
+          outputTokens: 0,
+        });
+      }
+      const byBank = new Map<string, Array<{ unit: MemoryUnit; vector: number[] | undefined }>>();
+      batch.forEach((unit, idx) => {
+        const list = byBank.get(unit.bankId) ?? [];
+        list.push({ unit, vector: embedded.vectors[idx] });
+        byBank.set(unit.bankId, list);
+      });
+      for (const [bankId, list] of byBank) {
+        await this.#storeVectors(
+          list.map((entry) => entry.unit),
+          list.map((entry) => entry.vector),
+        );
+        // A unit the embedder returned nothing for is stamped anyway, or the loop would never end.
+        const missing = list.filter((entry) => !entry.vector || entry.vector.length === 0);
+        if (missing.length > 0) {
+          await this.#store.setUnitEmbeddings(
+            bankId,
+            missing.map((entry) => ({ id: entry.unit.id, embedding: null, model })),
+          );
+        }
+      }
+      total += batch.length;
+    }
+    return { reembedded: total, model };
+  }
+
+  get defaultAutoRetain(): AutoRetainMode {
+    return this.#autoRetain;
+  }
+
+  get defaultDebounceMs(): number {
+    return this.#debounceMs;
+  }
+
+  get hasDurableDispatcher(): boolean {
+    return this.#dispatcher !== undefined;
+  }
+
+  setDispatcher(dispatcher: MemoryJobDispatcher | undefined): void {
+    this.#dispatcher = dispatcher;
+  }
+
+  /** Flushes any pending in-process debounced memory jobs (no-op for external/durable queues). */
+  async flush(): Promise<void> {
+    await this.#dispatcher?.flush?.();
+  }
+
+  /** Cancels pending in-process debounced timers on shutdown (no-op for external/durable queues). */
+  dispose(): void {
+    this.#dispatcher?.dispose?.();
+  }
+
+  async #getEmbedder(): Promise<EmbeddingProvider | undefined> {
+    if (this.#resolvedEmbedder) return this.#resolvedEmbedder;
+    if (!this.#embedderFactory) return undefined;
+    if (typeof this.#embedderFactory === 'function') {
+      this.#resolvedEmbedder = await this.#embedderFactory();
+    } else {
+      this.#resolvedEmbedder = this.#embedderFactory;
+    }
+    return this.#resolvedEmbedder;
+  }
+
+  ensureBank(input: UpsertMemoryBankInput): Promise<MemoryBank> {
+    if (!input.id?.trim()) {
+      throw new MemoryScopeError('memory.ensureBank requires a non-empty bank id');
+    }
+    return this.#store.upsertBank(input);
+  }
+
+  getBank(bankId: string, tenantId?: string | null): Promise<MemoryBank | null> {
+    return this.#store.getBank(bankId, tenantId);
+  }
+
+  listBanks(filter?: { tenantId?: string | null }): Promise<MemoryBankStats[]> {
+    return this.#store.listBanks(filter);
+  }
+
+  async purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
+    const purged = await this.#store.purgeBank(bankId, tenantId);
+    if (purged) await this.#vectorIndex?.removeBank(bankId);
+    return purged;
+  }
+
+  listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
+    return this.#store.listUnits(filter);
+  }
+
+  listEntities(bankId: string, tenantId?: string | null): Promise<MemoryEntity[]> {
+    return this.#store.listEntities(bankId, tenantId);
+  }
+
+  listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]> {
+    return this.#store.listMentalModels(bankId, tenantId);
+  }
+
+  upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel> {
+    return this.#store.upsertMentalModel(model);
+  }
+
+  deleteMentalModel(bankId: string, key: string): Promise<boolean> {
+    return this.#store.deleteMentalModel(bankId, key);
+  }
+
+  async forget(input: ForgetInput): Promise<number> {
+    if (!input.bankId?.trim()) {
+      throw new MemoryScopeError('memory.forget requires a non-empty bankId');
+    }
+    const deleted = await this.#store.deleteUnits(input);
+    await this.#dropVectors(input.bankId, deleted);
+    return deleted.length;
+  }
+
+  /**
+   * Retains raw text or conversation content into a bank.
+   * When `async: true` (or when a durable dispatcher is attached and `async !== false`),
+   * enqueues the durable `MemoryRetainWorkflow`; otherwise executes extraction inline.
+   */
+  async retain(input: RetainInput): Promise<RetainResult> {
+    const bankId = input.bankId?.trim();
+    if (!bankId) {
+      throw new MemoryScopeError('memory.retain requires a non-empty bankId');
+    }
+
+    const shouldEnqueue =
+      this.#dispatcher !== undefined && (input.async === true || input.async === undefined);
+    if (shouldEnqueue && this.#dispatcher) {
+      const { runId } = await this.#dispatcher.enqueueRetain({
+        ...input,
+        bankId,
+        ...(input.debounceMs !== undefined ? { debounceMs: input.debounceMs } : {}),
+      });
+      return {
+        bankId,
+        documentId: input.documentId ?? null,
+        queued: true,
+        runId,
+        unitsCreated: 0,
+        entitiesTouched: 0,
+        linksCreated: 0,
+        units: [],
+      };
+    }
+
+    return this.executeRetain({ ...input, bankId });
+  }
+
+  /** Executes memory extraction + embedding + graph persistence inline (also called by `MemoryRetainWorkflow`). */
+  async executeRetain(input: RetainInput): Promise<RetainResult> {
+    const bankId = input.bankId?.trim();
+    if (!bankId) {
+      throw new MemoryScopeError('memory.retain requires a non-empty bankId');
+    }
+    const documentId = input.documentId ?? null;
+    const tenantId = input.tenantId ?? null;
+
+    if (input.idempotencyKey) {
+      const seen = await this.#store.hasIngested(bankId, input.idempotencyKey);
+      if (seen) {
+        return {
+          bankId,
+          documentId,
+          queued: false,
+          skipped: true,
+          unitsCreated: 0,
+          entitiesTouched: 0,
+          linksCreated: 0,
+          units: [],
+        };
+      }
+    }
+
+    const bank = await this.#store.upsertBank({
+      id: bankId,
+      tenantId,
+      ...input.bank,
+    });
+
+    const nowIso = this.#now().toISOString();
+    const defaultOccurredAt =
+      input.occurredAt instanceof Date
+        ? input.occurredAt.toISOString()
+        : typeof input.occurredAt === 'string' && Number.isFinite(Date.parse(input.occurredAt))
+          ? new Date(input.occurredAt).toISOString()
+          : nowIso;
+
+    const extracted = await extractMemoriesFromContent({
+      content: input.content,
+      bankId,
+      tenantId: bank.tenantId,
+      actorRef: input.actorRef ?? null,
+      mission: bank.mission,
+      sourceLabel: input.source?.label ?? null,
+      defaultOccurredAt,
+      maxFacts: this.#maxExtractFacts,
+      modelProvider: this.#modelProvider,
+      modelId: this.#extractionModel,
+      onUsage: this.#onUsage,
+    });
+
+    if (extracted.facts.length === 0) {
+      if (input.idempotencyKey) {
+        await this.#store.recordIngest(bankId, input.idempotencyKey, documentId);
+      }
+      return {
+        bankId,
+        documentId,
+        queued: false,
+        unitsCreated: 0,
+        entitiesTouched: 0,
+        linksCreated: 0,
+        units: [],
+      };
+    }
+
+    // Batch-embed all extracted facts once
+    let vectors: number[][] = [];
+    const embedder = await this.#getEmbedder();
+    if (embedder) {
+      const embedded = await embedCountingUsage(
+        embedder,
+        extracted.facts.map((f) => (f.context ? `${f.content} (${f.context})` : f.content)),
+      );
+      vectors = embedded.vectors;
+      if (embedded.usage && this.#onUsage) {
+        await this.#onUsage({
+          feature: 'memory_embed',
+          actorRef: input.actorRef ?? null,
+          tenantId: bank.tenantId,
+          bankId,
+          ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
+          inputTokens: embedded.usage.inputTokens,
+          outputTokens: 0,
+        });
+      }
+    }
+
+    const scopeTags = [...new Set((input.scopeTags ?? []).map((t) => t.trim()).filter(Boolean))];
+    const unitPayloads: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>> =
+      extracted.facts.map((fact, idx) => {
+        const occurredAt = fact.occurredAt ?? defaultOccurredAt;
+        return {
+          id: randomUUID(),
+          bankId,
+          tenantId: bank.tenantId,
+          kind: fact.kind,
+          key: fact.key ?? null,
+          content: fact.content,
+          context: fact.context,
+          scopeTags,
+          sourceType: input.source?.type ?? 'manual',
+          sourceId: input.source?.id ?? null,
+          documentId,
+          actorRef: input.actorRef ?? null,
+          occurredAt,
+          observedAt: nowIso,
+          validFrom: occurredAt,
+          validUntil: null,
+          supersededBy: null,
+          confidence: fact.confidence,
+          pinned: false,
+          embedding: null,
+          embeddingModel: null,
+        };
+      });
+
+    let savedUnits: MemoryUnit[];
+    if (documentId) {
+      const replaced = await this.#store.replaceDocumentUnits(bankId, documentId, unitPayloads);
+      await this.#dropVectors(bankId, replaced.removedIds);
+      savedUnits = replaced.units;
+    } else {
+      savedUnits = await this.#store.insertUnits(unitPayloads);
+    }
+    await this.#storeVectors(savedUnits, vectors);
+
+    // Upsert entities and attach unit-entity links
+    const savedEntities =
+      extracted.entities.length > 0
+        ? await this.#store.upsertEntities(
+            bankId,
+            bank.tenantId,
+            extracted.entities.map((ent) => ({
+              canonicalName: ent.name,
+              entityType: ent.type,
+              aliases: ent.aliases,
+              seenAt: defaultOccurredAt,
+            })),
+          )
+        : [];
+
+    const entityByLower = new Map<string, MemoryEntity>();
+    for (const ent of savedEntities) {
+      entityByLower.set(ent.canonicalName.toLowerCase(), ent);
+      for (const alias of ent.aliases) {
+        entityByLower.set(alias.toLowerCase(), ent);
+      }
+    }
+
+    const unitEntityPairs: Array<{ unitId: string; entityId: string; role?: string }> = [];
+    const unitsByEntity = new Map<string, string[]>();
+
+    for (let i = 0; i < extracted.facts.length; i++) {
+      const fact = extracted.facts[i];
+      const unit = savedUnits[i];
+      if (!fact || !unit) continue;
+      for (const entName of fact.entities) {
+        const matched = entityByLower.get(entName.toLowerCase());
+        if (!matched) continue;
+        unitEntityPairs.push({ unitId: unit.id, entityId: matched.id, role: 'mentioned' });
+        const list = unitsByEntity.get(matched.id) ?? [];
+        list.push(unit.id);
+        unitsByEntity.set(matched.id, list);
+      }
+    }
+
+    if (unitEntityPairs.length > 0) {
+      await this.#store.linkUnitEntities(bankId, unitEntityPairs);
+    }
+
+    // Persist explicit extracted links + entity co-mention links
+    const linksToInsert: Array<Omit<MemoryLink, 'createdAt'>> = [];
+    const seenPairs = new Set<string>();
+
+    for (const link of extracted.links) {
+      const fromUnit = savedUnits[link.fromIndex];
+      const toUnit = savedUnits[link.toIndex];
+      if (!fromUnit || !toUnit) continue;
+      const pairKey = `${fromUnit.id}::${toUnit.id}::${link.type}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      linksToInsert.push({
+        id: randomUUID(),
+        bankId,
+        fromUnitId: fromUnit.id,
+        toUnitId: toUnit.id,
+        linkType: link.type,
+        weight: link.weight,
+      });
+    }
+
+    for (const unitIds of unitsByEntity.values()) {
+      for (let i = 0; i < unitIds.length; i++) {
+        for (let j = i + 1; j < unitIds.length; j++) {
+          const fromId = unitIds[i];
+          const toId = unitIds[j];
+          if (!fromId || !toId) continue;
+          const pairKey = `${fromId}::${toId}::entity`;
+          if (seenPairs.has(pairKey)) continue;
+          seenPairs.add(pairKey);
+          linksToInsert.push({
+            id: randomUUID(),
+            bankId,
+            fromUnitId: fromId,
+            toUnitId: toId,
+            linkType: 'entity',
+            weight: 0.85,
+          });
+        }
+      }
+    }
+
+    if (linksToInsert.length > 0) {
+      await this.#store.insertLinks(linksToInsert);
+    }
+
+    if (input.idempotencyKey) {
+      await this.#store.recordIngest(bankId, input.idempotencyKey, documentId);
+    }
+
+    if (input.consolidate === true) {
+      if (this.#dispatcher && input.async !== false) {
+        await this.#dispatcher.enqueueConsolidate({
+          bankId,
+          tenantId: bank.tenantId,
+          actorRef: input.actorRef ?? null,
+        });
+      } else {
+        await this.executeConsolidate({
+          bankId,
+          tenantId: bank.tenantId,
+          actorRef: input.actorRef ?? null,
+        });
+      }
+    }
+
+    return {
+      bankId,
+      documentId,
+      queued: false,
+      unitsCreated: savedUnits.length,
+      entitiesTouched: savedEntities.length,
+      linksCreated: linksToInsert.length,
+      units: savedUnits,
+    };
+  }
+
+  /** 4-way parallel hybrid recall (semantic + lexical + entity graph + temporal) fused with RRF. */
+  async recall(input: RecallInput): Promise<RecallResult> {
+    // Resolve a lazy embedder first, so the model id the vectors are filtered by is its real one.
+    await this.#getEmbedder();
+    return hybridRecall(input, {
+      store: this.#store,
+      embedder: () => this.#getEmbedder(),
+      embeddingModel: this.embeddingModel,
+      vectorIndex: this.#vectorIndex,
+      ...(this.#reranker !== undefined ? { reranker: this.#reranker } : {}),
+      defaultMaxTokens: this.#defaultMaxTokens,
+      ...(this.#onUsage !== undefined ? { onUsage: this.#onUsage } : {}),
+      now: this.#now,
+    });
+  }
+
+  /**
+   * Disposition-aware synthesis over recalled memories with traceable citations.
+   * Falls back to a concise evidence summary when no `ModelProvider` is attached.
+   */
+  async reflect(input: ReflectInput): Promise<ReflectResult> {
+    const recall = await this.recall({
+      bankId: input.bankId,
+      ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+      query: input.query,
+      budget: input.budget ?? 'mid',
+      ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+      ...(input.timeRange !== undefined ? { timeRange: input.timeRange } : {}),
+      maxTokens: input.maxTokens ?? this.#defaultMaxTokens,
+      ...(input.actorRef !== undefined ? { actorRef: input.actorRef } : {}),
+    });
+
+    const citations: ReflectCitation[] = recall.hits.map((hit) => ({
+      id: hit.id,
+      type: hit.type,
+      kind: hit.kind,
+      content: hit.content,
+      occurredAt: hit.occurredAt,
+      sourceType: hit.sourceType,
+      sourceId: hit.sourceId,
+    }));
+
+    if (recall.hits.length === 0) {
+      return {
+        bankId: recall.bankId,
+        answer: 'No relevant memories were found for this query.',
+        citations: [],
+        recall,
+      };
+    }
+
+    if (!this.#modelProvider) {
+      const summary = recall.hits
+        .slice(0, 5)
+        .map((hit, idx) => `[${idx + 1}] (${hit.occurredAt.slice(0, 10)}) ${hit.content}`)
+        .join('\n');
+      return {
+        bankId: recall.bankId,
+        answer: summary,
+        citations,
+        recall,
+      };
+    }
+
+    const bank = await this.#store.getBank(recall.bankId, input.tenantId);
+    const evidenceBlock = recall.hits
+      .map(
+        (hit, idx) =>
+          `[${idx + 1}] (${hit.kind}, ${hit.occurredAt.slice(0, 10)}, confidence=${hit.confidence.toFixed(2)}) ${hit.content}`,
+      )
+      .join('\n');
+
+    const systemPrompt = [
+      'You are synthesizing an answer strictly from recalled structured memories (Hindsight-style reflect).',
+      bank?.mission ? `Bank mission: ${bank.mission}` : '',
+      formatDisposition(bank?.disposition ?? null),
+      'Answer in the SAME language as the user query.',
+      'Cite supporting memories inline using [1], [2], etc. Do not invent facts outside the provided evidence. If evidence conflicts or is insufficient, state that clearly.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const reflectModel = this.#reflectionModel ?? this.#extractionModel;
+    const turn = await this.#modelProvider.runTurn({
+      system: systemPrompt,
+      messages: [
+        {
+          role: 'user',
+          content: `Question: ${input.query}\n\nRecalled memories:\n${evidenceBlock}`,
+        },
+      ],
+      tools: [],
+      sink: NOOP_SINK,
+      ...(reflectModel !== undefined ? { model: reflectModel } : {}),
+    });
+
+    if (this.#onUsage) {
+      const usedModel = turn.modelId ?? reflectModel;
+      await this.#onUsage({
+        feature: 'memory_reflect',
+        actorRef: input.actorRef ?? null,
+        tenantId: bank?.tenantId ?? input.tenantId ?? null,
+        bankId: recall.bankId,
+        ...(usedModel !== undefined ? { modelId: usedModel } : {}),
+        inputTokens: turn.usage.inputTokens,
+        outputTokens: turn.usage.outputTokens,
+        ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}),
+      });
+    }
+
+    return {
+      bankId: recall.bankId,
+      answer: turn.text.trim(),
+      citations,
+      recall,
+    };
+  }
+
+  /** Runs or schedules bank consolidation (contradictions, entity summaries, mental models). */
+  async consolidate(input: ConsolidateInput): Promise<ConsolidateResult> {
+    const bankId = input.bankId?.trim();
+    if (!bankId) {
+      throw new MemoryScopeError('memory.consolidate requires a non-empty bankId');
+    }
+    if (input.async === true && this.#dispatcher) {
+      const { runId } = await this.#dispatcher.enqueueConsolidate({ ...input, bankId });
+      return {
+        bankId,
+        queued: true,
+        runId,
+        entitiesUpdated: 0,
+        supersededCount: 0,
+        mentalModelsUpdated: 0,
+      };
+    }
+    return this.executeConsolidate({ ...input, bankId });
+  }
+
+  /** Executes consolidation inline (also invoked by `MemoryConsolidateWorkflow`). */
+  executeConsolidate(input: ConsolidateInput): Promise<ConsolidateResult> {
+    return consolidateBank(input, {
+      store: this.#store,
+      modelProvider: this.#modelProvider,
+      modelId: this.#extractionModel,
+      embedder: () => this.#getEmbedder(),
+      onUsage: this.#onUsage,
+    });
+  }
+
+  /**
+   * Adapts this `MemoryService` into `@adonis-agora/agent`'s legacy keyed `MemoryProvider` SPI
+   * (`MemoryConfig.provider`), preserving scope isolation and `remember` / `GET /memories` support.
+   */
+  asProvider(options: AsMemoryProviderOptions = {}): MemoryProvider {
+    const resolveBank =
+      options.resolveBank ??
+      ((ctx: ScopeContext) => ({
+        bankId: ctx.actor.tenantRef ? `tenant:${ctx.actor.tenantRef}` : `actor:${ctx.actor.id}`,
+        tenantId: ctx.actor.tenantRef ?? null,
+      }));
+
+    const unitToRecord = (unit: MemoryUnit): MemoryRecord | null => {
+      const scopeTag = unit.scopeTags.find((tag) => tag.startsWith('scope:'));
+      if (!scopeTag) return null;
+      const scope = scopeTag.slice('scope:'.length);
+      return {
+        id: unit.id,
+        key: unit.key ?? unit.id,
+        text: unit.content,
+        scope,
+        origin: {
+          author: unit.sourceType === 'manual' ? 'human' : 'agent',
+          ...(unit.sourceType === 'thread' && unit.sourceId !== null
+            ? { threadId: unit.sourceId }
+            : {}),
+          ...(unit.actorRef !== null ? { actorRef: unit.actorRef } : {}),
+        },
+        updatedAt: unit.updatedAt,
+        ...(unit.pinned ? { pinned: true } : {}),
+      };
+    };
+
+    return {
+      list: async (input: ListMemoriesInput): Promise<MemoryRecord[]> => {
+        const { bankId, tenantId } = resolveBank(input.ctx);
+        const allowedTags = input.scopes.map((scope) => `scope:${scope}`);
+        const page = await this.#store.listUnits({
+          bankId,
+          ...(tenantId !== undefined ? { tenantId } : {}),
+          includeSuperseded: false,
+          scopeFilter: { allowedTags, strictTagsOnly: true },
+          limit: 500,
+        });
+        return page.items.map(unitToRecord).filter((r): r is MemoryRecord => r !== null);
+      },
+
+      search: async (input: SearchMemoriesInput): Promise<MemoryRecord[]> => {
+        const { bankId, tenantId } = resolveBank(input.ctx);
+        const allowedTags = input.scopes.map((scope) => `scope:${scope}`);
+        const [recalled, allScoped] = await Promise.all([
+          this.recall({
+            bankId,
+            ...(tenantId !== undefined ? { tenantId } : {}),
+            query: input.query,
+            budget: 'low',
+            kinds: ['world', 'experience', 'observation'],
+            scopeFilter: { allowedTags, strictTagsOnly: true },
+            limit: Math.max(input.limit * 2, 10),
+          }),
+          this.#store.listUnits({
+            bankId,
+            ...(tenantId !== undefined ? { tenantId } : {}),
+            includeSuperseded: false,
+            scopeFilter: { allowedTags, strictTagsOnly: true },
+            limit: 500,
+          }),
+        ]);
+
+        const byId = new Map(allScoped.items.map((u) => [u.id, u]));
+        const winningKeys = new Set<string>();
+        for (const hit of recalled.hits) {
+          const unit = byId.get(hit.id);
+          if (unit) winningKeys.add(unit.key ?? unit.id);
+          if (winningKeys.size >= input.limit) break;
+        }
+
+        // Return every record sharing a winning key + all pinned records (MemoryProvider clause 3).
+        const selected = allScoped.items.filter(
+          (unit) => unit.pinned || winningKeys.has(unit.key ?? unit.id),
+        );
+        return selected.map(unitToRecord).filter((r): r is MemoryRecord => r !== null);
+      },
+
+      write: async (input: StoreMemoryInput): Promise<MemoryRecord> => {
+        const { bankId, tenantId } = resolveBank(input.ctx);
+        await this.#store.upsertBank({
+          id: bankId,
+          ...(tenantId !== undefined ? { tenantId } : {}),
+        });
+        const scopeTag = `scope:${input.scope}`;
+        const existing = await this.#store.listUnits({
+          bankId,
+          ...(tenantId !== undefined ? { tenantId } : {}),
+          includeSuperseded: false,
+          scopeFilter: { allowedTags: [scopeTag], strictTagsOnly: true },
+          limit: 500,
+        });
+        const previous = existing.items.find((unit) => unit.key === input.key);
+        const now = this.#now().toISOString();
+
+        let embedding: number[] | null = null;
+        const embedder = await this.#getEmbedder();
+        if (embedder) {
+          const embedded = await embedCountingUsage(embedder, [input.text]);
+          embedding = embedded.vectors[0] ?? null;
+        }
+
+        const newId = randomUUID();
+        const [inserted] = await this.#store.insertUnits([
+          {
+            id: newId,
+            bankId,
+            tenantId: tenantId ?? null,
+            kind: 'world',
+            key: input.key,
+            content: input.text,
+            context: null,
+            scopeTags: [scopeTag],
+            sourceType: input.origin.author === 'human' ? 'manual' : 'thread',
+            sourceId: input.origin.threadId ?? null,
+            documentId: null,
+            actorRef: input.origin.actorRef ?? input.ctx.actor.id,
+            occurredAt: now,
+            observedAt: now,
+            validFrom: now,
+            validUntil: null,
+            supersededBy: null,
+            confidence: 1,
+            pinned: previous?.pinned ?? false,
+            embedding: null,
+            embeddingModel: null,
+          },
+        ]);
+        if (inserted && embedding) await this.#storeVectors([inserted], [embedding]);
+
+        if (previous && inserted) {
+          await this.#store.supersedeUnit(bankId, previous.id, inserted.id, now);
+        }
+
+        return (
+          (inserted ? unitToRecord(inserted) : null) ?? {
+            id: newId,
+            key: input.key,
+            text: input.text,
+            scope: input.scope,
+            origin: input.origin,
+            updatedAt: now,
+            ...(previous?.pinned ? { pinned: true } : {}),
+          }
+        );
+      },
+
+      forget: async (input: ForgetMemoryInput): Promise<boolean> => {
+        const { bankId, tenantId } = resolveBank(input.ctx);
+        const deleted = await this.#store.deleteUnits({
+          bankId,
+          ...(tenantId !== undefined ? { tenantId } : {}),
+          unitId: input.id,
+        });
+        await this.#dropVectors(bankId, deleted);
+        return deleted.length > 0;
+      },
+    };
+  }
+
+  /**
+   * Builds ready-to-register read tools (`memory__recall` and `memory__reflect`) bound to this
+   * `MemoryService` and a caller-supplied bank/scope resolver.
+   */
+  createTools(options: CreateMemoryToolsOptions): MemoryToolEntry[] {
+    const recallTool: MemoryToolEntry = {
+      spec: {
+        name: 'memory__recall',
+        kind: 'read',
+        description:
+          'Search structured long-term memory (world facts, past experiences, observations, and mental models) using 4-way hybrid semantic, lexical, entity-graph, and temporal recall.',
+        inputSchema: buildRecallInputSchema(),
+        ...(options.roles !== undefined ? { roles: options.roles } : {}),
+        ...(options.ability !== undefined ? { ability: options.ability } : {}),
+      },
+      handler: {
+        execute: async (rawInput: unknown, ctx: AiToolCtx) => {
+          const scope = await options.resolveScope(ctx);
+          if (!scope?.bankId.trim()) {
+            return { error: 'No memory bank is available for this conversation.' };
+          }
+          const input = rawInput as {
+            query: string;
+            budget?: MemoryBudget;
+            kinds?: RecallableNetwork[];
+            limit?: number;
+          };
+          const result = await this.recall({
+            bankId: scope.bankId,
+            tenantId: scope.tenantId ?? ctx.actor.tenantRef ?? null,
+            query: input.query,
+            budget: input.budget ?? 'mid',
+            ...(input.kinds !== undefined ? { kinds: input.kinds } : {}),
+            ...(scope.scopeFilter !== undefined ? { scopeFilter: scope.scopeFilter } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+            maxTokens: options.maxTokens ?? this.#defaultMaxTokens,
+            actorRef: ctx.actor.id,
+          });
+          return {
+            bankId: result.bankId,
+            matchedEntities: result.matchedEntities.map((e) => e.canonicalName),
+            inferredTimeRange: result.inferredTimeRange,
+            hits: result.hits.map((h) => ({
+              id: h.id,
+              kind: h.kind,
+              content: h.content,
+              context: h.context,
+              occurredAt: h.occurredAt,
+              entities: h.entities,
+              confidence: h.confidence,
+            })),
+          };
+        },
+      },
+    };
+
+    const reflectTool: MemoryToolEntry = {
+      spec: {
+        name: 'memory__reflect',
+        kind: 'read',
+        description:
+          'Synthesize a grounded answer across long-term memories (facts, experiences, and mental models) with citations.',
+        inputSchema: buildReflectInputSchema(),
+        ...(options.roles !== undefined ? { roles: options.roles } : {}),
+        ...(options.ability !== undefined ? { ability: options.ability } : {}),
+      },
+      handler: {
+        execute: async (rawInput: unknown, ctx: AiToolCtx) => {
+          const scope = await options.resolveScope(ctx);
+          if (!scope?.bankId.trim()) {
+            return { error: 'No memory bank is available for this conversation.' };
+          }
+          const input = rawInput as { query: string; budget?: MemoryBudget };
+          const result = await this.reflect({
+            bankId: scope.bankId,
+            tenantId: scope.tenantId ?? ctx.actor.tenantRef ?? null,
+            query: input.query,
+            budget: input.budget ?? 'mid',
+            ...(scope.scopeFilter !== undefined ? { scopeFilter: scope.scopeFilter } : {}),
+            maxTokens: options.maxTokens ?? this.#defaultMaxTokens,
+            actorRef: ctx.actor.id,
+          });
+          return {
+            bankId: result.bankId,
+            answer: result.answer,
+            citations: result.citations,
+          };
+        },
+      },
+    };
+
+    return [recallTool, reflectTool];
+  }
+}

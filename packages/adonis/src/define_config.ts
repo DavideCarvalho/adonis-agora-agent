@@ -9,6 +9,7 @@ import type { ConsoleCryptoOptions } from './federation/redis_channel.js';
 import type { TenantVerifierInput } from './federation/tenant_auth.js';
 import type { GenuiFactory } from './genui/factory.js';
 import type { McpServerConfig } from './mcp-client/options.js';
+import type { MemoryEngineOptions } from './memory/types.js';
 import type { MemoryConfig } from './memory.js';
 import type { MessageTimestampsConfig } from './message-timestamps.js';
 import type { PriceCatalogOptions } from './pricing/boot-pricing.js';
@@ -424,6 +425,14 @@ export interface AgentConfig {
    * mounted and answer as though nothing is on file.
    */
   memory?: MemoryConfig;
+  /**
+   * Hindsight-style structured memory engine (`@adonis-agora/agent/memory`):
+   * atomic `world`/`experience`/`observation` units, entity graph, bitemporal supersession,
+   * 4-way hybrid RRF `recall`, `reflect`, and background `consolidate` with pluggable
+   * `embedder` and `dispatcher` (`'auto'` | `'durable'` | `'queue'` | `'in-process'` | `'sync'` | custom).
+   * Use `structuredMemory({ ... })` from `@adonis-agora/agent/memory`.
+   */
+  memoryEngine?: MemoryEngineOptions | (() => MemoryEngineOptions | Promise<MemoryEngineOptions>);
   /**
    * Rewrite the prompt before EVERY model call of a turn, for every agent — masking identifiers,
    * stamping a policy preamble. Each adds a `process:input:<step>` checkpoint. `createGuardrails`

@@ -24,6 +24,7 @@ import {
 import type { ChatQueueService } from './chat-queue-service.js';
 import { RunNotActiveError, settleDeadRun } from './dead-run.js';
 import { readElicitationQuestions, validateElicitationAnswer } from './elicitation-input.js';
+import type { MemoryService } from './memory/memory-service.js';
 import { normalizeSentAt } from './message-timestamps.js';
 import { personaCatalogEntry } from './personas.js';
 import type { ActionProposalMutationResult } from './spi/action-proposal-store.js';
@@ -248,6 +249,8 @@ export interface AgentServiceOptions {
    * (from `@adonis-agora/context`), and `recordUsage` stamps it when the caller names none.
    */
   tenancy?: ResolvedAgentTenancy;
+  /** Structured memory service (`memoryEngine` in `config/agent.ts`), when configured. */
+  memory?: MemoryService;
 }
 
 /** A send's attachments were refused — `status` is what the chat route answers (`403`, `501`). */
@@ -306,6 +309,11 @@ export class AgentService {
    * The models `actor` may pick for `agent` (`GET <path>/models`). An empty catalog when none is
    * configured, so a picker simply has nothing to offer.
    */
+  /** Structured Hindsight-style memory service, when `memoryEngine` is configured in `config/agent.ts`. */
+  get memory(): MemoryService | undefined {
+    return this.options.memory;
+  }
+
   /** Is a model catalog configured (so `GET <path>/models` lists something)? */
   hasModelCatalog(): boolean {
     return this.options.models !== undefined;
