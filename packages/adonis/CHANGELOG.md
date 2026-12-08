@@ -1,5 +1,21 @@
 # @adonis-agora/agent
 
+## 1.1.0
+
+### Minor Changes
+
+- [#737](https://github.com/DavideCarvalho/adonis-agora-agent/pull/737) [`cf2e2f3`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/cf2e2f3c684995220eb1616f4a87058b8443f671) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured agent memory (`@adonis-agora/agent/memory`), modeled on Hindsight: `retain` / `recall` / `reflect` / `consolidate` over memory banks of facts, experiences, entities and mental models, with 4-way hybrid recall (semantic, full-text, entity graph, temporal) fused by RRF and fail-closed bank, tenant and scope-tag isolation.
+  
+  - The engine owns embeddings (`embeddings: 'auto'` → local ONNX model via the optional `@huggingface/transformers` peer, else `OPENAI_API_KEY`; or `'openai'` / `'openrouter'` / TEI / your provider / `false`). The local model can be kept on an AdonisJS Drive disk (`cache: { disk: 's3' }`).
+  - Vectors are stamped with their model; `reembed()` migrates them after a model switch.
+  - Pluggable vector storage (`vectorIndex`): pgvector built in (HNSW per width, filters in SQL), `'scan'` for SQLite/tests, `MemoryVectorIndex` for anything else.
+  - Background jobs follow the Agora dispatcher convention: `'auto'` | `'durable'` | `'queue'` (`@adonisjs/queue`) | `'in-process'` | `'sync'` | custom.
+  - Console: a Memory tab (banks, units, entities, mental models, recall sandbox, consolidate, re-embed) and `/agent/governance/memory/*` routes.
+
+### Patch Changes
+
+- [#734](https://github.com/DavideCarvalho/adonis-agora-agent/pull/734) [`8db1c87`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/8db1c8791aa12ad5114545eb43ed5764862ab517) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Re-mint attachment urls inside `load:thread`, so a short-lived signed link recorded in an old message is still fetchable by the model provider on a later turn. Previously only `GET /agent/threads/:id` re-minted; the run sent the stored url and lost the turn with a download error once it expired. The resolved staging store is now threaded into the loop deps; a store that refuses or throws leaves the recorded attachment untouched.
+
 ## 1.0.2
 
 ### Patch Changes
