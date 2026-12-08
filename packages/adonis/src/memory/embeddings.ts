@@ -115,6 +115,16 @@ const loadTransformers: TransformersLoader = async () =>
     /* @vite-ignore */ '@huggingface/transformers' as string
   )) as unknown as TransformersModuleLike;
 
+/**
+ * Linux without glibc (Alpine / musl)? onnxruntime-node ships glibc binaries only, so the local model
+ * cannot load there — `'auto'` skips it instead of failing on the first embed.
+ */
+export function isMuslLinux(): boolean {
+  if (process.platform !== 'linux') return false;
+  const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } };
+  return !report?.header?.glibcVersionRuntime;
+}
+
 /** Is `@huggingface/transformers` installed? (Decides `'auto'`.) */
 export async function hasLocalEmbeddingRuntime(
   loader: TransformersLoader = loadTransformers,
@@ -244,6 +254,8 @@ function modelOf(embedder: EmbeddingProvider): string {
 export interface ResolveMemoryEmbeddingsDeps {
   env?: Record<string, string | undefined>;
   loader?: TransformersLoader;
+  /** Override the Alpine/musl detection (tests). */
+  musl?: boolean;
   /** Turns a Drive disk name (`cache.disk: 's3'`) into the disk. Wired to `@adonisjs/drive` by the provider. */
   resolveDisk?: (name: string) => Promise<ModelCacheDisk>;
 }
@@ -258,15 +270,16 @@ export async function resolveMemoryEmbeddings(
 ): Promise<ResolvedMemoryEmbeddings | null> {
   const env = deps.env ?? process.env;
   const loader = deps.loader ?? loadTransformers;
+  const musl = deps.musl ?? isMuslLinux();
   if (setting === false) return null;
 
   if (setting === 'auto') {
-    if (await hasLocalEmbeddingRuntime(loader)) {
+    if (!musl && (await hasLocalEmbeddingRuntime(loader))) {
       return resolveMemoryEmbeddings('local', deps);
     }
     if (env.OPENAI_API_KEY) return resolveMemoryEmbeddings('openai', deps);
     throw new MemoryEmbeddingsConfigError(
-      "no embedder available for 'auto'. Install @huggingface/transformers for local embeddings (no API key), set OPENAI_API_KEY, choose a provider ('openai' | 'openrouter' | { provider: 'tei', url }), pass your own EmbeddingProvider, or set `embeddings: false` to recall without semantic search.",
+      `no embedder available for 'auto'.${musl ? ' (The local model cannot run on Alpine/musl: onnxruntime-node ships glibc binaries only — use a Debian/Ubuntu-based image for it.)' : ''} Install @huggingface/transformers for local embeddings (no API key), set OPENAI_API_KEY, choose a provider ('openai' | 'openrouter' | { provider: 'tei', url }), pass your own EmbeddingProvider, or set \`embeddings: false\` to recall without semantic search.`,
     );
   }
 
@@ -281,6 +294,11 @@ export async function resolveMemoryEmbeddings(
   if ('provider' in setting && typeof setting.provider === 'string') {
     switch (setting.provider) {
       case 'local': {
+        if (musl) {
+          throw new MemoryEmbeddingsConfigError(
+            "'local' cannot run on Alpine/musl: onnxruntime-node ships glibc binaries only. Use a Debian/Ubuntu-based image, or 'openai' / 'openrouter' / { provider: 'tei', url }.",
+          );
+        }
         if (!(await hasLocalEmbeddingRuntime(loader))) {
           throw new MemoryEmbeddingsConfigError(
             "'local' needs @huggingface/transformers (pnpm add @huggingface/transformers).",

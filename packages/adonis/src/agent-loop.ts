@@ -3592,8 +3592,21 @@ async function runAgentTurn<TOutput = unknown>(
         (scope.scopeTags && scope.scopeTags.length > 0
           ? { allowedTags: scope.scopeTags }
           : undefined);
+      // Best-effort, like auto-retain: memory that cannot be read (an embedding API down, a
+      // database hiccup) must not take the turn down with it — the agent answers without it.
       const recallBlock = await hooks.step('structured_memory:recall', async () => {
-        const result = await sm.service.recall({
+        try {
+          return formatRecallBlock(await recallForTurn());
+        } catch (error) {
+          console.warn(
+            `[@adonis-agora/agent] structured_memory auto-recall skipped for thread ${input.threadId}:`,
+            error instanceof Error ? error.message : String(error),
+          );
+          return '';
+        }
+      });
+      async function recallForTurn() {
+        return sm.service.recall({
           bankId: scope.bankId,
           tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
           query: input.userText,
@@ -3604,8 +3617,7 @@ async function runAgentTurn<TOutput = unknown>(
           ...(scopeFilter !== undefined ? { scopeFilter } : {}),
           actorRef: input.actor.id,
         });
-        return formatRecallBlock(result);
-      });
+      }
       if (recallBlock) {
         system = `${system}\n\n${recallBlock}`;
       }

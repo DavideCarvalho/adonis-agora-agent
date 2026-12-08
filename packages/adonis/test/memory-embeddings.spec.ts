@@ -28,7 +28,11 @@ const missing = async () => {
 describe('memory embeddings — the engine embeds on its own', () => {
   it("'auto' picks the local ONNX model when @huggingface/transformers is installed", async () => {
     const { loader, calls } = fakeTransformers();
-    const resolved = await resolveMemoryEmbeddings('auto', { env: {}, loader: loader });
+    const resolved = await resolveMemoryEmbeddings('auto', {
+      env: {},
+      loader: loader,
+      musl: false,
+    });
     expect(resolved?.model).toBe('local:Xenova/multilingual-e5-small');
 
     const vectors = await resolved?.embedder.embed(['a tese', 'b']);
@@ -71,6 +75,19 @@ describe('memory embeddings — the engine embeds on its own', () => {
       { loader: missing },
     );
     expect(resolved?.model).toBe('openai:text-embedding-3-small@512');
+  });
+
+  it("on Alpine/musl 'auto' skips the local model and 'local' explains why", async () => {
+    const { loader } = fakeTransformers();
+    const openai = await resolveMemoryEmbeddings('auto', {
+      env: { OPENAI_API_KEY: 'k' },
+      loader,
+      musl: true,
+    });
+    expect(openai?.model).toBe('openai:text-embedding-3-small');
+    await expect(resolveMemoryEmbeddings('local', { loader, musl: true })).rejects.toThrow(
+      /Alpine\/musl/,
+    );
   });
 
   it("'local' without the runtime says how to install it", async () => {

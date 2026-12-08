@@ -102,6 +102,7 @@ describe('model cache on a Drive disk', () => {
       { provider: 'local', cache: { disk: 's3', prefix: 'models' } },
       {
         loader,
+        musl: false,
         resolveDisk: async (name) => {
           asked.push(name);
           return disk;
@@ -114,7 +115,10 @@ describe('model cache on a Drive disk', () => {
     expect(typeof (env.customCache as { match?: unknown }).match).toBe('function');
 
     await expect(
-      resolveMemoryEmbeddings({ provider: 'local', cache: { disk: 's3' } }, { loader }),
+      resolveMemoryEmbeddings(
+        { provider: 'local', cache: { disk: 's3' } },
+        { loader, musl: false },
+      ),
     ).rejects.toThrow(/@adonisjs\/drive/);
   });
 });
