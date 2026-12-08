@@ -55,6 +55,12 @@ export interface MemoryVectorIndex {
   upsert(records: readonly MemoryVectorRecord[]): Promise<void>;
   remove(bankId: string, unitIds: readonly string[]): Promise<void>;
   removeBank(bankId: string): Promise<void>;
+  /** Scope tags changed (`memory.retag`); an index that stores tags must update its copies. */
+  retag?(
+    records: ReadonlyArray<{ bankId: string; unitId: string; scopeTags: string[] }>,
+  ): Promise<void>;
+  /** A bank moved to a new id (`memory.renameBank`); an index keyed by bank must follow. */
+  renameBank?(from: string, to: string): Promise<void>;
   /** Superseded units leave default recall; an index that stores validity can drop them here. */
   markSuperseded?(bankId: string, unitId: string): Promise<void>;
   search(query: MemoryVectorQuery): Promise<MemoryVectorHit[]>;

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { matchesScopeFilter } from './retrieval.js';
 import type {
+  ForgetByTagInput,
   ForgetInput,
   ListUnitsFilter,
   ListUnitsResult,
@@ -11,7 +12,10 @@ import type {
   MemoryLink,
   MemoryMentalModel,
   MemoryStore,
+  MemorySuppression,
   MemoryUnit,
+  MemoryUnitRef,
+  RetagInput,
   UpsertMemoryBankInput,
 } from './types.js';
 
@@ -52,6 +56,7 @@ export class InMemoryMemoryStore implements MemoryStore {
   readonly #links = new Map<string, MemoryLink>();
   readonly #mentalModels = new Map<string, MemoryMentalModel>(); // `${bankId}::${key}`
   readonly #ingests = new Set<string>(); // `${bankId}::${idempotencyKey}`
+  readonly #suppressions = new Map<string, MemorySuppression>(); // `${bankId}::${documentId}::${hash}`
 
   async upsertBank(input: UpsertMemoryBankInput): Promise<MemoryBank> {
     const now = new Date().toISOString();
@@ -166,7 +171,101 @@ export class InMemoryMemoryStore implements MemoryStore {
     for (const key of [...this.#ingests]) {
       if (key.startsWith(prefix)) this.#ingests.delete(key);
     }
+    for (const [key, row] of this.#suppressions.entries()) {
+      if (row.bankId === bankId) this.#suppressions.delete(key);
+    }
     return true;
+  }
+
+  async unitRefsByTag(input: ForgetByTagInput): Promise<MemoryUnitRef[]> {
+    return [...this.#units.values()]
+      .filter(
+        (unit) =>
+          unit.deletedAt === null &&
+          (input.bankId === undefined || unit.bankId === input.bankId) &&
+          unit.scopeTags.includes(input.tag),
+      )
+      .map((unit) => ({ bankId: unit.bankId, id: unit.id }));
+  }
+
+  async retagUnits(input: RetagInput): Promise<MemoryUnit[]> {
+    const now = new Date().toISOString();
+    const out: MemoryUnit[] = [];
+    for (const unit of this.#units.values()) {
+      if (input.bankId !== undefined && unit.bankId !== input.bankId) continue;
+      if (!unit.scopeTags.includes(input.from)) continue;
+      unit.scopeTags = [...new Set(unit.scopeTags.map((t) => (t === input.from ? input.to : t)))];
+      if (input.actorRef && unit.actorRef === input.actorRef.from)
+        unit.actorRef = input.actorRef.to;
+      unit.updatedAt = now;
+      out.push({ ...unit, scopeTags: [...unit.scopeTags] });
+    }
+    for (const row of this.#suppressions.values()) {
+      if (input.bankId !== undefined && row.bankId !== input.bankId) continue;
+      row.scopeTags = [...new Set(row.scopeTags.map((t) => (t === input.from ? input.to : t)))];
+    }
+    return out;
+  }
+
+  async renameBank(from: string, to: string): Promise<boolean> {
+    const bank = this.#banks.get(from);
+    if (!bank || from === to) return false;
+    if (this.#banks.has(to)) throw new Error(`memory.renameBank: bank ${to} already exists`);
+    this.#banks.delete(from);
+    this.#banks.set(to, { ...bank, id: to, updatedAt: new Date().toISOString() });
+    for (const unit of this.#units.values()) if (unit.bankId === from) unit.bankId = to;
+    for (const entity of this.#entities.values()) if (entity.bankId === from) entity.bankId = to;
+    for (const link of this.#links.values()) if (link.bankId === from) link.bankId = to;
+    for (const [key, model] of [...this.#mentalModels.entries()]) {
+      if (model.bankId !== from) continue;
+      this.#mentalModels.delete(key);
+      this.#mentalModels.set(`${to}::${model.key}`, { ...model, bankId: to });
+    }
+    for (const key of [...this.#ingests]) {
+      if (!key.startsWith(`${from}::`)) continue;
+      this.#ingests.delete(key);
+      this.#ingests.add(`${to}::${key.slice(from.length + 2)}`);
+    }
+    for (const [key, row] of [...this.#suppressions.entries()]) {
+      if (row.bankId !== from) continue;
+      this.#suppressions.delete(key);
+      this.#suppressions.set(`${to}::${row.documentId}::${row.contentHash}`, {
+        ...row,
+        bankId: to,
+      });
+    }
+    return true;
+  }
+
+  async recordSuppressions(rows: readonly Omit<MemorySuppression, 'createdAt'>[]): Promise<void> {
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      const key = `${row.bankId}::${row.documentId}::${row.contentHash}`;
+      if (this.#suppressions.has(key)) continue;
+      this.#suppressions.set(key, {
+        ...row,
+        scopeTags: [...row.scopeTags],
+        embedding: row.embedding ? [...row.embedding] : null,
+        createdAt: now,
+      });
+    }
+  }
+
+  async listSuppressions(bankId: string, documentId: string): Promise<MemorySuppression[]> {
+    return [...this.#suppressions.values()]
+      .filter((row) => row.bankId === bankId && row.documentId === documentId)
+      .map((row) => ({ ...row, scopeTags: [...row.scopeTags] }));
+  }
+
+  async deleteSuppressionsByTag(input: ForgetByTagInput): Promise<number> {
+    let n = 0;
+    for (const [key, row] of [...this.#suppressions.entries()]) {
+      if (input.bankId !== undefined && row.bankId !== input.bankId) continue;
+      if (!row.scopeTags.includes(input.tag)) continue;
+      this.#suppressions.delete(key);
+      n += 1;
+    }
+    return n;
   }
 
   async hasIngested(bankId: string, idempotencyKey: string): Promise<boolean> {

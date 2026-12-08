@@ -7,6 +7,7 @@ import { isPostgresDb, pgScopeClause, unitFilterClause } from './pg-sql.js';
 import { matchesScopeFilter } from './retrieval.js';
 import { ensureMemoryTables, MEMORY_UNIT_TSVECTOR, memoryTablesSql } from './schema.js';
 import type {
+  ForgetByTagInput,
   ForgetInput,
   ListUnitsFilter,
   ListUnitsResult,
@@ -22,7 +23,10 @@ import type {
   MemoryNetwork,
   MemorySourceType,
   MemoryStore,
+  MemorySuppression,
   MemoryUnit,
+  MemoryUnitRef,
+  RetagInput,
   UpsertMemoryBankInput,
 } from './types.js';
 
@@ -388,8 +392,152 @@ export class LucidMemoryStore implements MemoryStore {
     await this.#query(`DELETE FROM ${this.#t.entities} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.mentalModels} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.ingests} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.suppressions} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.banks} WHERE "id" = ?`, [bankId]);
     return true;
+  }
+
+  /**
+   * Rows whose JSON `scope_tags` contains `tag`. The `LIKE` on the JSON-encoded tag narrows it in
+   * SQL on every dialect; the exact check runs on the parsed array.
+   */
+  async #rowsWithTag(
+    table: string,
+    input: ForgetByTagInput,
+    columns: string,
+  ): Promise<Record<string, unknown>[]> {
+    // `!` as the LIKE escape: a backslash means different things in MySQL and Postgres literals.
+    const needle = JSON.stringify(input.tag).replace(/[%_!]/g, (c) => `!${c}`);
+    const bindings: unknown[] = [`%${needle}%`];
+    let where = `"scope_tags" LIKE ? ESCAPE '!'`;
+    if (input.bankId !== undefined) {
+      where += ` AND "bank_id" = ?`;
+      bindings.push(input.bankId);
+    }
+    const rows = await this.#query(`SELECT ${columns} FROM ${table} WHERE ${where}`, bindings);
+    return rows.filter((row) => parseJson<string[]>(row.scope_tags, []).includes(input.tag));
+  }
+
+  async unitRefsByTag(input: ForgetByTagInput): Promise<MemoryUnitRef[]> {
+    const rows = await this.#rowsWithTag(this.#t.units, input, `"bank_id", "id", "scope_tags"`);
+    return rows.map((row) => ({ bankId: asString(row.bank_id), id: asString(row.id) }));
+  }
+
+  async retagUnits(input: RetagInput): Promise<MemoryUnit[]> {
+    const rows = await this.#rowsWithTag(
+      this.#t.units,
+      { tag: input.from, ...(input.bankId !== undefined ? { bankId: input.bankId } : {}) },
+      '*',
+    );
+    const now = new Date().toISOString();
+    const out: MemoryUnit[] = [];
+    for (const row of rows) {
+      const unit = rowToUnit(row);
+      const tags = [...new Set(unit.scopeTags.map((tag) => (tag === input.from ? input.to : tag)))];
+      const actorRef =
+        input.actorRef && unit.actorRef === input.actorRef.from ? input.actorRef.to : unit.actorRef;
+      await this.#query(
+        `UPDATE ${this.#t.units} SET "scope_tags" = ?, "actor_ref" = ?, "updated_at" = ? WHERE "bank_id" = ? AND "id" = ?`,
+        [JSON.stringify(tags), actorRef, now, unit.bankId, unit.id],
+      );
+      out.push({ ...unit, scopeTags: tags, actorRef, updatedAt: now });
+    }
+    const supp = await this.#rowsWithTag(
+      this.#t.suppressions,
+      { tag: input.from, ...(input.bankId !== undefined ? { bankId: input.bankId } : {}) },
+      '*',
+    );
+    for (const row of supp) {
+      const tags = [
+        ...new Set(
+          parseJson<string[]>(row.scope_tags, []).map((tag) =>
+            tag === input.from ? input.to : tag,
+          ),
+        ),
+      ];
+      await this.#query(
+        `UPDATE ${this.#t.suppressions} SET "scope_tags" = ? WHERE "bank_id" = ? AND "document_id" = ? AND "content_hash" = ?`,
+        [JSON.stringify(tags), row.bank_id, row.document_id, row.content_hash],
+      );
+    }
+    return out;
+  }
+
+  async renameBank(from: string, to: string): Promise<boolean> {
+    const bank = await this.getBank(from);
+    if (!bank || from === to) return false;
+    if (await this.getBank(to)) {
+      throw new Error(`memory.renameBank: bank ${to} already exists`);
+    }
+    for (const table of [
+      this.#t.units,
+      this.#t.entities,
+      this.#t.unitEntities,
+      this.#t.links,
+      this.#t.mentalModels,
+      this.#t.ingests,
+      this.#t.suppressions,
+    ]) {
+      await this.#query(`UPDATE ${table} SET "bank_id" = ? WHERE "bank_id" = ?`, [to, from]);
+    }
+    await this.#query(`UPDATE ${this.#t.banks} SET "id" = ?, "updated_at" = ? WHERE "id" = ?`, [
+      to,
+      new Date().toISOString(),
+      from,
+    ]);
+    return true;
+  }
+
+  async recordSuppressions(rows: readonly Omit<MemorySuppression, 'createdAt'>[]): Promise<void> {
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      const exists = await this.#query(
+        `SELECT 1 AS "x" FROM ${this.#t.suppressions} WHERE "bank_id" = ? AND "document_id" = ? AND "content_hash" = ? LIMIT 1`,
+        [row.bankId, row.documentId, row.contentHash],
+      );
+      if (exists.length > 0) continue;
+      await this.#query(
+        `INSERT INTO ${this.#t.suppressions}
+         ("bank_id", "document_id", "content_hash", "scope_tags", "embedding", "embedding_model", "created_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.bankId,
+          row.documentId,
+          row.contentHash,
+          JSON.stringify(row.scopeTags),
+          row.embedding ? JSON.stringify(row.embedding) : null,
+          row.embeddingModel,
+          now,
+        ],
+      );
+    }
+  }
+
+  async listSuppressions(bankId: string, documentId: string): Promise<MemorySuppression[]> {
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.suppressions} WHERE "bank_id" = ? AND "document_id" = ?`,
+      [bankId, documentId],
+    );
+    return rows.map((row) => ({
+      bankId: asString(row.bank_id),
+      documentId: asString(row.document_id),
+      contentHash: asString(row.content_hash),
+      scopeTags: parseJson<string[]>(row.scope_tags, []),
+      embedding: parseJson<number[] | null>(row.embedding, null),
+      embeddingModel: row.embedding_model === null ? null : asString(row.embedding_model),
+      createdAt: asString(row.created_at),
+    }));
+  }
+
+  async deleteSuppressionsByTag(input: ForgetByTagInput): Promise<number> {
+    const rows = await this.#rowsWithTag(this.#t.suppressions, input, '*');
+    for (const row of rows) {
+      await this.#query(
+        `DELETE FROM ${this.#t.suppressions} WHERE "bank_id" = ? AND "document_id" = ? AND "content_hash" = ?`,
+        [row.bank_id, row.document_id, row.content_hash],
+      );
+    }
+    return rows.length;
   }
 
   async hasIngested(bankId: string, idempotencyKey: string): Promise<boolean> {

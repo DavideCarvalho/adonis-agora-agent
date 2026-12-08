@@ -159,4 +159,40 @@ describe.skipIf(url === undefined)('memory on pgvector (live)', () => {
     )) as { rows: Array<{ n: number }> };
     expect(rows[0]?.n).toBe(0);
   });
+
+  it('forgotten conversation facts stay forgotten; retag and forgetByTag work on Postgres', async () => {
+    const retain = (content: string) =>
+      service.retain({
+        bankId: 'conversas',
+        content,
+        documentId: 'thread:t1',
+        source: { type: 'thread', id: 't1' },
+        scopeTags: ['pessoa:old'],
+        actorRef: 'old',
+        async: false,
+      });
+    await retain('A tese terá quatro capítulos.\nO resto vai na lousa.');
+    const page = await service.listUnits({ bankId: 'conversas', limit: 10 });
+    const tese = page.items.find((u) => u.content.includes('tese'))!;
+    await service.forget({ bankId: 'conversas', unitId: tese.id });
+    await retain('A TESE vai ter 4 capítulos!\nO resto vai na lousa.');
+    const after = await service.listUnits({ bankId: 'conversas', limit: 10 });
+    expect(after.items.map((u) => u.content)).toEqual(['O resto vai na lousa.']);
+
+    expect(
+      await service.retag({
+        from: 'pessoa:old',
+        to: 'pessoa:new',
+        actorRef: { from: 'old', to: 'new' },
+      }),
+    ).toBe(1);
+    const hits = await service.recall({
+      bankId: 'conversas',
+      query: 'lousa',
+      scopeFilter: { allowedTags: ['pessoa:new'], strictTagsOnly: true },
+    });
+    expect(hits.hits.map((h) => h.content)).toEqual(['O resto vai na lousa.']);
+    expect(await service.forgetByTag({ tag: 'pessoa:new' })).toBe(1);
+    expect((await service.listUnits({ bankId: 'conversas' })).total).toBe(0);
+  });
 });

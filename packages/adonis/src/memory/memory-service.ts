@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import type {
   ForgetMemoryInput,
@@ -22,6 +22,7 @@ import {
   type AutoRetainMode,
   type ConsolidateInput,
   type ConsolidateResult,
+  type ForgetByTagInput,
   type ForgetInput,
   type ListUnitsFilter,
   type ListUnitsResult,
@@ -34,6 +35,7 @@ import {
   type MemoryMentalModel,
   MemoryScopeError,
   type MemoryStore,
+  type MemorySuppression,
   type MemoryUnit,
   type MemoryUsageEvent,
   type RecallableNetwork,
@@ -45,6 +47,7 @@ import {
   type ReflectResult,
   type RememberInput,
   type RememberResult,
+  type RetagInput,
   type RetainInput,
   type RetainResult,
   type UpsertMemoryBankInput,
@@ -499,9 +502,106 @@ export class MemoryService {
     if (!input.bankId?.trim()) {
       throw new MemoryScopeError('memory.forget requires a non-empty bankId');
     }
+    if (input.unitId && input.suppress !== false && this.#store.recordSuppressions) {
+      await this.#suppress(input.bankId, input.unitId, input.tenantId ?? null);
+    }
     const deleted = await this.#store.deleteUnits(input);
     await this.#dropVectors(input.bankId, deleted);
     return deleted.length;
+  }
+
+  /** Records that a unit extracted from a document was forgotten (hash + vector, no text). */
+  async #suppress(bankId: string, unitId: string, tenantId: string | null): Promise<void> {
+    const [unit] = await this.#store.getUnitsByIds(bankId, [unitId]);
+    if (!unit?.documentId || unit.sourceType === 'manual') return;
+    const text = suppressionText(unit.content, unit.context);
+    let embedding: number[] | null = null;
+    const embedder = await this.#getEmbedder();
+    if (embedder) {
+      try {
+        const embedded = await embedCountingUsage(embedder, [text]);
+        embedding = embedded.vectors[0] ?? null;
+        if (embedded.usage && this.#onUsage) {
+          await this.#onUsage({
+            feature: 'memory_embed',
+            actorRef: unit.actorRef,
+            tenantId,
+            bankId,
+            ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
+            inputTokens: embedded.usage.inputTokens,
+            outputTokens: 0,
+          });
+        }
+      } catch {
+        // The hash alone still suppresses the same wording.
+      }
+    }
+    await this.#store.recordSuppressions!([
+      {
+        bankId,
+        documentId: unit.documentId,
+        contentHash: contentHashOf(text),
+        scopeTags: unit.scopeTags,
+        embedding,
+        embeddingModel: embedding ? (this.embeddingModel ?? null) : null,
+      },
+    ]);
+  }
+
+  /**
+   * Replaces a scope tag on every unit carrying it (all banks unless `bankId`) — e.g. moving an
+   * account's personal memories to a new account id. Vectors move with the units in pgvector; an
+   * external index is told through its optional `retag`.
+   */
+  async retag(input: RetagInput): Promise<number> {
+    if (!input.from?.trim() || !input.to?.trim()) {
+      throw new MemoryScopeError('memory.retag requires non-empty `from` and `to` tags');
+    }
+    if (!this.#store.retagUnits) {
+      throw new MemoryScopeError('memory.retag: this memory store does not implement retagUnits');
+    }
+    const units = await this.#store.retagUnits(input);
+    if (units.length > 0 && this.#vectorIndex?.retag) {
+      await this.#vectorIndex.retag(
+        units.map((u) => ({ bankId: u.bankId, unitId: u.id, scopeTags: u.scopeTags })),
+      );
+    }
+    return units.length;
+  }
+
+  /**
+   * Forgets every unit carrying `tag` (all banks unless `bankId`) and its suppressions —
+   * erasing one person's memories from shared banks (LGPD/GDPR). Physical delete.
+   */
+  async forgetByTag(input: ForgetByTagInput): Promise<number> {
+    if (!input.tag?.trim()) throw new MemoryScopeError('memory.forgetByTag requires a tag');
+    if (!this.#store.unitRefsByTag) {
+      throw new MemoryScopeError(
+        'memory.forgetByTag: this memory store does not implement unitRefsByTag',
+      );
+    }
+    const refs = await this.#store.unitRefsByTag(input);
+    let n = 0;
+    for (const ref of refs) {
+      n += await this.forget({ bankId: ref.bankId, unitId: ref.id, suppress: false });
+    }
+    await this.#store.deleteSuppressionsByTag?.(input);
+    return n;
+  }
+
+  /** Moves a whole bank to a new id (units, entities, links, models, vectors). */
+  async renameBank(from: string, to: string): Promise<boolean> {
+    if (!from?.trim() || !to?.trim()) {
+      throw new MemoryScopeError('memory.renameBank requires both bank ids');
+    }
+    if (!this.#store.renameBank) {
+      throw new MemoryScopeError(
+        'memory.renameBank: this memory store does not implement renameBank',
+      );
+    }
+    const renamed = await this.#store.renameBank(from, to);
+    if (renamed) await this.#vectorIndex?.renameBank?.(from, to);
+    return renamed;
   }
 
   /**
@@ -673,7 +773,7 @@ export class MemoryService {
           ? new Date(input.occurredAt).toISOString()
           : nowIso;
 
-    const extracted = await extractMemoriesFromContent({
+    let extracted = await extractMemoriesFromContent({
       content: input.content,
       bankId,
       tenantId: bank.tenantId,
@@ -721,6 +821,41 @@ export class MemoryService {
           inputTokens: embedded.usage.inputTokens,
           outputTokens: 0,
         });
+      }
+    }
+
+    // What someone forgot from this document stays forgotten (`forget` records it).
+    if (documentId && this.#store.listSuppressions) {
+      const suppressed = await this.#store.listSuppressions(bankId, documentId);
+      if (suppressed.length > 0) {
+        const model = this.embeddingModel ?? null;
+        const keep = extracted.facts.map(
+          (fact, idx) =>
+            !isSuppressed(
+              suppressionText(fact.content, fact.context),
+              vectors[idx],
+              model,
+              suppressed,
+            ),
+        );
+        if (keep.includes(false)) {
+          const moved = new Map<number, number>();
+          keep.forEach((kept, idx) => {
+            if (kept) moved.set(idx, moved.size);
+          });
+          extracted = {
+            facts: extracted.facts.filter((_, idx) => keep[idx]),
+            entities: extracted.entities,
+            links: extracted.links
+              .filter((link) => moved.has(link.fromIndex) && moved.has(link.toIndex))
+              .map((link) => ({
+                ...link,
+                fromIndex: moved.get(link.fromIndex)!,
+                toIndex: moved.get(link.toIndex)!,
+              })),
+          };
+          vectors = vectors.filter((_, idx) => keep[idx]);
+        }
       }
     }
 
@@ -1250,4 +1385,54 @@ export class MemoryService {
 
     return [recallTool, reflectTool];
   }
+}
+
+/** Vectors at least this close to a forgotten fact count as the same fact said again. */
+const SUPPRESSION_SIMILARITY = 0.9;
+
+function suppressionText(content: string, context: string | null): string {
+  return context ? `${content} (${context})` : content;
+}
+
+function normalizedForHash(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function contentHashOf(text: string): string {
+  return createHash('sha256').update(normalizedForHash(text)).digest('hex');
+}
+
+function cosine(a: readonly number[], b: readonly number[]): number {
+  if (a.length !== b.length || a.length === 0) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i]! * b[i]!;
+    na += a[i]! * a[i]!;
+    nb += b[i]! * b[i]!;
+  }
+  return na && nb ? dot / Math.sqrt(na * nb) : 0;
+}
+
+function isSuppressed(
+  text: string,
+  vector: number[] | undefined,
+  model: string | null,
+  suppressed: readonly MemorySuppression[],
+): boolean {
+  const hash = contentHashOf(text);
+  return suppressed.some(
+    (row) =>
+      row.contentHash === hash ||
+      (vector !== undefined &&
+        row.embedding !== null &&
+        row.embeddingModel === model &&
+        cosine(vector, row.embedding) >= SUPPRESSION_SIMILARITY),
+  );
 }
