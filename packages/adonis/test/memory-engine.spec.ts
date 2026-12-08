@@ -220,6 +220,7 @@ describe('structured memory engine (Hindsight-style)', () => {
         confidence: 0.95,
         pinned: false,
         embedding: [1, 1, 0, 0, 0],
+        embeddingModel: null,
       },
       {
         id: 'u2',
@@ -242,6 +243,7 @@ describe('structured memory engine (Hindsight-style)', () => {
         confidence: 0.9,
         pinned: false,
         embedding: [0, 0, 0, 1, 0],
+        embeddingModel: null,
       },
       {
         id: 'u3',
@@ -264,6 +266,7 @@ describe('structured memory engine (Hindsight-style)', () => {
         confidence: 1,
         pinned: false,
         embedding: [1, 0, 0, 0, 1],
+        embeddingModel: null,
       },
     ]);
 
@@ -383,6 +386,7 @@ describe('structured memory engine (Hindsight-style)', () => {
         confidence: 0.9,
         pinned: false,
         embedding: null,
+        embeddingModel: null,
       },
       {
         id: 'new-deadline',
@@ -405,6 +409,7 @@ describe('structured memory engine (Hindsight-style)', () => {
         confidence: 0.95,
         pinned: false,
         embedding: null,
+        embeddingModel: null,
       },
     ]);
     await store.upsertEntities('proj:tcc', 't1', [

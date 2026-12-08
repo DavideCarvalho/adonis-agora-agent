@@ -205,14 +205,16 @@ export class InMemoryMemoryStore implements MemoryStore {
     bankId: string,
     documentId: string,
     units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
-  ): Promise<MemoryUnit[]> {
+  ): Promise<{ units: MemoryUnit[]; removedIds: string[] }> {
+    const removedIds: string[] = [];
     for (const [id, unit] of this.#units.entries()) {
       if (unit.bankId === bankId && unit.documentId === documentId) {
         this.#units.delete(id);
         this.#removeUnitReferences(id);
+        removedIds.push(id);
       }
     }
-    return this.insertUnits(units);
+    return { units: await this.insertUnits(units), removedIds };
   }
 
   async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
@@ -224,6 +226,7 @@ export class InMemoryMemoryStore implements MemoryStore {
       if (unit.deletedAt !== null) continue;
       if (!matchesTenant(unit.tenantId, filter.tenantId)) continue;
       if (filter.kind && unit.kind !== filter.kind) continue;
+      if (filter.documentId !== undefined && unit.documentId !== filter.documentId) continue;
       if (!filter.includeSuperseded && unit.validUntil !== null) continue;
       if (!matchesScopeFilter(unit.scopeTags, filter.scopeFilter)) continue;
       if (normalizedQuery) {
@@ -266,9 +269,9 @@ export class InMemoryMemoryStore implements MemoryStore {
     unit.updatedAt = new Date().toISOString();
   }
 
-  async deleteUnits(input: ForgetInput): Promise<number> {
-    if (!input.unitId && !input.sourceId && !input.documentId) return 0;
-    let deleted = 0;
+  async deleteUnits(input: ForgetInput): Promise<string[]> {
+    if (!input.unitId && !input.sourceId && !input.documentId) return [];
+    const deleted: string[] = [];
     for (const [id, unit] of this.#units.entries()) {
       if (unit.bankId !== input.bankId) continue;
       if (!matchesTenant(unit.tenantId, input.tenantId)) continue;
@@ -279,9 +282,39 @@ export class InMemoryMemoryStore implements MemoryStore {
       if (!hit) continue;
       this.#units.delete(id);
       this.#removeUnitReferences(id);
-      deleted++;
+      deleted.push(id);
     }
     return deleted;
+  }
+
+  async setUnitEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{ id: string; embedding: number[] | null; model: string | null }>,
+  ): Promise<void> {
+    for (const item of items) {
+      const unit = this.#units.get(item.id);
+      if (!unit || unit.bankId !== bankId) continue;
+      unit.embedding = item.embedding ? [...item.embedding] : null;
+      unit.embeddingModel = item.model;
+      unit.updatedAt = new Date().toISOString();
+    }
+  }
+
+  async listUnitsForReembed(input: {
+    model: string;
+    bankId?: string | undefined;
+    limit: number;
+  }): Promise<MemoryUnit[]> {
+    return [...this.#units.values()]
+      .filter(
+        (unit) =>
+          unit.deletedAt === null &&
+          (input.bankId === undefined || unit.bankId === input.bankId) &&
+          unit.embeddingModel !== input.model,
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .slice(0, Math.max(1, input.limit))
+      .map((unit) => ({ ...unit }));
   }
 
   async upsertEntities(

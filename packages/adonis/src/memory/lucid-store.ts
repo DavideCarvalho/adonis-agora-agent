@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { anyTermTsquery } from '../rag/lexical-query.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
 import { rowsOf } from '../stores/lucid-schema.js';
 import { portableSql } from '../stores/sql-dialect.js';
+import { isPostgresDb, pgScopeClause, unitFilterClause } from './pg-sql.js';
 import { matchesScopeFilter } from './retrieval.js';
-import { ensureMemoryTables, memoryTablesSql } from './schema.js';
+import { ensureMemoryTables, MEMORY_UNIT_TSVECTOR, memoryTablesSql } from './schema.js';
 import type {
   ForgetInput,
   ListUnitsFilter,
@@ -11,6 +13,7 @@ import type {
   MemoryBank,
   MemoryBankKind,
   MemoryBankStats,
+  MemoryCandidateQuery,
   MemoryDisposition,
   MemoryEntity,
   MemoryEntityType,
@@ -102,6 +105,7 @@ function rowToUnit(row: Record<string, unknown>): MemoryUnit {
     confidence: asNumber(row.confidence, 1),
     pinned: Number(row.pinned) === 1 || row.pinned === true,
     embedding: parseJson<number[] | null>(row.embedding, null),
+    embeddingModel: asNullableString(row.embedding_model),
     createdAt: asString(row.created_at),
     updatedAt: asString(row.updated_at),
     deletedAt: asNullableString(row.deleted_at),
@@ -154,6 +158,16 @@ export class LucidMemoryStore implements MemoryStore {
   readonly #schema: string | undefined;
   readonly #autoCreate: boolean;
   readonly #t: ReturnType<typeof memoryTablesSql>;
+
+  /** The raw runner (the built-in pgvector index shares it). */
+  get db(): LucidRawRunner {
+    return this.#db;
+  }
+
+  /** The schema of the `agent_memory_*` tables, when one is set. */
+  get schema(): string | undefined {
+    return this.#schema;
+  }
 
   constructor(db: LucidRawRunner, options: LucidMemoryStoreOptions = {}) {
     this.#db = db;
@@ -410,8 +424,8 @@ export class LucidMemoryStore implements MemoryStore {
          ("id", "bank_id", "tenant_id", "kind", "key", "content", "context", "scope_tags",
           "source_type", "source_id", "document_id", "actor_ref", "occurred_at", "observed_at",
           "valid_from", "valid_until", "superseded_by", "confidence", "pinned", "embedding",
-          "created_at", "updated_at", "deleted_at")
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          "embedding_model", "created_at", "updated_at", "deleted_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           unit.id,
           unit.bankId,
@@ -433,6 +447,7 @@ export class LucidMemoryStore implements MemoryStore {
           unit.confidence,
           unit.pinned ? 1 : 0,
           unit.embedding ? JSON.stringify(unit.embedding) : null,
+          unit.embeddingModel,
           now,
           now,
           null,
@@ -454,7 +469,7 @@ export class LucidMemoryStore implements MemoryStore {
     bankId: string,
     documentId: string,
     units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
-  ): Promise<MemoryUnit[]> {
+  ): Promise<{ units: MemoryUnit[]; removedIds: string[] }> {
     const existing = await this.#query(
       `SELECT "id" FROM ${this.#t.units} WHERE "bank_id" = ? AND "document_id" = ?`,
       [bankId, documentId],
@@ -467,7 +482,7 @@ export class LucidMemoryStore implements MemoryStore {
         documentId,
       ]);
     }
-    return this.insertUnits(units);
+    return { units: await this.insertUnits(units), removedIds: ids };
   }
 
   async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
@@ -477,6 +492,10 @@ export class LucidMemoryStore implements MemoryStore {
     if (filter.kind) {
       where += ` AND "kind" = ?`;
       bindings.push(filter.kind);
+    }
+    if (filter.documentId) {
+      where += ` AND "document_id" = ?`;
+      bindings.push(filter.documentId);
     }
     if (!filter.includeSuperseded) {
       where += ` AND "valid_until" IS NULL`;
@@ -529,8 +548,8 @@ export class LucidMemoryStore implements MemoryStore {
     );
   }
 
-  async deleteUnits(input: ForgetInput): Promise<number> {
-    if (!input.unitId && !input.sourceId && !input.documentId) return 0;
+  async deleteUnits(input: ForgetInput): Promise<string[]> {
+    if (!input.unitId && !input.sourceId && !input.documentId) return [];
     const bindings: unknown[] = [input.bankId];
     let where = `"bank_id" = ?`;
     where += this.#tenantClause(input.tenantId, bindings);
@@ -552,7 +571,7 @@ export class LucidMemoryStore implements MemoryStore {
 
     const rows = await this.#query(`SELECT "id" FROM ${this.#t.units} WHERE ${where}`, bindings);
     const ids = rows.map((row) => asString(row.id)).filter(Boolean);
-    if (ids.length === 0) return 0;
+    if (ids.length === 0) return [];
 
     await this.#deleteUnitRelations(input.bankId, ids);
     const placeholders = ids.map(() => '?').join(', ');
@@ -560,7 +579,91 @@ export class LucidMemoryStore implements MemoryStore {
       `DELETE FROM ${this.#t.units} WHERE "bank_id" = ? AND "id" IN (${placeholders})`,
       [input.bankId, ...ids],
     );
-    return ids.length;
+    return ids;
+  }
+
+  async setUnitEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{ id: string; embedding: number[] | null; model: string | null }>,
+  ): Promise<void> {
+    for (const item of items) {
+      await this.#query(
+        `UPDATE ${this.#t.units} SET "embedding" = ?, "embedding_model" = ?, "updated_at" = ?
+         WHERE "bank_id" = ? AND "id" = ?`,
+        [
+          item.embedding ? JSON.stringify(item.embedding) : null,
+          item.model,
+          new Date().toISOString(),
+          bankId,
+          item.id,
+        ],
+      );
+    }
+  }
+
+  async listUnitsForReembed(input: {
+    model: string;
+    bankId?: string | undefined;
+    limit: number;
+  }): Promise<MemoryUnit[]> {
+    const bindings: unknown[] = [input.model];
+    let where = `"deleted_at" IS NULL AND ("embedding_model" IS NULL OR "embedding_model" <> ?)`;
+    if (input.bankId !== undefined) {
+      where += ` AND "bank_id" = ?`;
+      bindings.push(input.bankId);
+    }
+    bindings.push(Math.max(1, input.limit));
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.units} WHERE ${where} ORDER BY "created_at", "id" LIMIT ?`,
+      bindings,
+    );
+    return rows.map(rowToUnit);
+  }
+
+  /** Full-text candidates (PostgreSQL only — the GIN index on {@link MEMORY_UNIT_TSVECTOR}). */
+  async lexicalCandidateIds(
+    input: MemoryCandidateQuery & { terms: readonly string[] },
+  ): Promise<string[] | null> {
+    if (!isPostgresDb(this.#db)) return null;
+    if (input.terms.length === 0) return [];
+    const bindings: unknown[] = [anyTermTsquery([...input.terms])];
+    let where = unitFilterClause(input, bindings);
+    where += pgScopeClause(input.scopeFilter, bindings);
+    bindings.push(Math.max(1, input.limit));
+    const rows = await this.#query(
+      `SELECT "id" FROM ${this.#t.units}, to_tsquery('simple', ?) AS __q(q)
+       WHERE ${MEMORY_UNIT_TSVECTOR} @@ __q.q AND ${where}
+       ORDER BY ts_rank_cd(${MEMORY_UNIT_TSVECTOR}, __q.q) DESC, "id"
+       LIMIT ?`,
+      bindings,
+    );
+    return rows.map((row) => asString(row.id)).filter(Boolean);
+  }
+
+  /** Units in the time range (ISO strings compare in order) plus pinned units, newest first. */
+  async temporalCandidateIds(
+    input: MemoryCandidateQuery & { from?: string | undefined; to?: string | undefined },
+  ): Promise<string[]> {
+    const bindings: unknown[] = [];
+    let where = unitFilterClause(input, bindings);
+    if (isPostgresDb(this.#db)) where += pgScopeClause(input.scopeFilter, bindings);
+    const range: string[] = [];
+    if (input.from !== undefined) {
+      range.push(`"occurred_at" >= ?`);
+      bindings.push(input.from);
+    }
+    if (input.to !== undefined) {
+      range.push(`"occurred_at" <= ?`);
+      bindings.push(input.to);
+    }
+    where +=
+      range.length > 0 ? ` AND ((${range.join(' AND ')}) OR "pinned" = 1)` : ` AND "pinned" = 1`;
+    bindings.push(Math.max(1, input.limit));
+    const rows = await this.#query(
+      `SELECT "id" FROM ${this.#t.units} WHERE ${where} ORDER BY "occurred_at" DESC, "id" LIMIT ?`,
+      bindings,
+    );
+    return rows.map((row) => asString(row.id)).filter(Boolean);
   }
 
   async upsertEntities(

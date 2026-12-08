@@ -1459,10 +1459,19 @@ export default class AgentProvider {
           : new InMemoryMemoryStore();
     }
 
+    // The engine owns embeddings and where vectors live (Hindsight's model): both resolved — and
+    // provisioned — here, so a missing runtime, key or pgvector fails the boot with the fix.
+    const { resolveMemoryEmbeddings } = await import('../src/memory/embeddings.js');
+    const { resolveMemoryVectorIndex } = await import('../src/memory/engine-setup.js');
+    const embeddings = await resolveMemoryEmbeddings(opts.embeddings);
+    const vectorIndex = await resolveMemoryVectorIndex(opts.vectorIndex, memoryStore);
+
     const userOnUsage = opts.onUsage;
     const memoryService = new MemoryService({
       store: memoryStore,
-      embedder: opts.embedder,
+      embedder: embeddings?.embedder,
+      embeddingModel: embeddings?.model,
+      vectorIndex,
       modelProvider: opts.modelProvider ?? model,
       extractionModel: opts.extractionModel,
       reflectionModel: opts.reflectionModel,
@@ -3082,6 +3091,17 @@ export default class AgentProvider {
             tenant.tenantId,
             actorId,
           );
+          return ctx.response.status(res.status).json(res.body);
+        });
+
+        // POST /agent/governance/memory/banks/:bankId/reembed
+        router.post(g('memory/banks/:bankId/reembed'), async (ctx: HttpContext) => {
+          const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
+          if (verdict === null) return;
+          const tenant = resolveMemoryTenant(ctx, verdict);
+          if (!tenant.ok)
+            return ctx.response.status(404).json({ message: 'memory bank not found' });
+          const res = await memHandlers.triggerReembed(ctx.params.bankId, tenant.tenantId);
           return ctx.response.status(res.status).json(res.body);
         });
       }

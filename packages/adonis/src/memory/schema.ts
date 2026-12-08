@@ -81,6 +81,7 @@ export function memoryTableStatements(schema?: string): {
         "confidence" DOUBLE PRECISION NOT NULL DEFAULT 1,
         "pinned" INTEGER NOT NULL DEFAULT 0,
         "embedding" TEXT NULL,
+        "embedding_model" VARCHAR(255) NULL,
         "created_at" VARCHAR(64) NOT NULL,
         "updated_at" VARCHAR(64) NOT NULL,
         "deleted_at" VARCHAR(64) NULL
@@ -176,6 +177,10 @@ export function memoryTableStatements(schema?: string): {
       sql: `CREATE INDEX IF NOT EXISTS "agent_memory_unit_occurred_idx" ON ${q.units} ("bank_id", "occurred_at")`,
     },
     {
+      name: 'agent_memory_unit_model_idx',
+      sql: `CREATE INDEX IF NOT EXISTS "agent_memory_unit_model_idx" ON ${q.units} ("bank_id", "embedding_model")`,
+    },
+    {
       name: 'agent_memory_entity_bank_norm_idx',
       sql: `CREATE INDEX IF NOT EXISTS "agent_memory_entity_bank_norm_idx" ON ${q.entities} ("bank_id", "normalized_name")`,
     },
@@ -200,6 +205,23 @@ export function memoryTableStatements(schema?: string): {
   return { tables, indexes };
 }
 
+/**
+ * The text the lexical leg of recall searches, as a `tsvector`. It MUST be character-for-character
+ * the GIN index expression below, or Postgres cannot use the index and scans the table.
+ */
+export const MEMORY_UNIT_TSVECTOR = `to_tsvector('simple'::regconfig, "content" || ' ' || coalesce("context", ''))`;
+
+/** Postgres-only statements: the full-text GIN index of the units' text. */
+export function memoryPostgresStatements(schema?: string): Array<{ name: string; sql: string }> {
+  const q = memoryTablesSql(schema);
+  return [
+    {
+      name: 'agent_memory_unit_tsv_idx',
+      sql: `CREATE INDEX IF NOT EXISTS "agent_memory_unit_tsv_idx" ON ${q.units} USING gin (${MEMORY_UNIT_TSVECTOR})`,
+    },
+  ];
+}
+
 const provisionedMemory = new WeakMap<object, Map<string, Promise<void>>>();
 
 async function createMemoryTables(
@@ -222,7 +244,10 @@ async function createMemoryTables(
   }
 
   const dialect = dialectOf(db);
-  for (const idx of indexes) {
+  const allIndexes = /postgres|pg/i.test(dialect)
+    ? [...indexes, ...memoryPostgresStatements(schema)]
+    : indexes;
+  for (const idx of allIndexes) {
     try {
       await db.rawQuery(forDialect(portableSql(db, idx.sql), mysql));
     } catch (error) {

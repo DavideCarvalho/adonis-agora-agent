@@ -1,4 +1,3 @@
-import type { EmbeddingProvider } from '../spi/embedding-provider.js';
 import type { ModelProvider } from '../spi/model-provider.js';
 import type { Reranker } from '../spi/reranker.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
@@ -86,7 +85,13 @@ export interface MemoryUnit {
   supersededBy: string | null;
   confidence: number;
   pinned: boolean;
+  /**
+   * The vector, when the engine stores it on the unit (`vectorIndex: 'scan'`). With a vector index
+   * (pgvector, a custom one) it lives there and this is `null`.
+   */
   embedding: number[] | null;
+  /** The embedding model that produced this unit's vector (`null` = not embedded). */
+  embeddingModel: string | null;
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
@@ -328,6 +333,7 @@ export interface ListUnitsFilter {
   bankId: string;
   tenantId?: string | null;
   kind?: MemoryNetwork;
+  documentId?: string;
   includeSuperseded?: boolean;
   scopeFilter?: RecallScopeFilter;
   query?: string;
@@ -352,6 +358,16 @@ export interface MemoryUsageEvent {
 }
 
 /** Persistence contract implemented by both `InMemoryMemoryStore` and `LucidMemoryStore`. */
+/** Filters shared by the candidate legs of recall. */
+export interface MemoryCandidateQuery {
+  bankId: string;
+  tenantId?: string | null | undefined;
+  kinds: readonly MemoryNetwork[];
+  includeSuperseded: boolean;
+  scopeFilter?: RecallScopeFilter | undefined;
+  limit: number;
+}
+
 export interface MemoryStore {
   upsertBank(input: UpsertMemoryBankInput): Promise<MemoryBank>;
   getBank(bankId: string, tenantId?: string | null): Promise<MemoryBank | null>;
@@ -364,11 +380,12 @@ export interface MemoryStore {
   insertUnits(
     units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
   ): Promise<MemoryUnit[]>;
+  /** Replaces a document's units; `removedIds` are the ids it deleted (to drop from a vector index). */
   replaceDocumentUnits(
     bankId: string,
     documentId: string,
     units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
-  ): Promise<MemoryUnit[]>;
+  ): Promise<{ units: MemoryUnit[]; removedIds: string[] }>;
   listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult>;
   getUnitsByIds(bankId: string, ids: readonly string[]): Promise<MemoryUnit[]>;
   supersedeUnit(
@@ -377,7 +394,36 @@ export interface MemoryStore {
     supersededByUnitId: string,
     validUntil: string,
   ): Promise<void>;
-  deleteUnits(input: ForgetInput): Promise<number>;
+  /** Deletes the matching units; returns the deleted ids (to drop from a vector index). */
+  deleteUnits(input: ForgetInput): Promise<string[]>;
+
+  /**
+   * Stamps units with the model of their vector; `embedding` is stored on the unit only when the
+   * engine has no vector index (`'scan'`), otherwise pass `null`.
+   */
+  setUnitEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{ id: string; embedding: number[] | null; model: string | null }>,
+  ): Promise<void>;
+  /** Live units not embedded with `model` (stale or never embedded), oldest first — for `reembed`. */
+  listUnitsForReembed(input: {
+    model: string;
+    bankId?: string | undefined;
+    limit: number;
+  }): Promise<MemoryUnit[]>;
+
+  /**
+   * OPTIONAL database-side candidate selection for recall. A store that implements these lets
+   * recall rank only the matches instead of the bank's most recent units.
+   * `lexicalCandidateIds` returns `null` when the store cannot search text (e.g. SQLite).
+   */
+  lexicalCandidateIds?(
+    input: MemoryCandidateQuery & { terms: readonly string[] },
+  ): Promise<string[] | null>;
+  /** Units inside the time range, plus pinned units. */
+  temporalCandidateIds?(
+    input: MemoryCandidateQuery & { from?: string | undefined; to?: string | undefined },
+  ): Promise<string[]>;
 
   upsertEntities(
     bankId: string,
@@ -422,8 +468,19 @@ export interface MemoryEngineOptions {
   schema?: string;
   /** Auto-create `agent_memory_*` tables on first use (default `true`). */
   autoCreateTables?: boolean;
-  /** Pluggable embedding provider (e.g. `openAiEmbeddings(...)` or custom ZDR embedder). */
-  embedder?: EmbeddingProvider | (() => EmbeddingProvider | Promise<EmbeddingProvider>);
+  /**
+   * Who embeds memories (default `'auto'`): the engine owns embeddings, like Hindsight — local ONNX
+   * model when `@huggingface/transformers` is installed, `'openai'` / `'openrouter'` /
+   * `{ provider: 'tei', url }`, your own `EmbeddingProvider`, or `false` to recall without
+   * semantic search. See {@link import('./embeddings.js').MemoryEmbeddingsSetting}.
+   */
+  embeddings?: import('./embeddings.js').MemoryEmbeddingsSetting;
+  /**
+   * Where vectors live and how the semantic leg searches them (default `'auto'`: pgvector on
+   * PostgreSQL, `'scan'` elsewhere). Pass a `MemoryVectorIndex` for Pinecone, Qdrant, etc.
+   * See {@link import('./vector-index.js').MemoryVectorIndexSetting}.
+   */
+  vectorIndex?: import('./vector-index.js').MemoryVectorIndexSetting;
   /** Model id in the agent's `ModelCatalog` used for fact/entity extraction & consolidation. */
   extractionModel?: string;
   /** Model id in the agent's `ModelCatalog` used for `reflect()`. */

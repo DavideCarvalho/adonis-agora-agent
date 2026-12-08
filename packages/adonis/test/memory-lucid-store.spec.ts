@@ -56,6 +56,7 @@ describe('LucidMemoryStore (real SQLite)', () => {
         confidence: 0.95,
         pinned: true,
         embedding: [0.2, 0.8],
+        embeddingModel: null,
       },
       {
         id: 'u-2',
@@ -78,6 +79,7 @@ describe('LucidMemoryStore (real SQLite)', () => {
         confidence: 0.9,
         pinned: false,
         embedding: [0.5, 0.5],
+        embeddingModel: null,
       },
       {
         id: 'u-3',
@@ -100,6 +102,7 @@ describe('LucidMemoryStore (real SQLite)', () => {
         confidence: 0.8,
         pinned: false,
         embedding: null,
+        embeddingModel: null,
       },
     ]);
     expect(inserted).toHaveLength(3);
@@ -202,9 +205,11 @@ describe('LucidMemoryStore (real SQLite)', () => {
         confidence: 1,
         pinned: false,
         embedding: null,
+        embeddingModel: null,
       },
     ]);
-    expect(replaced).toHaveLength(1);
+    expect(replaced.units).toHaveLength(1);
+    expect(replaced.removedIds).toContain('u-1');
     const activeUnits = await store.listUnits({
       bankId: 'group:pesquisa',
       tenantId: 'tenant-1',

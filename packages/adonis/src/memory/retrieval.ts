@@ -6,6 +6,7 @@ import {
   type MemoryBudget,
   type MemoryEntity,
   type MemoryMentalModel,
+  type MemoryNetwork,
   MemoryScopeError,
   type MemoryStore,
   type MemoryUnit,
@@ -16,8 +17,13 @@ import {
   type RecallResult,
   type RecallScopeFilter,
 } from './types.js';
+import type { MemoryVectorIndex } from './vector-index.js';
 
 const RRF_K = 60;
+/** How many candidates each database-side leg (vector, text, time) brings to the fusion. */
+const CANDIDATES_PER_LEG = 100;
+/** Without a vector index, recall ranks this many of the bank's most recent units in process. */
+const SCAN_WINDOW = 500;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Approximate token count (conservative 4 chars/token) for budget enforcement. */
@@ -185,6 +191,13 @@ function budgetSettings(budget: MemoryBudget): {
 export interface HybridRecallDeps {
   store: MemoryStore;
   embedder?: () => Promise<EmbeddingProvider | undefined>;
+  /** The model id stamped on vectors by `embedder`: only same-model vectors are compared. */
+  embeddingModel?: string | undefined;
+  /**
+   * Where unit vectors live. With one, every leg selects its candidates in the database and only
+   * those are loaded; without one, the bank's {@link SCAN_WINDOW} most recent units are ranked.
+   */
+  vectorIndex?: MemoryVectorIndex | undefined;
   reranker?: Reranker;
   defaultMaxTokens?: number;
   onUsage?: (event: MemoryUsageEvent) => void | Promise<void>;
@@ -225,17 +238,22 @@ export async function hybridRecall(
   const fromMs = normalizeDateBound(input.timeRange?.from ?? inferredTime?.from);
   const toMs = normalizeDateBound(input.timeRange?.to ?? inferredTime?.to);
 
-  // Fetch candidate units, entities, mental models, and query embedding in parallel.
-  const [unitPage, allEntities, allMentalModels, queryEmbedding] = await Promise.all([
-    wantUnits
-      ? deps.store.listUnits({
-          bankId,
-          ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
-          includeSuperseded: input.includeSuperseded ?? false,
-          ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
-          limit: 500,
-        })
-      : Promise.resolve({ items: [] as MemoryUnit[], total: 0 }),
+  const unitKinds = (['world', 'experience', 'observation'] as const).filter((kind) =>
+    requestedKinds.has(kind),
+  ) as MemoryNetwork[];
+  const includeSuperseded = input.includeSuperseded ?? false;
+  const candidateQuery = {
+    bankId,
+    ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+    kinds: unitKinds,
+    includeSuperseded,
+    ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+    limit: CANDIDATES_PER_LEG,
+  };
+  const terms = keywordTerms(input.query, 24);
+
+  // Entities, mental models and the query embedding are needed by every path.
+  const [allEntities, allMentalModels, queryEmbedding] = await Promise.all([
     deps.store.listEntities(bankId, input.tenantId),
     wantMentalModels
       ? deps.store.listMentalModels(bankId, input.tenantId)
@@ -260,18 +278,6 @@ export async function hybridRecall(
     })(),
   ]);
 
-  // Hard filter units by kind & scopeFilter (defense in depth even if store already filtered).
-  const candidateUnits = unitPage.items.filter(
-    (unit) =>
-      unit.deletedAt === null &&
-      requestedKinds.has(unit.kind) &&
-      (input.includeSuperseded === true || unit.validUntil === null) &&
-      matchesScopeFilter(unit.scopeTags, input.scopeFilter),
-  );
-
-  // If caller asked for strict tag isolation, mental models (bank-wide) are excluded.
-  const candidateModels = input.scopeFilter?.strictTagsOnly ? [] : allMentalModels;
-
   // Channel 3: Entity graph seeds + 1-2 hop traversal
   const matchedEntities = matchQueryEntities(input.query, allEntities);
   const entityUnitIds =
@@ -295,6 +301,78 @@ export async function hybridRecall(
   for (const [unitId, weight] of graphWeights.entries()) {
     graphScores.set(unitId, Math.max(graphScores.get(unitId) ?? 0, weight));
   }
+
+  // Channel 1 (units): semantic scores, from the vector index or computed in process below.
+  const semanticScores = new Map<string, number>();
+  let loadedUnits: MemoryUnit[] = [];
+
+  if (wantUnits && deps.vectorIndex) {
+    const fromIso = fromMs !== null ? new Date(fromMs).toISOString() : undefined;
+    const toIso = toMs !== null ? new Date(toMs).toISOString() : undefined;
+    const [vectorHits, lexicalIds, temporalIds] = await Promise.all([
+      queryEmbedding && deps.embeddingModel
+        ? deps.vectorIndex.search({
+            ...candidateQuery,
+            model: deps.embeddingModel,
+            vector: queryEmbedding,
+            topK: CANDIDATES_PER_LEG,
+          })
+        : Promise.resolve([]),
+      deps.store.lexicalCandidateIds
+        ? deps.store.lexicalCandidateIds({ ...candidateQuery, terms })
+        : Promise.resolve(null),
+      deps.store.temporalCandidateIds
+        ? deps.store.temporalCandidateIds({ ...candidateQuery, from: fromIso, to: toIso })
+        : Promise.resolve([] as string[]),
+    ]);
+    for (const hit of vectorHits) {
+      if (hit.score > 0) semanticScores.set(hit.unitId, hit.score);
+    }
+    const ids = new Set<string>([
+      ...vectorHits.map((hit) => hit.unitId),
+      ...(lexicalIds ?? []),
+      ...temporalIds,
+      ...graphScores.keys(),
+    ]);
+    loadedUnits = await deps.store.getUnitsByIds(bankId, [...ids]);
+    if (lexicalIds === null) {
+      // The store cannot search text (SQLite, MySQL): the lexical leg scans the recent window.
+      const recent = await deps.store.listUnits({
+        bankId,
+        ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+        includeSuperseded,
+        ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+        limit: SCAN_WINDOW,
+      });
+      const seen = new Set(loadedUnits.map((unit) => unit.id));
+      loadedUnits.push(...recent.items.filter((unit) => !seen.has(unit.id)));
+    }
+  } else if (wantUnits) {
+    loadedUnits = (
+      await deps.store.listUnits({
+        bankId,
+        ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+        includeSuperseded,
+        ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+        limit: SCAN_WINDOW,
+      })
+    ).items;
+  }
+
+  // Hard filter units by bank, tenant, kind & scopeFilter (defense in depth: a vector index or a
+  // store may filter loosely, never leak).
+  const candidateUnits = loadedUnits.filter(
+    (unit) =>
+      unit.bankId === bankId &&
+      unit.deletedAt === null &&
+      (input.tenantId === undefined || unit.tenantId === input.tenantId) &&
+      requestedKinds.has(unit.kind) &&
+      (includeSuperseded || unit.validUntil === null) &&
+      matchesScopeFilter(unit.scopeTags, input.scopeFilter),
+  );
+
+  // If caller asked for strict tag isolation, mental models (bank-wide) are excluded.
+  const candidateModels = input.scopeFilter?.strictTagsOnly ? [] : allMentalModels;
 
   // Build unified candidate list (units + mental models)
   type Candidate =
@@ -334,18 +412,26 @@ export async function hybridRecall(
     })),
   ];
 
-  // Channel 1: Semantic similarity
-  const semanticScores = new Map<string, number>();
+  // Channel 1: Semantic similarity for what the index did not score (mental models, scan mode).
   if (queryEmbedding) {
     for (const candidate of candidates) {
+      if (semanticScores.has(candidate.id)) continue;
+      if (candidate.type === 'unit' && deps.vectorIndex) continue;
       if (!candidate.embedding || candidate.embedding.length !== queryEmbedding.length) continue;
+      if (
+        candidate.type === 'unit' &&
+        deps.embeddingModel !== undefined &&
+        candidate.unit.embeddingModel !== null &&
+        candidate.unit.embeddingModel !== deps.embeddingModel
+      ) {
+        continue;
+      }
       const sim = cosineSimilarity(queryEmbedding, candidate.embedding);
       if (sim > 0) semanticScores.set(candidate.id, sim);
     }
   }
 
   // Channel 2: Lexical search
-  const terms = keywordTerms(input.query, 24);
   const lexScores = lexicalScores(
     terms,
     candidates.map((c) => ({ id: c.id, text: c.text })),

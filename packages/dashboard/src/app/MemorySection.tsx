@@ -54,6 +54,7 @@ export function MemorySection() {
   const [includeSuperseded, setIncludeSuperseded] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [consolidating, setConsolidating] = useState(false);
+  const [reembedding, setReembedding] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -99,6 +100,28 @@ export function MemorySection() {
       banks.reload();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleReembed = async () => {
+    if (!selectedBankId) return;
+    setReembedding(true);
+    setActionError(null);
+    setStatusMessage(null);
+    try {
+      const res = await client.reembedMemoryBank(selectedBankId);
+      setStatusMessage(
+        res.model === null
+          ? 'Embeddings are off for this engine — nothing to re-embed.'
+          : res.reembedded === 0
+            ? `All vectors already use ${res.model} (${res.vectorIndex}).`
+            : `Re-embedded ${res.reembedded} units with ${res.model} (${res.vectorIndex}).`,
+      );
+      units.reload();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setReembedding(false);
     }
   };
 
@@ -262,14 +285,25 @@ export function MemorySection() {
         description="Inspect structured memory banks, entities, mental models, and debug 4-way hybrid recall"
         actions={
           selectedBankId ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={consolidating}
-              onClick={() => void handleConsolidate()}
-            >
-              {consolidating ? 'Consolidating…' : 'Consolidate bank'}
-            </Button>
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={reembedding}
+                onClick={() => void handleReembed()}
+                title="Re-embed units whose vectors came from another embedding model"
+              >
+                {reembedding ? 'Re-embedding…' : 'Re-embed'}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={consolidating}
+                onClick={() => void handleConsolidate()}
+              >
+                {consolidating ? 'Consolidating…' : 'Consolidate bank'}
+              </Button>
+            </div>
           ) : undefined
         }
       />

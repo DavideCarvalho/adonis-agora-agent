@@ -577,6 +577,15 @@ export interface MemoryRecallDebugResponse {
   truncatedByTokens: boolean;
 }
 
+export interface MemoryReembedResponse {
+  bankId: string;
+  reembedded: number;
+  /** The embedding model now stamped on the bank's vectors (`null` = embeddings off). */
+  model: string | null;
+  /** `'pgvector'`, `'scan'` or a custom index's name. */
+  vectorIndex: string;
+}
+
 export interface MemoryConsolidateResponse {
   bankId: string;
   queued: boolean;

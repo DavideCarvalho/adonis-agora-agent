@@ -47,12 +47,20 @@ import {
   type RetainResult,
   type UpsertMemoryBankInput,
 } from './types.js';
+import type { MemoryVectorIndex } from './vector-index.js';
 
 export type DurableMemoryDispatcher = MemoryJobDispatcher;
 
 export interface MemoryServiceDeps {
   store: MemoryStore;
   embedder?: EmbeddingProvider | (() => EmbeddingProvider | Promise<EmbeddingProvider>) | undefined;
+  /**
+   * Id of the model `embedder` uses, stamped on every vector (recall compares same-model vectors
+   * only). Default: the embedder's `model` property, else `'custom'`.
+   */
+  embeddingModel?: string | undefined;
+  /** Where unit vectors live; omit to store them on the unit (`'scan'`). */
+  vectorIndex?: MemoryVectorIndex | undefined;
   modelProvider?: ModelProvider | undefined;
   extractionModel?: string | undefined;
   reflectionModel?: string | undefined;
@@ -252,6 +260,8 @@ export class MemoryService {
     | (() => EmbeddingProvider | Promise<EmbeddingProvider>)
     | undefined;
   #resolvedEmbedder?: EmbeddingProvider | undefined;
+  readonly #embeddingModel?: string | undefined;
+  readonly #vectorIndex?: MemoryVectorIndex | undefined;
   readonly #modelProvider?: ModelProvider | undefined;
   readonly #extractionModel?: string | undefined;
   readonly #reflectionModel?: string | undefined;
@@ -267,6 +277,8 @@ export class MemoryService {
   constructor(deps: MemoryServiceDeps) {
     this.#store = deps.store;
     this.#embedderFactory = deps.embedder;
+    this.#embeddingModel = deps.embeddingModel;
+    this.#vectorIndex = deps.vectorIndex;
     this.#modelProvider = deps.modelProvider;
     this.#extractionModel = deps.extractionModel;
     this.#reflectionModel = deps.reflectionModel;
@@ -282,6 +294,125 @@ export class MemoryService {
 
   get store(): MemoryStore {
     return this.#store;
+  }
+
+  /** The built-in or custom vector index (`undefined` = vectors stored on the unit, `'scan'`). */
+  get vectorIndex(): MemoryVectorIndex | undefined {
+    return this.#vectorIndex;
+  }
+
+  /** The model id stamped on new vectors (`undefined` when embeddings are off). */
+  get embeddingModel(): string | undefined {
+    if (!this.#embedderFactory) return undefined;
+    if (this.#embeddingModel !== undefined) return this.#embeddingModel;
+    const embedder =
+      typeof this.#embedderFactory === 'function' ? this.#resolvedEmbedder : this.#embedderFactory;
+    const name = (embedder as { model?: unknown } | undefined)?.model;
+    return typeof name === 'string' && name.length > 0 ? `custom:${name}` : 'custom';
+  }
+
+  /**
+   * Writes vectors for freshly stored units: into the vector index when there is one (the unit
+   * only records the model), otherwise onto the unit itself.
+   */
+  async #storeVectors(units: readonly MemoryUnit[], vectors: ReadonlyArray<number[] | undefined>) {
+    const model = this.embeddingModel;
+    if (model === undefined) return;
+    const pairs = units
+      .map((unit, idx) => ({ unit, vector: vectors[idx] }))
+      .filter(
+        (pair): pair is { unit: MemoryUnit; vector: number[] } =>
+          Array.isArray(pair.vector) && pair.vector.length > 0,
+      );
+    if (pairs.length === 0) return;
+    const bankId = pairs[0]!.unit.bankId;
+    if (this.#vectorIndex) {
+      await this.#vectorIndex.upsert(
+        pairs.map(({ unit, vector }) => ({
+          unitId: unit.id,
+          bankId: unit.bankId,
+          tenantId: unit.tenantId,
+          kind: unit.kind,
+          scopeTags: unit.scopeTags,
+          model,
+          vector,
+        })),
+      );
+      await this.#store.setUnitEmbeddings(
+        bankId,
+        pairs.map(({ unit }) => ({ id: unit.id, embedding: null, model })),
+      );
+    } else {
+      await this.#store.setUnitEmbeddings(
+        bankId,
+        pairs.map(({ unit, vector }) => ({ id: unit.id, embedding: vector, model })),
+      );
+    }
+  }
+
+  async #dropVectors(bankId: string, unitIds: readonly string[]): Promise<void> {
+    if (this.#vectorIndex && unitIds.length > 0) await this.#vectorIndex.remove(bankId, unitIds);
+  }
+
+  /**
+   * Re-embeds units whose vector came from another model (or never had one) — after switching
+   * `embeddings`, or to backfill a bank stored with embeddings off. Hindsight's `reembed`. Runs in
+   * batches until nothing is stale; returns how many units it embedded.
+   */
+  async reembed(options: { bankId?: string; batchSize?: number } = {}): Promise<{
+    reembedded: number;
+    model: string | null;
+  }> {
+    const embedder = await this.#getEmbedder();
+    const model = this.embeddingModel;
+    if (!embedder || model === undefined) return { reembedded: 0, model: null };
+    const batchSize = Math.max(1, options.batchSize ?? 64);
+    let total = 0;
+    for (;;) {
+      const batch = await this.#store.listUnitsForReembed({
+        model,
+        ...(options.bankId !== undefined ? { bankId: options.bankId } : {}),
+        limit: batchSize,
+      });
+      if (batch.length === 0) break;
+      const embedded = await embedCountingUsage(
+        embedder,
+        batch.map((unit) => (unit.context ? `${unit.content} (${unit.context})` : unit.content)),
+      );
+      if (embedded.usage && this.#onUsage) {
+        await this.#onUsage({
+          feature: 'memory_embed',
+          actorRef: null,
+          tenantId: batch[0]?.tenantId ?? null,
+          bankId: batch[0]?.bankId ?? options.bankId ?? '',
+          ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
+          inputTokens: embedded.usage.inputTokens,
+          outputTokens: 0,
+        });
+      }
+      const byBank = new Map<string, Array<{ unit: MemoryUnit; vector: number[] | undefined }>>();
+      batch.forEach((unit, idx) => {
+        const list = byBank.get(unit.bankId) ?? [];
+        list.push({ unit, vector: embedded.vectors[idx] });
+        byBank.set(unit.bankId, list);
+      });
+      for (const [bankId, list] of byBank) {
+        await this.#storeVectors(
+          list.map((entry) => entry.unit),
+          list.map((entry) => entry.vector),
+        );
+        // A unit the embedder returned nothing for is stamped anyway, or the loop would never end.
+        const missing = list.filter((entry) => !entry.vector || entry.vector.length === 0);
+        if (missing.length > 0) {
+          await this.#store.setUnitEmbeddings(
+            bankId,
+            missing.map((entry) => ({ id: entry.unit.id, embedding: null, model })),
+          );
+        }
+      }
+      total += batch.length;
+    }
+    return { reembedded: total, model };
   }
 
   get defaultAutoRetain(): AutoRetainMode {
@@ -336,8 +467,10 @@ export class MemoryService {
     return this.#store.listBanks(filter);
   }
 
-  purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
-    return this.#store.purgeBank(bankId, tenantId);
+  async purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
+    const purged = await this.#store.purgeBank(bankId, tenantId);
+    if (purged) await this.#vectorIndex?.removeBank(bankId);
+    return purged;
   }
 
   listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
@@ -360,11 +493,13 @@ export class MemoryService {
     return this.#store.deleteMentalModel(bankId, key);
   }
 
-  forget(input: ForgetInput): Promise<number> {
+  async forget(input: ForgetInput): Promise<number> {
     if (!input.bankId?.trim()) {
       throw new MemoryScopeError('memory.forget requires a non-empty bankId');
     }
-    return this.#store.deleteUnits(input);
+    const deleted = await this.#store.deleteUnits(input);
+    await this.#dropVectors(input.bankId, deleted);
+    return deleted.length;
   }
 
   /**
@@ -515,13 +650,20 @@ export class MemoryService {
           supersededBy: null,
           confidence: fact.confidence,
           pinned: false,
-          embedding: vectors[idx] ?? null,
+          embedding: null,
+          embeddingModel: null,
         };
       });
 
-    const savedUnits = documentId
-      ? await this.#store.replaceDocumentUnits(bankId, documentId, unitPayloads)
-      : await this.#store.insertUnits(unitPayloads);
+    let savedUnits: MemoryUnit[];
+    if (documentId) {
+      const replaced = await this.#store.replaceDocumentUnits(bankId, documentId, unitPayloads);
+      await this.#dropVectors(bankId, replaced.removedIds);
+      savedUnits = replaced.units;
+    } else {
+      savedUnits = await this.#store.insertUnits(unitPayloads);
+    }
+    await this.#storeVectors(savedUnits, vectors);
 
     // Upsert entities and attach unit-entity links
     const savedEntities =
@@ -645,10 +787,14 @@ export class MemoryService {
   }
 
   /** 4-way parallel hybrid recall (semantic + lexical + entity graph + temporal) fused with RRF. */
-  recall(input: RecallInput): Promise<RecallResult> {
+  async recall(input: RecallInput): Promise<RecallResult> {
+    // Resolve a lazy embedder first, so the model id the vectors are filtered by is its real one.
+    await this.#getEmbedder();
     return hybridRecall(input, {
       store: this.#store,
       embedder: () => this.#getEmbedder(),
+      embeddingModel: this.embeddingModel,
+      vectorIndex: this.#vectorIndex,
       ...(this.#reranker !== undefined ? { reranker: this.#reranker } : {}),
       defaultMaxTokens: this.#defaultMaxTokens,
       ...(this.#onUsage !== undefined ? { onUsage: this.#onUsage } : {}),
@@ -919,9 +1065,11 @@ export class MemoryService {
             supersededBy: null,
             confidence: 1,
             pinned: previous?.pinned ?? false,
-            embedding,
+            embedding: null,
+            embeddingModel: null,
           },
         ]);
+        if (inserted && embedding) await this.#storeVectors([inserted], [embedding]);
 
         if (previous && inserted) {
           await this.#store.supersedeUnit(bankId, previous.id, inserted.id, now);
@@ -947,7 +1095,8 @@ export class MemoryService {
           ...(tenantId !== undefined ? { tenantId } : {}),
           unitId: input.id,
         });
-        return deleted > 0;
+        await this.#dropVectors(bankId, deleted);
+        return deleted.length > 0;
       },
     };
   }

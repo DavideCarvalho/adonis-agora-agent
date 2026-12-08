@@ -1,3 +1,4 @@
+import type { EmbeddingProvider } from '../spi/embedding-provider.js';
 import { InProcessMemoryDispatcher } from './dispatchers.js';
 import { InMemoryMemoryStore } from './in-memory-store.js';
 import { LucidMemoryStore } from './lucid-store.js';
@@ -13,6 +14,19 @@ export {
   type MemoryJobDispatcher,
   memoryDispatchers,
 } from './dispatchers.js';
+export {
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  DEFAULT_REMOTE_EMBEDDING_MODEL,
+  hasLocalEmbeddingRuntime,
+  type LocalEmbeddingsOptions,
+  localEmbeddings,
+  MemoryEmbeddingsConfigError,
+  type MemoryEmbeddingsSetting,
+  type RemoteEmbeddingsOptions,
+  type ResolvedMemoryEmbeddings,
+  resolveMemoryEmbeddings,
+} from './embeddings.js';
+export { resolveMemoryVectorIndex } from './engine-setup.js';
 export {
   type ExtractedEntity,
   type ExtractedFact,
@@ -38,6 +52,8 @@ export {
   type MemoryToolEntry,
   type MemoryToolScope,
 } from './memory-service.js';
+export { isPostgresDb, pgScopeClause } from './pg-sql.js';
+export { PgvectorMemoryIndex, type PgvectorMemoryIndexOptions } from './pgvector-index.js';
 export {
   type AdonisQueueModuleLike,
   QueueMemoryDispatcher,
@@ -60,6 +76,13 @@ export {
   memoryTablesSql,
 } from './schema.js';
 export * from './types.js';
+export type {
+  MemoryVectorHit,
+  MemoryVectorIndex,
+  MemoryVectorIndexSetting,
+  MemoryVectorQuery,
+  MemoryVectorRecord,
+} from './vector-index.js';
 
 /**
  * Convenience factory for `config/agent.ts`:
@@ -67,7 +90,12 @@ export * from './types.js';
  * ```ts
  * export default defineConfig({
  *   memoryEngine: structuredMemory({
- *     embedder: openAiEmbeddings({ model: 'text-embedding-3-small' }),
+ *     // The engine embeds on its own: 'auto' (default) = local ONNX model when
+ *     // @huggingface/transformers is installed, else OPENAI_API_KEY. Or 'openai' | 'openrouter' |
+ *     // { provider: 'tei', url } | your EmbeddingProvider | false.
+ *     embeddings: 'auto',
+ *     // 'auto' (default) = pgvector on PostgreSQL, 'scan' elsewhere; or a MemoryVectorIndex.
+ *     vectorIndex: 'auto',
  *     extractionModel: 'gpt-4o-mini',
  *     // Mirrors @adonis-agora/payments & @adonis-agora/flags:
  *     // 'auto' (default) | 'durable' | 'in-process' | 'sync' | custom MemoryJobDispatcher
@@ -96,9 +124,44 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     store = new InMemoryMemoryStore();
   }
 
+  // Synchronous, so it cannot resolve 'auto' / 'local' / 'openai' (they may import or probe):
+  // pass an EmbeddingProvider or `{ provider: 'custom', embedder, model }`, or resolve first with
+  // `await resolveMemoryEmbeddings(setting)`. Same for `vectorIndex` (`resolveMemoryVectorIndex`).
+  const embeddings = options.embeddings;
+  if (typeof embeddings === 'string') {
+    throw new Error(
+      `createMemoryService cannot resolve embeddings '${embeddings}' synchronously — pass an EmbeddingProvider, or resolve it first with resolveMemoryEmbeddings().`,
+    );
+  }
+  if (typeof options.vectorIndex === 'string' && options.vectorIndex !== 'scan') {
+    throw new Error(
+      `createMemoryService cannot provision vectorIndex '${options.vectorIndex}' synchronously — pass a MemoryVectorIndex (await resolveMemoryVectorIndex(...)) or 'scan'.`,
+    );
+  }
+  const custom =
+    embeddings && typeof embeddings === 'object' && 'provider' in embeddings
+      ? embeddings.provider === 'custom'
+        ? embeddings
+        : undefined
+      : undefined;
+  if (embeddings && typeof embeddings === 'object' && 'provider' in embeddings && !custom) {
+    throw new Error(
+      `createMemoryService cannot resolve embeddings { provider: '${String(embeddings.provider)}' } synchronously — resolve it first with resolveMemoryEmbeddings().`,
+    );
+  }
+
   const service = new MemoryService({
     store,
-    embedder: options.embedder,
+    embedder:
+      custom !== undefined
+        ? custom.embedder
+        : embeddings === false || embeddings === undefined
+          ? undefined
+          : (embeddings as
+              | EmbeddingProvider
+              | (() => EmbeddingProvider | Promise<EmbeddingProvider>)),
+    ...(custom !== undefined ? { embeddingModel: `custom:${custom.model}` } : {}),
+    ...(typeof options.vectorIndex === 'object' ? { vectorIndex: options.vectorIndex } : {}),
     modelProvider: options.modelProvider,
     extractionModel: options.extractionModel,
     reflectionModel: options.reflectionModel,

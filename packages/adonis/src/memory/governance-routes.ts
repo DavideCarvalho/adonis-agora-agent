@@ -241,5 +241,20 @@ export function createGovernanceMemoryHandlers(service: MemoryService | undefine
       });
       return { status: 200, body: result };
     },
+
+    /** Re-embeds the bank's units whose vector came from another model (or none) — after switching `embeddings`. */
+    async triggerReembed(
+      bankId: string,
+      tenantId?: string | null,
+    ): Promise<GovernanceMemoryHttpResponse> {
+      if (!service) return notConfigured();
+      const bank = await service.getBank(bankId, tenantId);
+      if (!bank) return { status: 404, body: { message: 'memory bank not found' } };
+      const result = await service.reembed({ bankId });
+      return {
+        status: 200,
+        body: { bankId, ...result, vectorIndex: service.vectorIndex?.name ?? 'scan' },
+      };
+    },
   };
 }

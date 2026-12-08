@@ -18,6 +18,7 @@ import type {
   MemoryNetworkKind,
   MemoryRecallBudget,
   MemoryRecallDebugResponse,
+  MemoryReembedResponse,
   MemoryUnitsPage,
   ModelPriceInput,
   ModelSpendRow,
@@ -451,6 +452,14 @@ export class AgentClient {
     return this.post<MemoryConsolidateResponse>(
       `/governance/memory/banks/${encodeURIComponent(bankId)}/consolidate`,
       options,
+    );
+  }
+
+  /** `POST /agent/governance/memory/banks/:bankId/reembed` — re-embed stale vectors after a model switch. */
+  reembedMemoryBank(bankId: string): Promise<MemoryReembedResponse> {
+    return this.post<MemoryReembedResponse>(
+      `/governance/memory/banks/${encodeURIComponent(bankId)}/reembed`,
+      {},
     );
   }
 }
