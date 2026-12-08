@@ -109,6 +109,26 @@ describe.each(stores)('memory suppression, retag, forgetByTag (%s)', (_name, mak
     expect(await contents(memory, 'b')).toEqual([]);
   });
 
+  it('combined selectors suppress everything they delete (OR, like deleteUnits)', async () => {
+    const store = await makeStore();
+    const memory = new MemoryService({ store });
+    const retain = (documentId: string, content: string) =>
+      memory.retain({
+        bankId: 'b',
+        content,
+        documentId,
+        source: { type: 'thread', id: documentId },
+        async: false,
+      });
+    await retain('thread:1', 'A banca é em março.');
+    await retain('thread:2', 'O orientador é o João.');
+    const [one] = (await memory.listUnits({ bankId: 'b', documentId: 'thread:1' })).items;
+    expect(await memory.forget({ bankId: 'b', unitId: one!.id, documentId: 'thread:2' })).toBe(2);
+    await retain('thread:1', 'A banca é em março.');
+    await retain('thread:2', 'O orientador é o João.');
+    expect(await contents(memory, 'b')).toEqual([]);
+  });
+
   it('the legacy provider forget suppresses too; a tenant mismatch deletes and records nothing', async () => {
     const store = await makeStore();
     const memory = new MemoryService({ store });

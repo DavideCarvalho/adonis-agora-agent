@@ -519,25 +519,35 @@ export class MemoryService {
     return deleted.length;
   }
 
-  /** The units a forget would delete — read BEFORE deleting, to suppress them after. */
+  /**
+   * The units a forget would delete — read BEFORE deleting, to suppress them after. Mirrors
+   * `deleteUnits`: the selectors (`unitId`, `documentId`, `sourceId`) are OR-ed.
+   */
   async #unitsToForget(input: ForgetInput): Promise<MemoryUnit[]> {
     const tenant = input.tenantId !== undefined ? { tenantId: input.tenantId } : {};
+    const found = new Map<string, MemoryUnit>();
     if (input.unitId) {
-      const units = await this.#store.getUnitsByIds(input.bankId, [input.unitId]);
-      return units.filter(
-        (unit) => input.tenantId === undefined || unit.tenantId === (input.tenantId ?? null),
-      );
+      for (const unit of await this.#store.getUnitsByIds(input.bankId, [input.unitId])) {
+        if (input.tenantId === undefined || unit.tenantId === (input.tenantId ?? null)) {
+          found.set(unit.id, unit);
+        }
+      }
     }
-    if (!input.documentId && !input.sourceId) return [];
-    const page = await this.#store.listUnits({
-      bankId: input.bankId,
-      ...tenant,
-      ...(input.documentId ? { documentId: input.documentId } : {}),
-      ...(input.sourceId ? { sourceId: input.sourceId } : {}),
-      includeSuperseded: true,
-      limit: 10_000,
-    });
-    return page.items;
+    for (const selector of [
+      input.documentId ? { documentId: input.documentId } : null,
+      input.sourceId ? { sourceId: input.sourceId } : null,
+    ]) {
+      if (!selector) continue;
+      const page = await this.#store.listUnits({
+        bankId: input.bankId,
+        ...tenant,
+        ...selector,
+        includeSuperseded: true,
+        limit: 10_000,
+      });
+      for (const unit of page.items) found.set(unit.id, unit);
+    }
+    return [...found.values()];
   }
 
   /** Records that units extracted from a document were forgotten (hash + vector, no text). */
