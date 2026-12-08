@@ -416,6 +416,8 @@ export interface ListUnitsFilter {
   documentId?: string;
   /** Only units with this exact `key` (keyed facts written by `MemoryService.remember`). */
   key?: string;
+  /** Only units from this source id. */
+  sourceId?: string;
   includeSuperseded?: boolean;
   scopeFilter?: RecallScopeFilter;
   query?: string;

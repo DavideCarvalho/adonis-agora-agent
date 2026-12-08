@@ -502,29 +502,63 @@ export class MemoryService {
     if (!input.bankId?.trim()) {
       throw new MemoryScopeError('memory.forget requires a non-empty bankId');
     }
-    if (input.unitId && input.suppress !== false && this.#store.recordSuppressions) {
-      await this.#suppress(input.bankId, input.unitId, input.tenantId ?? null);
-    }
+    // Every forget path (one unit, a whole document, a source) suppresses what it deletes.
+    const suppress = input.suppress !== false && this.#store.recordSuppressions !== undefined;
+    const candidates = suppress ? await this.#unitsToForget(input) : [];
     const deleted = await this.#store.deleteUnits(input);
     await this.#dropVectors(input.bankId, deleted);
+    if (suppress && deleted.length > 0) {
+      // Only what was really deleted (a tenant mismatch deletes nothing and records nothing).
+      const gone = new Set(deleted);
+      await this.#suppress(
+        input.bankId,
+        candidates.filter((unit) => gone.has(unit.id)),
+        input.tenantId ?? null,
+      );
+    }
     return deleted.length;
   }
 
-  /** Records that a unit extracted from a document was forgotten (hash + vector, no text). */
-  async #suppress(bankId: string, unitId: string, tenantId: string | null): Promise<void> {
-    const [unit] = await this.#store.getUnitsByIds(bankId, [unitId]);
-    if (!unit?.documentId || unit.sourceType === 'manual') return;
-    const text = suppressionText(unit.content, unit.context);
-    let embedding: number[] | null = null;
+  /** The units a forget would delete — read BEFORE deleting, to suppress them after. */
+  async #unitsToForget(input: ForgetInput): Promise<MemoryUnit[]> {
+    const tenant = input.tenantId !== undefined ? { tenantId: input.tenantId } : {};
+    if (input.unitId) {
+      const units = await this.#store.getUnitsByIds(input.bankId, [input.unitId]);
+      return units.filter(
+        (unit) => input.tenantId === undefined || unit.tenantId === (input.tenantId ?? null),
+      );
+    }
+    if (!input.documentId && !input.sourceId) return [];
+    const page = await this.#store.listUnits({
+      bankId: input.bankId,
+      ...tenant,
+      ...(input.documentId ? { documentId: input.documentId } : {}),
+      ...(input.sourceId ? { sourceId: input.sourceId } : {}),
+      includeSuperseded: true,
+      limit: 10_000,
+    });
+    return page.items;
+  }
+
+  /** Records that units extracted from a document were forgotten (hash + vector, no text). */
+  async #suppress(
+    bankId: string,
+    units: readonly MemoryUnit[],
+    tenantId: string | null,
+  ): Promise<void> {
+    const targets = units.filter((unit) => unit.documentId && unit.sourceType !== 'manual');
+    if (targets.length === 0) return;
+    const texts = targets.map((unit) => suppressionText(unit.content, unit.context));
+    let vectors: Array<number[] | undefined> = [];
     const embedder = await this.#getEmbedder();
     if (embedder) {
       try {
-        const embedded = await embedCountingUsage(embedder, [text]);
-        embedding = embedded.vectors[0] ?? null;
+        const embedded = await embedCountingUsage(embedder, texts);
+        vectors = embedded.vectors;
         if (embedded.usage && this.#onUsage) {
           await this.#onUsage({
             feature: 'memory_embed',
-            actorRef: unit.actorRef,
+            actorRef: targets[0]?.actorRef ?? null,
             tenantId,
             bankId,
             ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
@@ -536,16 +570,19 @@ export class MemoryService {
         // The hash alone still suppresses the same wording.
       }
     }
-    await this.#store.recordSuppressions!([
-      {
-        bankId,
-        documentId: unit.documentId,
-        contentHash: contentHashOf(text),
-        scopeTags: unit.scopeTags,
-        embedding,
-        embeddingModel: embedding ? (this.embeddingModel ?? null) : null,
-      },
-    ]);
+    await this.#store.recordSuppressions!(
+      targets.map((unit, idx) => {
+        const embedding = vectors[idx] ?? null;
+        return {
+          bankId,
+          documentId: unit.documentId!,
+          contentHash: contentHashOf(texts[idx]!),
+          scopeTags: unit.scopeTags,
+          embedding,
+          embeddingModel: embedding ? (this.embeddingModel ?? null) : null,
+        };
+      }),
+    );
   }
 
   /**
@@ -843,9 +880,18 @@ export class MemoryService {
           keep.forEach((kept, idx) => {
             if (kept) moved.set(idx, moved.size);
           });
+          const facts = extracted.facts.filter((_, idx) => keep[idx]);
+          // Entities only a forgotten fact mentioned go with it.
+          const mentioned = new Set(
+            facts.flatMap((fact) => fact.entities.map((e) => e.toLowerCase())),
+          );
           extracted = {
-            facts: extracted.facts.filter((_, idx) => keep[idx]),
-            entities: extracted.entities,
+            facts,
+            entities: extracted.entities.filter(
+              (entity) =>
+                mentioned.has(entity.name.toLowerCase()) ||
+                entity.aliases.some((alias) => mentioned.has(alias.toLowerCase())),
+            ),
             links: extracted.links
               .filter((link) => moved.has(link.fromIndex) && moved.has(link.toIndex))
               .map((link) => ({
@@ -1281,13 +1327,12 @@ export class MemoryService {
 
       forget: async (input: ForgetMemoryInput): Promise<boolean> => {
         const { bankId, tenantId } = resolveBank(input.ctx);
-        const deleted = await this.#store.deleteUnits({
+        const deleted = await this.forget({
           bankId,
           ...(tenantId !== undefined ? { tenantId } : {}),
           unitId: input.id,
         });
-        await this.#dropVectors(bankId, deleted);
-        return deleted.length > 0;
+        return deleted > 0;
       },
     };
   }

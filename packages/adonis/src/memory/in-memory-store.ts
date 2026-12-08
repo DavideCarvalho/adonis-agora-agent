@@ -327,6 +327,7 @@ export class InMemoryMemoryStore implements MemoryStore {
       if (filter.kind && unit.kind !== filter.kind) continue;
       if (filter.documentId !== undefined && unit.documentId !== filter.documentId) continue;
       if (filter.key !== undefined && unit.key !== filter.key) continue;
+      if (filter.sourceId !== undefined && unit.sourceId !== filter.sourceId) continue;
       if (!filter.includeSuperseded && unit.validUntil !== null) continue;
       if (!matchesScopeFilter(unit.scopeTags, filter.scopeFilter)) continue;
       if (normalizedQuery) {

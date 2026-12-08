@@ -491,26 +491,36 @@ export class LucidMemoryStore implements MemoryStore {
   async recordSuppressions(rows: readonly Omit<MemorySuppression, 'createdAt'>[]): Promise<void> {
     const now = new Date().toISOString();
     for (const row of rows) {
-      const exists = await this.#query(
-        `SELECT 1 AS "x" FROM ${this.#t.suppressions} WHERE "bank_id" = ? AND "document_id" = ? AND "content_hash" = ? LIMIT 1`,
-        [row.bankId, row.documentId, row.contentHash],
-      );
-      if (exists.length > 0) continue;
-      await this.#query(
-        `INSERT INTO ${this.#t.suppressions}
-         ("bank_id", "document_id", "content_hash", "scope_tags", "embedding", "embedding_model", "created_at")
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          row.bankId,
-          row.documentId,
-          row.contentHash,
-          JSON.stringify(row.scopeTags),
-          row.embedding ? JSON.stringify(row.embedding) : null,
-          row.embeddingModel,
-          now,
-        ],
-      );
+      const exists = () =>
+        this.#query(
+          `SELECT 1 AS "x" FROM ${this.#t.suppressions} WHERE "bank_id" = ? AND "document_id" = ? AND "content_hash" = ? LIMIT 1`,
+          [row.bankId, row.documentId, row.contentHash],
+        );
+      if ((await exists()).length > 0) continue;
+      try {
+        await this.#insertSuppression(row, now);
+      } catch (error) {
+        // A concurrent forget of the same fact won the insert: same row, nothing to do.
+        if ((await exists()).length === 0) throw error;
+      }
     }
+  }
+
+  async #insertSuppression(row: Omit<MemorySuppression, 'createdAt'>, now: string): Promise<void> {
+    await this.#query(
+      `INSERT INTO ${this.#t.suppressions}
+       ("bank_id", "document_id", "content_hash", "scope_tags", "embedding", "embedding_model", "created_at")
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        row.bankId,
+        row.documentId,
+        row.contentHash,
+        JSON.stringify(row.scopeTags),
+        row.embedding ? JSON.stringify(row.embedding) : null,
+        row.embeddingModel,
+        now,
+      ],
+    );
   }
 
   async listSuppressions(bankId: string, documentId: string): Promise<MemorySuppression[]> {
@@ -648,6 +658,10 @@ export class LucidMemoryStore implements MemoryStore {
     if (filter.key !== undefined) {
       where += ` AND "key" = ?`;
       bindings.push(filter.key);
+    }
+    if (filter.sourceId !== undefined) {
+      where += ` AND "source_id" = ?`;
+      bindings.push(filter.sourceId);
     }
     if (!filter.includeSuperseded) {
       where += ` AND "valid_until" IS NULL`;

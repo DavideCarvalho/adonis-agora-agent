@@ -88,6 +88,58 @@ describe.each(stores)('memory suppression, retag, forgetByTag (%s)', (_name, mak
     expect(await contents(memory, 'b', 'thread:2')).toEqual(['A banca é em março de 2027.']);
   });
 
+  it('forgetting a whole document (or a source) also keeps its facts forgotten', async () => {
+    const store = await makeStore();
+    const memory = new MemoryService({ store });
+    const retain = (content: string) =>
+      memory.retain({
+        bankId: 'b',
+        content,
+        documentId: 'thread:1',
+        source: { type: 'thread', id: 's1' },
+        async: false,
+      });
+    await retain('A banca é em março.\nO orientador é o João.');
+    expect(await memory.forget({ bankId: 'b', documentId: 'thread:1' })).toBe(2);
+    await retain('A banca é em março.\nO orientador é o João.\nO capítulo 2 está pronto.');
+    expect(await contents(memory, 'b')).toEqual(['O capítulo 2 está pronto.']);
+
+    expect(await memory.forget({ bankId: 'b', sourceId: 's1' })).toBe(1);
+    await retain('O capítulo 2 está pronto.');
+    expect(await contents(memory, 'b')).toEqual([]);
+  });
+
+  it('the legacy provider forget suppresses too; a tenant mismatch deletes and records nothing', async () => {
+    const store = await makeStore();
+    const memory = new MemoryService({ store });
+    await memory.retain({
+      bankId: 'b',
+      tenantId: 't1',
+      content: 'A banca é em março.',
+      documentId: 'thread:1',
+      source: { type: 'thread', id: '1' },
+      async: false,
+    });
+    const [unit] = (await memory.listUnits({ bankId: 'b' })).items;
+    expect(await memory.forget({ bankId: 'b', tenantId: 't2', unitId: unit!.id })).toBe(0);
+    expect(await store.listSuppressions!('b', 'thread:1')).toEqual([]);
+
+    const provider = memory.asProvider({ resolveBank: () => ({ bankId: 'b', tenantId: 't1' }) });
+    expect(await provider.forget!({ id: unit!.id, ctx: { actor: { id: 'u' } } as never })).toBe(
+      true,
+    );
+    expect(await store.listSuppressions!('b', 'thread:1')).toHaveLength(1);
+    await memory.retain({
+      bankId: 'b',
+      tenantId: 't1',
+      content: 'A banca é em março.',
+      documentId: 'thread:1',
+      source: { type: 'thread', id: '1' },
+      async: false,
+    });
+    expect(await contents(memory, 'b')).toEqual([]);
+  });
+
   it('suppress: false forgets without remembering; manual facts are never suppressed', async () => {
     const store = await makeStore();
     const memory = new MemoryService({ store });
