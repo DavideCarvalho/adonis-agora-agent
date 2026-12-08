@@ -28,7 +28,9 @@ sources:
 
 `@adonis-agora/agent-dashboard` is a React SPA over `@adonis-agora/agent`'s
 cross-actor `/agent/governance/*` read routes — spend by model/actor, usage trend,
-threads, tool calls, quota — plus two writes: the HITL approvals inbox and the pricing table. With tenancy on, those reads are
+threads, tool calls, quota, and structured memory (`/agent/governance/memory/*`: banks,
+units, entities, mental models, recall sandbox) — plus the HITL approvals inbox, the
+pricing table, and the memory writes (consolidate, re-embed, forget). With tenancy on, those reads are
 scoped to the viewer's organization (the header Organization picker keeps the choice in
 `?tenant=`; `tenants` on the `authorize` result widens it). Since agent@0.21.0 the same SPA
 ships EMBEDDED in `@adonis-agora/agent`; this package remains for standalone installs and
