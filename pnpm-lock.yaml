@@ -204,8 +204,8 @@ importers:
         specifier: 1.16.30
         version: 1.16.30
       '@tanstack/intent':
-        specifier: 0.5.6
-        version: 0.5.6
+        specifier: 0.5.7
+        version: 0.5.7
       publint:
         specifier: 0.3.25
         version: 0.3.25
@@ -346,8 +346,8 @@ importers:
         specifier: 4.3.5
         version: 4.3.5(vite@8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.108.2)(terser@5.51.2)(yaml@2.9.1))
       '@tanstack/intent':
-        specifier: 0.5.6
-        version: 0.5.6
+        specifier: 0.5.7
+        version: 0.5.7
       '@testcontainers/mysql':
         specifier: 12.2.2
         version: 12.2.2(supports-color@10.2.2)
@@ -515,8 +515,8 @@ importers:
         specifier: 1.5.0
         version: 1.5.0(lit@3.3.3)(react-dom@19.3.1(react@19.3.1))(react-native@0.88.1(@babel/core@7.29.7(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2))(react@19.3.1)
       '@tanstack/intent':
-        specifier: 0.5.6
-        version: 0.5.6
+        specifier: 0.5.7
+        version: 0.5.7
       '@testing-library/react':
         specifier: 16.3.3
         version: 16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -3255,8 +3255,8 @@ packages:
       vue:
         optional: true
 
-  '@tanstack/intent@0.5.6':
-    resolution: {integrity: sha512-9Ta/GMGPcqBIqlbrqeYyqBVKEP7XyAXy6nn90bPiE2oHB6KPgjEweUbHNXLQ6Pim01VtMMNf0dmUFMGKKHXmlw==}
+  '@tanstack/intent@0.5.7':
+    resolution: {integrity: sha512-d20Ra+ejIe7VH4hYmxtPKpsODHVi96102spYwf87zVA5VxfVj9tFMik4EN6e5IJQNaQyLHRo+LBNxQa4BYt2Mw==}
     engines: {node: '>=20.12.0'}
     hasBin: true
 
@@ -9684,7 +9684,7 @@ snapshots:
       react-dom: 19.3.1(react@19.3.1)
       react-native: 0.88.1(@babel/core@7.29.7(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2)
 
-  '@tanstack/intent@0.5.6': {}
+  '@tanstack/intent@0.5.7': {}
 
   '@testcontainers/mysql@12.2.2(supports-color@10.2.2)':
     dependencies:
