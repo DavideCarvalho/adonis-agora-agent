@@ -506,7 +506,7 @@
     "@adonis-agora/authkit-client": "1.1.1",
     "@adonis-agora/authz": "0.20.2",
     "@adonis-agora/diagnostics": "0.4.0",
-    "@adonis-agora/durable": "0.60.1",
+    "@adonis-agora/durable": "1.6.0",
     "@adonis-agora/telescope": "0.28.0",
     "@adonisjs/assembler": "8.6.2",
     "@adonisjs/auth": "10.1.1",
