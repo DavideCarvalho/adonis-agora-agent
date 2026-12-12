@@ -27,7 +27,7 @@
     "check:package": "node scripts/check-package.mjs"
   },
   "devDependencies": {
-    "@ai-sdk/openai": "4.0.130",
+    "@ai-sdk/openai": "4.0.132",
     "@arethetypeswrong/cli": "0.18.5",
     "@biomejs/biome": "2.6.10",
     "@changesets/changelog-github": "1.0.1",
