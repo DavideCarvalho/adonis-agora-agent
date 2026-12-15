@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.3.2
+
+### Patch Changes
+
+- [#765](https://github.com/DavideCarvalho/adonis-agora-agent/pull/765) [`4c6d6c6`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/4c6d6c6b8c5c13b097577c8cb0ff7580b03174e3) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+
 ## 1.3.1
 
 ### Patch Changes
