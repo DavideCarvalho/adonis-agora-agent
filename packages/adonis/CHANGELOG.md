@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.3.1
+
+### Patch Changes
+
+- fix(deps): update dependency acorn to v8.19.2 ([#763](https://github.com/DavideCarvalho/adonis-agora-agent/issues/763))
+
 ## 1.3.0
 
 ### Minor Changes
