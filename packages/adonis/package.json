@@ -521,7 +521,7 @@
     "@emotion/styled": "11.14.1",
     "@fontsource-variable/geist": "5.3.1",
     "@huggingface/transformers": "4.3.2",
-    "@json-render/core": "0.23.2",
+    "@json-render/core": "0.24.0",
     "@json-render/react": "0.23.2",
     "@mui/material": "9.6.0",
     "@opencode/client": "2.5.1",
