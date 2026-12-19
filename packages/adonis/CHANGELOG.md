@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.4.0
+
+### Minor Changes
+
+- [#779](https://github.com/DavideCarvalho/adonis-agora-agent/pull/779) [`b628e64`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/b628e649160a9b785bceefd9567a882c05d1a85b) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Support `configProvider` resolution and live config reload on the main singleton (`reload(nextConfig?)`), with validation, atomic swap, rollback to the previous config on failure, and boot-only field guards.
+
 ## 1.3.2
 
 ### Patch Changes
