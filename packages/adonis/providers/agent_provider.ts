@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { configProvider } from '@adonisjs/core';
 import type { HttpContext } from '@adonisjs/core/http';
 import type { ApplicationService } from '@adonisjs/core/types';
 import { personalAgentGate, personalAgentScopes } from '../src/a2a/gate.js';
@@ -93,13 +94,16 @@ import {
   type AgentClientConfig,
   type AgentConfig,
   type AgentConsoleAuthorize,
+  type AgentDefinition,
   AgentDepsFactory,
+  type AgentDepsFactoryConfig,
   AgentGenui,
   type AgentGovernanceQueries,
   type AgentPricingStore,
   AgentRegistry,
   type AgentRunner,
   AgentService,
+  type AgentServiceOptions,
   AgentSseEncoder,
   type AgentStore,
   ALL_AGENTS,
@@ -112,6 +116,7 @@ import {
   type ChatSendMode,
   type ChatSendResult,
   DefaultToolAuthorizer,
+  defineConfig,
   discoverTools,
   evaluateGovernanceGate,
   evaluateOwnership,
@@ -149,6 +154,7 @@ import {
   type StoreContext,
   type TokenStreamSink,
   ToolRegistry,
+  type ToolSpec,
   type ToolsBarrel,
   toApprovalPolicy,
   toModelCatalog,
@@ -190,8 +196,9 @@ import { catalogModelIds, staticCatalogView } from '../src/spi/model-catalog.js'
 import type { DescribedModel } from '../src/spi/model-provider.js';
 import { toModelPriceDto } from '../src/spi/pricing-store.js';
 import type { PresentationErrorHandler } from '../src/spi/tool.js';
-import { describeStackUse, modelProviderUses } from '../src/stack.js';
+import { describeStackUse, modelProviderUses, stackUsesOf } from '../src/stack.js';
 import { assertSchemaName } from '../src/stores/db-schema.js';
+import { factoryDescriptorOf } from '../src/stores/factory.js';
 import type { LucidRawRunner } from '../src/stores/lucid.js';
 import { setTelescopeGovernanceQueries } from '../src/telescope/governance-registry.js';
 import { isValidThreadId } from '../src/thread-id.js';
@@ -453,29 +460,40 @@ export default class AgentProvider {
   #genuiCatalog: Catalog | undefined;
   #sandboxClient: (() => SandboxClientConfig) | undefined;
 
+  /** The live service + config generation swapped in place by `AgentService.reload()`. */
+  #service: AgentService | null = null;
+  #activeConfig: AgentConfig | undefined;
+  #factory: AgentDepsFactory | null = null;
+  #factoryConfig: AgentDepsFactoryConfig | undefined;
+  #serviceOptions: AgentServiceOptions | undefined;
+  #toolRegistry: ToolRegistry | null = null;
+  #agents: AgentRegistry | null = null;
+  #pricingStore: AgentPricingStore | undefined;
+  #governance: AgentGovernanceQueries | undefined;
+  #governanceConsole: AgentGovernanceConsole | null = null;
+  #defaultPresentationError: PresentationErrorHandler | undefined;
+  /** Config-level tools/delegates this provider registered, so reload can replace them safely. */
+  #configTools = new Map<string, ToolSpec>();
+  #delegateTools = new Map<string, ToolSpec>();
+  #reloadQueue: Promise<void> = Promise.resolve();
+  #started = false;
+
   constructor(protected app: ApplicationService) {}
 
   register() {
     this.app.container.singleton(ToolRegistry, () => new ToolRegistry());
-    this.app.container.singleton(AgentRegistry, () => {
-      const config = this.app.config.get<AgentConfig>('agent', {} as AgentConfig);
-      const registry = new AgentRegistry();
-      registry.register({
-        name: config.defaultAgent?.name ?? 'default',
-        ...config.defaultAgent,
-      });
-      for (const definition of config.agents ?? []) {
-        registry.register(definition);
-      }
-      return registry;
-    });
+    this.app.container.singleton(AgentRegistry, () => new AgentRegistry());
   }
 
   async boot() {
     this.#resolvedAppKey = await appKeyOf(this.app);
-    const config = this.app.config.get<AgentConfig>('agent', {} as AgentConfig);
+    const config = await this.#loadConfig();
+    this.#activeConfig = config;
     const registry = await this.app.container.make(ToolRegistry);
     const agents = await this.app.container.make(AgentRegistry);
+    this.#registerAgentDefinitions(agents, config);
+    this.#toolRegistry = registry;
+    this.#agents = agents;
     const defaultRoles = config.defaultRoles ?? [];
 
     // ── Tool discovery: generated barrel first, else the app/agent_tools readdir fallback ──
@@ -502,11 +520,11 @@ export default class AgentProvider {
       // detected and the remote tool is skipped with a warning naming both claimants.
       await this.#importMcpTools(config, registry);
     });
-    // Config-level functional tools (defineTool), then synthesized delegate tools.
-    for (const tool of config.tools ?? []) {
-      registerFunctionalTool(registry, tool, defaultRoles);
-    }
-    registerDelegateTools(registry, agents);
+    // Config-level functional tools (defineTool), then synthesized delegate tools. Both helpers
+    // track what this provider registered so a reload can replace exactly those entries — app tools,
+    // discovered tools and MCP tools registered elsewhere stay untouched.
+    this.#registerConfigTools(registry, config, defaultRoles);
+    this.#registerDelegateTools(registry, agents);
     // Generative UI: the catalog's tools, registered like config-level functional tools, and the
     // boot-time catalog bound for injection.
     let resolveUiCatalog: ResolveToolUiCatalog | undefined;
@@ -592,6 +610,8 @@ export default class AgentProvider {
     // Governance read-model is resolved after pricing so the Lucid read-model prices its rollups
     // against the same live prices the loop's cost fold uses.
     const governance = await this.#resolveGovernance(config, pricingStore);
+    this.#pricingStore = pricingStore;
+    this.#governance = governance;
     // Push it into the telescope extension's internal registry so its governance-backed data
     // providers can read the SAME authoritative read-model the `/agent/governance/*` routes use —
     // see `src/telescope/governance-registry.ts` for why this isn't a container binding. A no-op
@@ -627,9 +647,10 @@ export default class AgentProvider {
     const catalog: ModelCatalog | undefined =
       config.models !== undefined ? toModelCatalog(config.models) : catalogOf(model);
     assertConfiguredModels(agents, catalog);
-    const onPresentationError = config.onPresentationError ?? (await this.#logPresentationErrors());
+    this.#defaultPresentationError = await this.#logPresentationErrors();
+    const onPresentationError = config.onPresentationError ?? this.#defaultPresentationError;
 
-    const factory = new AgentDepsFactory({
+    const factoryConfig: AgentDepsFactoryConfig = {
       ...(onPresentationError !== undefined ? { onPresentationError } : {}),
       model,
       ...(catalog !== undefined ? { models: catalog } : {}),
@@ -671,7 +692,10 @@ export default class AgentProvider {
       ...(config.outputProcessors !== undefined
         ? { outputProcessors: config.outputProcessors }
         : {}),
-    });
+    };
+    const factory = new AgentDepsFactory(factoryConfig);
+    this.#factory = factory;
+    this.#factoryConfig = factoryConfig;
     // `durable: true` runs each turn as a replay-safe `@adonis-agora/durable` workflow; it degrades
     // gracefully to the in-process runner when the durable peer isn't installed/configured.
     // The thread message queue: a send on a thread whose turn is still running waits here and
@@ -707,10 +731,11 @@ export default class AgentProvider {
               : deps.toolAllowList === undefined
                 ? persona.allowedTools
                 : deps.toolAllowList.filter((tool) => persona.allowedTools!.includes(tool));
+          const presentationError = factory.currentConfig.onPresentationError;
           return {
             registry: deps.registry,
             rolesPolicy: deps.rolesPolicy,
-            ...(onPresentationError !== undefined ? { onPresentationError } : {}),
+            ...(presentationError !== undefined ? { onPresentationError: presentationError } : {}),
             ...(resolveUiCatalog !== undefined ? { resolveUiCatalog } : {}),
             ...(persona !== undefined ? { persona } : {}),
             ...(allowedTools !== undefined ? { allowedTools } : {}),
@@ -756,9 +781,10 @@ export default class AgentProvider {
           ? ((await this.#resolveDurableRunner(factory, store, queue, sink)) ??
             new InlineAgentRunner(factory, store, queue))
           : new InlineAgentRunner(factory, store, queue);
-    const service: AgentService = new AgentService(runner, store, factory, {
+    const serviceOptions: AgentServiceOptions = {
       queue,
       tenancy,
+      config,
       ...(config.backgroundActorResolver !== undefined
         ? { backgroundActorResolver: config.backgroundActorResolver }
         : {}),
@@ -778,18 +804,21 @@ export default class AgentProvider {
         quotaProvider !== undefined
           ? { provider: quotaProvider, gated: true }
           : { provider: new LedgerQuotaProvider(store), gated: false },
-    });
+    };
+    const service: AgentService = new AgentService(runner, store, factory, serviceOptions);
+    service.bindReload((nextConfig) => this.#reload(service, nextConfig));
+    this.#service = service;
+    this.#serviceOptions = serviceOptions;
     this.app.container.bindValue(AgentService, service);
     // What the governance console reads and writes, for the `agent:*` ace commands.
-    this.app.container.bindValue(
-      AgentGovernanceConsole,
-      new AgentGovernanceConsole({
-        queries: governance,
-        pricing: pricingStore,
-        actorDirectory,
-        tenancy,
-      }),
-    );
+    const governanceConsole = new AgentGovernanceConsole({
+      queries: governance,
+      pricing: pricingStore,
+      actorDirectory,
+      tenancy,
+    });
+    this.#governanceConsole = governanceConsole;
+    this.app.container.bindValue(AgentGovernanceConsole, governanceConsole);
 
     // The governance console's read-model, as read-only dev tools on `/mcp/agora` (when
     // `mcp_provider` serves them), behind the same `dashboard.authorize` as the console.
@@ -879,7 +908,6 @@ export default class AgentProvider {
       attachmentStaging,
       governance,
       config.dashboard?.authorize,
-      pricingStore,
       actorDirectory,
     );
   }
@@ -929,6 +957,7 @@ export default class AgentProvider {
    * first use retries — and surfaces the error to the caller if it is still there.
    */
   async start() {
+    this.#started = true;
     const owners = this.#schemaOwners;
     this.#schemaOwners = [];
     if (this.app.getEnvironment() === 'console') return;
@@ -957,7 +986,7 @@ export default class AgentProvider {
   async #answerConsoleCommands(): Promise<void> {
     const deps = this.#consoleCommands;
     this.#consoleCommands = null;
-    const options = this.app.config.get<AgentConfig>('agent', {} as AgentConfig).consoleCommands;
+    const options = this.#activeConfig?.consoleCommands;
     if (deps === null || options === undefined || this.app.getEnvironment() !== 'web') return;
     const appKey = this.#appKey().appKey;
     const auth = deps.auth;
@@ -1009,7 +1038,7 @@ export default class AgentProvider {
       await channel.answer(
         agentConsoleCommandHandler({
           service: deps.service,
-          pricing: deps.pricing,
+          pricing: () => this.#pricingStore,
           actions: options.actions === true,
           app,
           log: (line) => void this.#log('info', line),
@@ -1223,6 +1252,19 @@ export default class AgentProvider {
     this.#sink = null;
     this.#actorDirectory = null;
     this.#schemaOwners = [];
+    this.#service = null;
+    this.#activeConfig = undefined;
+    this.#factory = null;
+    this.#factoryConfig = undefined;
+    this.#serviceOptions = undefined;
+    this.#toolRegistry = null;
+    this.#agents = null;
+    this.#pricingStore = undefined;
+    this.#governance = undefined;
+    this.#governanceConsole = null;
+    this.#configTools.clear();
+    this.#delegateTools.clear();
+    this.#started = false;
   }
 
   /**
@@ -1243,6 +1285,312 @@ export default class AgentProvider {
     });
     this.#mcpTools = importer;
     await importer.start();
+  }
+
+  // ── config resolution + live reload ──────────────────────────────────────
+
+  /**
+   * Resolve `config/agent.ts` (plain config object or `configProvider`), validate its shape with
+   * `defineConfig` and check the top-level schema name. A direct `reload(nextConfig)` goes through
+   * the same path, so an inline config provider can be passed too.
+   */
+  async #loadConfig(input?: unknown): Promise<AgentConfig> {
+    const raw = input !== undefined ? input : this.app.config.get<unknown>('agent', {});
+    const resolved = ((await configProvider.resolve<AgentConfig>(this.app, raw as never)) ??
+      raw ??
+      {}) as AgentConfig;
+    const config = defineConfig(resolved);
+    this.#storeContext(config);
+    return config;
+  }
+
+  #currentConfig(): AgentConfig {
+    if (this.#activeConfig === undefined) {
+      throw new Error('[@adonis-agora/agent] the agent provider is not booted');
+    }
+    return this.#activeConfig;
+  }
+
+  #agentDefinitions(config: AgentConfig): AgentDefinition[] {
+    return [
+      { name: config.defaultAgent?.name ?? 'default', ...config.defaultAgent },
+      ...(config.agents ?? []),
+    ];
+  }
+
+  #registerAgentDefinitions(agents: AgentRegistry, config: AgentConfig): void {
+    agents.replaceAll(this.#agentDefinitions(config));
+  }
+
+  /** Drop only entries this provider registered and that nobody else replaced afterwards. */
+  #unregisterOwnedTools(registry: ToolRegistry, owned: Map<string, ToolSpec>): void {
+    for (const [name, spec] of owned) {
+      if (registry.spec(name) === spec) registry.unregister(name);
+    }
+    owned.clear();
+  }
+
+  #registerConfigTools(registry: ToolRegistry, config: AgentConfig, defaultRoles: string[]): void {
+    this.#unregisterOwnedTools(registry, this.#configTools);
+    for (const tool of config.tools ?? []) {
+      const name = tool.spec.name;
+      const before = registry.spec(name);
+      registerFunctionalTool(registry, tool, defaultRoles);
+      const after = registry.spec(name);
+      if (after !== undefined && after !== before) {
+        this.#configTools.set(name, after);
+      }
+    }
+  }
+
+  #registerDelegateTools(registry: ToolRegistry, agents: AgentRegistry): void {
+    this.#unregisterOwnedTools(registry, this.#delegateTools);
+    const before = new Set(registry.allSpecs().map((spec) => spec.name));
+    registerDelegateTools(registry, agents);
+    for (const spec of registry.allSpecs()) {
+      if (!before.has(spec.name)) this.#delegateTools.set(spec.name, spec);
+    }
+  }
+
+  /**
+   * Queue a reload behind any in-flight one so concurrent calls apply in order and the last one
+   * wins cleanly. The returned promise is the one the caller awaits.
+   */
+  #reload(service: AgentService, nextConfig?: unknown): Promise<AgentConfig> {
+    const run = (): Promise<AgentConfig> => this.#doReload(service, nextConfig);
+    const task = this.#reloadQueue.then(run, run);
+    this.#reloadQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
+  async #doReload(service: AgentService, nextConfigInput?: unknown): Promise<AgentConfig> {
+    if (
+      this.#service !== service ||
+      this.#activeConfig === undefined ||
+      this.#factory === null ||
+      this.#factoryConfig === undefined ||
+      this.#serviceOptions === undefined ||
+      this.#toolRegistry === null ||
+      this.#agents === null
+    ) {
+      throw new Error(
+        '[@adonis-agora/agent] reload() called after the provider shut down or for another AgentService instance',
+      );
+    }
+    const previousConfig = this.#activeConfig;
+    const nextConfig = await this.#loadConfig(nextConfigInput);
+    this.#assertReloadable(previousConfig, nextConfig);
+
+    // ── Build + validate everything config-dependent before the synchronous swap ──
+    assertRunnable({ model: nextConfig.model, engine: this.#engine, durable: nextConfig.durable });
+    const nextModel =
+      nextConfig.model === undefined && this.#engine !== undefined
+        ? engineOnlyModel(this.#engine)
+        : await this.#resolveModel(nextConfig);
+
+    // Validate configured agent/persona models against a temporary registry first: the live
+    // registry is only touched during the swap.
+    const nextAgents = new AgentRegistry();
+    this.#registerAgentDefinitions(nextAgents, nextConfig);
+    const nextCatalog: ModelCatalog | undefined =
+      nextConfig.models !== undefined ? toModelCatalog(nextConfig.models) : catalogOf(nextModel);
+    assertConfiguredModels(nextAgents, nextCatalog);
+
+    const defaultRoles = nextConfig.defaultRoles ?? [];
+    const nextAuthorizer = this.#resolveAuthorizer(nextConfig, defaultRoles);
+    const nextApprovalPolicy =
+      nextConfig.approvalPolicy !== undefined
+        ? toApprovalPolicy(nextConfig.approvalPolicy)
+        : undefined;
+
+    const pricingChanged = !sameFactoryValue(previousConfig.pricingStore, nextConfig.pricingStore);
+    let nextPricing = this.#pricingStore;
+    let pricingRebuilt = false;
+    if (pricingChanged) {
+      nextPricing = await this.#resolvePricing(nextConfig);
+      pricingRebuilt = true;
+    }
+
+    const governanceChanged =
+      pricingChanged ||
+      !sameFactoryValue(previousConfig.governanceQueries, nextConfig.governanceQueries);
+    let nextGovernance = this.#governance;
+    let governanceRebuilt = false;
+    if (governanceChanged) {
+      nextGovernance = await this.#resolveGovernance(nextConfig, nextPricing);
+      governanceRebuilt = true;
+    }
+    if ((this.#governance !== undefined) !== (nextGovernance !== undefined)) {
+      throw new Error(
+        '[@adonis-agora/agent] reload() cannot change whether `governanceQueries` is configured (the /agent/governance/* routes are mounted at boot); restart the app',
+      );
+    }
+
+    const nextOnPresentationError =
+      nextConfig.onPresentationError ?? this.#defaultPresentationError;
+    const previousFactory = this.#factoryConfig;
+    const nextFactoryConfig: AgentDepsFactoryConfig = {
+      ...(previousFactory.resolveUiCatalog !== undefined
+        ? { resolveUiCatalog: previousFactory.resolveUiCatalog }
+        : {}),
+      ...(previousFactory.uiChannelGuide !== undefined
+        ? { uiChannelGuide: previousFactory.uiChannelGuide }
+        : {}),
+      ...(nextOnPresentationError !== undefined
+        ? { onPresentationError: nextOnPresentationError }
+        : {}),
+      model: nextModel,
+      ...(nextCatalog !== undefined ? { models: nextCatalog } : {}),
+      store: previousFactory.store,
+      ...(previousFactory.attachments !== undefined
+        ? { attachments: previousFactory.attachments }
+        : {}),
+      sink: previousFactory.sink,
+      rolesPolicy: nextAuthorizer,
+      registry: previousFactory.registry,
+      agents: previousFactory.agents,
+      ...(nextConfig.actionApprovalMode !== undefined
+        ? { actionApprovalMode: nextConfig.actionApprovalMode }
+        : {}),
+      defaultAgentName: nextConfig.defaultAgent?.name ?? 'default',
+      ...(nextApprovalPolicy !== undefined ? { approvalPolicy: nextApprovalPolicy } : {}),
+      ...(nextPricing !== undefined ? { pricingStore: nextPricing } : {}),
+      ...(previousFactory.retriever !== undefined ? { retriever: previousFactory.retriever } : {}),
+      ...(nextConfig.retrievalTopK !== undefined
+        ? { retrievalTopK: nextConfig.retrievalTopK }
+        : {}),
+      ...(nextConfig.retrievalFilter !== undefined
+        ? { retrievalFilter: nextConfig.retrievalFilter }
+        : {}),
+      ...(nextConfig.toolTransientRetry !== undefined
+        ? { toolTransientRetry: nextConfig.toolTransientRetry }
+        : {}),
+      ...(nextConfig.historyWindow !== undefined
+        ? { historyWindow: nextConfig.historyWindow }
+        : {}),
+      ...(nextConfig.messageTimestamps !== undefined
+        ? { messageTimestamps: nextConfig.messageTimestamps }
+        : {}),
+      ...(nextConfig.skills !== undefined
+        ? {
+            skills: { ...nextConfig.skills, scopes: personalAgentScopes(nextConfig.skills.scopes) },
+          }
+        : {}),
+      ...(nextConfig.memory !== undefined
+        ? {
+            memory: { ...nextConfig.memory, scopes: personalAgentScopes(nextConfig.memory.scopes) },
+          }
+        : {}),
+      ...(previousFactory.memoryService !== undefined
+        ? { memoryService: previousFactory.memoryService }
+        : {}),
+      ...(nextConfig.inputProcessors !== undefined
+        ? { inputProcessors: nextConfig.inputProcessors }
+        : {}),
+      ...(nextConfig.outputProcessors !== undefined
+        ? { outputProcessors: nextConfig.outputProcessors }
+        : {}),
+    };
+
+    const previousServiceOptions = this.#serviceOptions;
+    const {
+      models: _previousModels,
+      config: _previousConfig,
+      actionProposals: _previousActionProposals,
+      ...keptServiceOptions
+    } = previousServiceOptions;
+    let nextActionProposals: ActionProposalService | undefined;
+    if (nextConfig.actionApprovalMode === 'independent') {
+      const store = this.#store;
+      if (store === null) {
+        throw new Error('[@adonis-agora/agent] reload(): no agent store is bound');
+      }
+      assertIndependentActionRuntime(
+        'independent',
+        store,
+        nextConfig.backgroundActorResolver,
+        previousServiceOptions.queue?.supported === true,
+      );
+      nextActionProposals = new ActionProposalService(
+        store,
+        nextApprovalPolicy,
+        nextConfig.actionProposalText,
+      );
+    }
+    const nextServiceOptions: AgentServiceOptions = {
+      ...keptServiceOptions,
+      config: nextConfig,
+      ...(nextCatalog !== undefined ? { models: nextCatalog } : {}),
+      ...(nextActionProposals !== undefined ? { actionProposals: nextActionProposals } : {}),
+    };
+
+    if (pricingRebuilt) await this.#ensureSchemaBestEffort(nextPricing, 'pricing store');
+    if (governanceRebuilt)
+      await this.#ensureSchemaBestEffort(nextGovernance, 'governance read-model');
+
+    // ── Atomic, synchronous swap: same service/factory/registry/store instances ──
+    describeModelThunk(nextConfig.model, nextModel);
+    this.#unregisterOwnedTools(this.#toolRegistry, this.#delegateTools);
+    this.#registerConfigTools(this.#toolRegistry, nextConfig, defaultRoles);
+    this.#registerAgentDefinitions(this.#agents, nextConfig);
+    this.#registerDelegateTools(this.#toolRegistry, this.#agents);
+    this.#factory.applyConfig(nextFactoryConfig);
+    service.applyOptions(nextServiceOptions);
+    this.#factoryConfig = nextFactoryConfig;
+    this.#serviceOptions = nextServiceOptions;
+    this.#activeConfig = nextConfig;
+    this.#pricingStore = nextPricing;
+    this.#governance = nextGovernance;
+    setTelescopeGovernanceQueries(nextGovernance);
+    this.#governanceConsole?.applyOptions({
+      queries: nextGovernance,
+      pricing: nextPricing,
+      actorDirectory: this.#actorDirectory,
+      tenancy: this.#tenancy,
+    });
+    if (this.#consoleCommands !== null) this.#consoleCommands.pricing = nextPricing;
+    this.#pricingCheck = {
+      models: describedModels(nextModel),
+      pricingStore: nextPricing,
+      config: nextConfig,
+    };
+    if (this.#started && this.app.getEnvironment() !== 'console') {
+      const previousRun = this.#pricingCheckRun ?? Promise.resolve();
+      this.#pricingCheckRun = previousRun.then(() => this.#checkPricing()).catch(() => undefined);
+    }
+    return nextConfig;
+  }
+
+  async #ensureSchemaBestEffort(owner: unknown, label: string): Promise<void> {
+    const ensureSchema = (owner as { ensureSchema?: unknown } | null | undefined)?.ensureSchema;
+    if (typeof ensureSchema !== 'function') return;
+    try {
+      await ensureSchema.call(owner);
+    } catch (error) {
+      console.warn(
+        `[@adonis-agora/agent] Could not provision the reloaded ${label} schema; it will be retried on first use.`,
+        error,
+      );
+    }
+  }
+
+  /**
+   * Refuse changes to the wiring that is fixed at boot (routes, providers, runner, store, sink,
+   * identity/tenancy, attachments, genui/mcp, workers) with a clear error. Everything the runtime
+   * can rebuild — model, catalog, config tools/agents, approval policy, pricing store, governance
+   * read-model, factory options — is reloadable instead.
+   */
+  #assertReloadable(previous: AgentConfig, next: AgentConfig): void {
+    for (const field of BOOT_ONLY_CONFIG_FIELDS) {
+      if (configFingerprint(previous[field]) !== configFingerprint(next[field])) {
+        throw new Error(
+          `[@adonis-agora/agent] reload() cannot change \`${field}\` in config/agent.ts; it is wired at boot — restart the app (the previous config is kept)`,
+        );
+      }
+    }
   }
 
   // ── resolution helpers ────────────────────────────────────────────────────
@@ -1687,7 +2035,6 @@ export default class AgentProvider {
     attachmentStaging: AttachmentStagingStore | undefined,
     governance: AgentGovernanceQueries | undefined,
     consoleAuthorize: AgentConsoleAuthorize | undefined,
-    pricingStore: AgentPricingStore | undefined,
     /** Read-side ref→label lookup; `null` when unbound, in which case rows keep their raw refs. */
     actorDirectory: ActorDirectory | null,
   ): Promise<void> {
@@ -1700,7 +2047,7 @@ export default class AgentProvider {
       maxBytes: declared.maxBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES,
       allowedContentTypes: declared.allowedContentTypes ?? DEFAULT_ALLOWED_ATTACHMENT_CONTENT_TYPES,
     };
-    const defaultAgentName = config.defaultAgent?.name ?? 'default';
+    const defaultAgentName = () => this.#currentConfig().defaultAgent?.name ?? 'default';
 
     // 1. POST /agent/chat — resolve actor, start the run, SSE-pipe the token stream. When the caller
     // continues an EXISTING thread (`body.threadId`), it must own it: otherwise an authenticated caller
@@ -1712,7 +2059,7 @@ export default class AgentProvider {
       // (e.g. one that reads the caller from the body) resolves the actor with it, else the global.
       const body = (ctx.request.body() ?? {}) as ChatBody;
       // A name a persona took over (`Persona.aliases`) is answered by the agent that owns it.
-      const named = body.agent ?? defaultAgentName;
+      const named = body.agent ?? defaultAgentName();
       const agentName =
         agents.get(named) !== undefined
           ? named
@@ -1858,7 +2205,7 @@ export default class AgentProvider {
     for (const adapter of [...(config.adapters ?? []), ...(this.#engine?.adapters?.() ?? [])]) {
       await adapter.mount({
         service,
-        defaultAgentName,
+        defaultAgentName: defaultAgentName(),
         ...(this.#genuiCatalog !== undefined ? { genuiCatalog: this.#genuiCatalog } : {}),
         post: (suffix, handler) => void router.post(p(suffix), handler),
         get: (suffix, handler) => void router.get(p(suffix), handler),
@@ -2091,12 +2438,13 @@ export default class AgentProvider {
         if (actor === null) return;
         return ctx.response.json(await service.toolCatalogForAllAgents(actor));
       }
-      if (agent !== undefined && agent !== defaultAgentName && agents.get(agent) === undefined) {
+      const currentDefaultAgent = defaultAgentName();
+      if (agent !== undefined && agent !== currentDefaultAgent && agents.get(agent) === undefined) {
         return ctx.response.notFound({ message: `No agent named "${agent}"` });
       }
       const actor = await this.#resolveActor(
         ctx,
-        resolveActorResolver(actorResolver, agents.get(agent ?? defaultAgentName)),
+        resolveActorResolver(actorResolver, agents.get(agent ?? currentDefaultAgent)),
       );
       if (actor === null) return;
       return ctx.response.json(await service.toolCatalog(actor, agent));
@@ -2371,10 +2719,10 @@ export default class AgentProvider {
     // a `/` and what the agent can reach cannot drift apart. No skills configured → an empty list.
     // `threadId` only ever reaches the host's own resolver and provider; nothing here reads the
     // thread, so an unknown id widens nothing.
-    const skills = config.skills;
     router.get(p('skills'), async (ctx: HttpContext) => {
       const actor = await this.#resolveActor(ctx, actorResolver);
       if (actor === null) return;
+      const skills = this.#currentConfig().skills;
       if (skills === undefined) return ctx.response.json([]);
       const threadId = ctx.request.qs().threadId;
       const offer = await offerSkills(skills, {
@@ -2393,24 +2741,24 @@ export default class AgentProvider {
     // nobody can inspect is one nobody can correct, and a belief nobody can delete is one the
     // deployment keeps whether or not it is true. That is also why `MemoryProvider.forget` is
     // required rather than optional.
-    const memory = config.memory;
     // DELIBERATELY IGNORES `maxMemories`. That ceiling is a budget on what one TURN carries;
     // applying it here would mean a person could not see — and so could not delete — a belief the
     // assistant is one write away from acting on again. Showing someone more than the model sees is
     // harmless; showing them less is the failure this endpoint exists to prevent. For the same
     // reason it never passes a query: a relevance selection is what a turn wants, not what a person
     // owed the whole picture wants.
-    const everyMemoryOf = (actor: Actor) =>
+    const everyMemoryOf = (actor: Actor, memory: MemoryConfig) =>
       offerMemories({
-        config: { ...(memory as MemoryConfig), maxMemories: Number.POSITIVE_INFINITY },
+        config: { ...memory, maxMemories: Number.POSITIVE_INFINITY },
         ctx: { actor, threadId: '' },
       });
 
     router.get(p('memories'), async (ctx: HttpContext) => {
       const actor = await this.#resolveActor(ctx, actorResolver);
       if (actor === null) return;
+      const memory = this.#currentConfig().memory;
       if (memory === undefined) return ctx.response.json([]);
-      return ctx.response.json((await everyMemoryOf(actor)).entries);
+      return ctx.response.json((await everyMemoryOf(actor, memory)).entries);
     });
 
     // Authorized against the actor's OWN resolved list, the same way a `skill` load is authorized
@@ -2419,11 +2767,14 @@ export default class AgentProvider {
     router.delete(p('memories/:id'), async (ctx: HttpContext) => {
       const actor = await this.#resolveActor(ctx, actorResolver);
       if (actor === null) return;
+      const memory = this.#currentConfig().memory;
       if (memory === undefined) {
         return ctx.response.notFound({ message: 'No memory is configured in this deployment.' });
       }
       const id = String(ctx.params.id);
-      const entry = (await everyMemoryOf(actor)).entries.find((candidate) => candidate.id === id);
+      const entry = (await everyMemoryOf(actor, memory)).entries.find(
+        (candidate) => candidate.id === id,
+      );
       if (entry === undefined) {
         return ctx.response.notFound({ message: `No memory with id "${id}".` });
       }
@@ -2451,7 +2802,7 @@ export default class AgentProvider {
           maxPerMessage: MAX_ATTACHMENTS_PER_MESSAGE,
         },
         models: { enabled: service.hasModelCatalog() },
-        quota: { enforced: config.quota !== undefined },
+        quota: { enforced: this.#currentConfig().quota !== undefined },
         identity: { anonymous: actorResolver instanceof AnonymousActorResolver },
         ...(this.#sandboxClient !== undefined ? { genui: { sandbox: this.#sandboxClient() } } : {}),
       };
@@ -2608,7 +2959,6 @@ export default class AgentProvider {
     // route a non-admin surface (e.g. a coordinator's chat) polls to discover its own suspended
     // tool calls, even when the cross-actor governance read-model below is ADMIN-only.
     if (governance !== undefined) {
-      const gov = governance;
       // GET /agent/approvals/mine — the authenticated actor's own pending HITL approvals, oldest
       // first. Cursor paging; no filter fields; sort fixed to `requestedAt`.
       router.get(p('approvals/mine'), async (ctx: HttpContext) => {
@@ -2618,6 +2968,10 @@ export default class AgentProvider {
           const qs = ctx.request.qs();
           await plainList(qs, 'requestedAt');
           const window = parseListWindow(qs, OWN_LIST_SIZES);
+          const gov = this.#governance;
+          if (gov === undefined) {
+            return { items: [], next: null };
+          }
           // With tenancy on, only the calls of the request's own tenant.
           const scope = service.tenantScope();
           const inbox = scope === undefined ? gov : gov.forTenants?.(scope);
@@ -2638,7 +2992,6 @@ export default class AgentProvider {
     // except the pricing writes. `from`/`to` are inclusive UTC days (`YYYY-MM-DD`), defaulting to
     // today. The lists page with `after`/`first` (default 50, at most 200).
     if (governance !== undefined) {
-      const governanceAll = governance;
       const g = (suffix: string) => p(`governance/${suffix}`);
       const range = (ctx: HttpContext) => {
         const today = new Date().toISOString().slice(0, 10);
@@ -2659,7 +3012,7 @@ export default class AgentProvider {
         const resolved = this.#consoleTenants(ctx, verdict.tenants);
         const ids =
           resolved.allowed === '*'
-            ? ((await governanceAll.listTenants?.()) ?? [])
+            ? ((await this.#governance?.listTenants?.()) ?? [])
             : [...resolved.allowed];
         const labels = await tenantLabels(ids);
         const own = currentTenantFilter(this.#tenancy);
@@ -2730,14 +3083,14 @@ export default class AgentProvider {
 
       // GET /agent/governance/spend/model — per-model token + cost rollup over the range.
       router.get(g('spend/model'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return ctx.response.json(await gov.spendByModel(range(ctx)));
       });
 
       // GET /agent/governance/spend/actor — per-actor token + cost rollup over the range.
       router.get(g('spend/actor'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return ctx.response.json(
           await withActorLabels(await gov.spendByActor(range(ctx)), actorDirectory),
@@ -2746,7 +3099,7 @@ export default class AgentProvider {
 
       // GET /agent/governance/usage/trend — the daily token + cost trend over the range.
       router.get(g('usage/trend'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return ctx.response.json(await gov.usageTrend(range(ctx)));
       });
@@ -2755,7 +3108,7 @@ export default class AgentProvider {
       // usage recorded outside them (`AgentService.recordUsage`) side by side. `501` when the bound
       // governance adapter predates features (an optional SPI method).
       router.get(g('spend/feature'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         if (gov.spendByFeature === undefined) {
           return ctx.response
@@ -2770,7 +3123,7 @@ export default class AgentProvider {
       // (ISO instants), actor?, feature?, reprice? (`false` → recorded cost only). `501`
       // when the bound adapter predates it.
       router.get(g('usage/breakdown'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         if (gov.usageBreakdown === undefined) {
           return ctx.response
@@ -2813,7 +3166,7 @@ export default class AgentProvider {
       // GET /agent/governance/tool-calls/recent — newest-first recent tool-call activity feed.
       // Cursor paging; no filter fields; sort fixed to `-createdAt`.
       router.get(g('tool-calls/recent'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return answerList(ctx, () => governanceToolCallsPage(gov, ctx.request.qs()));
       });
@@ -2821,7 +3174,7 @@ export default class AgentProvider {
       // GET /agent/governance/threads/recent — newest-first recent thread activity feed.
       // Cursor paging; no filter fields; sort fixed to `-lastActivityAt`.
       router.get(g('threads/recent'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return answerList(ctx, () => governanceThreadsPage(gov, actorDirectory, ctx.request.qs()));
       });
@@ -2830,7 +3183,7 @@ export default class AgentProvider {
       // usage rollup + recent runs/messages), or `null` when unknown. `501` when the bound governance
       // adapter predates `threadDetail` (an optional SPI method — a third-party adapter may omit it).
       router.get(g('threads/:id'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         const detail = await governanceThreadDetail(gov, actorDirectory, String(ctx.params.id));
         if (detail === undefined) {
@@ -2845,7 +3198,7 @@ export default class AgentProvider {
       // tool and model, common errors, UI cost per turn/day, time to first/complete frame). `501`
       // when the bound governance adapter does not record genui telemetry (optional SPI method).
       router.get(g('genui'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         if (gov.genuiStats === undefined) {
           return ctx.response
@@ -2870,7 +3223,7 @@ export default class AgentProvider {
       // `filter[agent]`, `filter[status]`, `filter[startedAt][gte|lte|between]` (UTC days); sort
       // fixed to `-startedAt`; forward cursor paging (`after` + `first`).
       router.get(g('runs'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return answerList(ctx, () => governanceRunsPage(gov, actorDirectory, ctx.request.qs()));
       });
@@ -2878,7 +3231,7 @@ export default class AgentProvider {
       // GET /agent/governance/runs/:id — one run's full trace (run + messages + tool calls +
       // approvals + usage), or null.
       router.get(g('runs/:id'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return ctx.response.json(
           await governanceRunDetail(gov, actorDirectory, String(ctx.params.id)),
@@ -2889,7 +3242,7 @@ export default class AgentProvider {
       // is the platform-wide inbox (every actor's pending calls); it is governance-gated. A caller that
       // only needs its OWN pending approvals uses `GET /agent/approvals/mine` instead.
       router.get(g('approvals/pending'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return answerList(ctx, () =>
           governancePendingApprovalsPage(gov, actorDirectory, ctx.request.qs()),
@@ -2898,14 +3251,14 @@ export default class AgentProvider {
 
       // GET /agent/governance/tools/stats — per-tool call/failure/rejection/latency rollup.
       router.get(g('tools/stats'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return ctx.response.json(await gov.perToolStats(optionalRange(ctx)));
       });
 
       // GET /agent/governance/reliability — success/failure/cancel rates + mean settled duration.
       router.get(g('reliability'), async (ctx: HttpContext) => {
-        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize, governanceAll);
+        const gov = await this.#consoleView(ctx, actorResolver, consoleAuthorize);
         if (gov === null) return;
         return ctx.response.json(await gov.runReliability(optionalRange(ctx)));
       });
@@ -2915,7 +3268,7 @@ export default class AgentProvider {
       // surface. Always mounted: with no pricing store bound (`pricingStore: false`) both routes
       // answer `501`, so a client can tell "not configured" apart from a missing route.
       {
-        const pricing = pricingStore;
+        const pricing = () => this.#pricingStore;
         const noPricing = (ctx: HttpContext) =>
           ctx.response.status(501).json({ message: 'no pricing store is configured' });
 
@@ -2932,8 +3285,9 @@ export default class AgentProvider {
                 : ctx.response.json((await app.pricing.listCurrentPrices()).map(toModelPriceDto)),
             );
           }
-          if (pricing === undefined) return noPricing(ctx);
-          return ctx.response.json((await pricing.listCurrentPrices()).map(toModelPriceDto));
+          const currentPricing = pricing();
+          if (currentPricing === undefined) return noPricing(ctx);
+          return ctx.response.json((await currentPricing.listCurrentPrices()).map(toModelPriceDto));
         });
 
         // POST /agent/governance/pricing — upsert one model's rate (atomic supersede; see
@@ -2944,7 +3298,7 @@ export default class AgentProvider {
           if (verdict === null) return;
           const picked = this.#pickedApp(ctx, verdict.apps);
           if (picked === null) return ctx.response.status(404).json({ message: 'unknown app' });
-          if (picked === undefined && pricing === undefined) return noPricing(ctx);
+          if (picked === undefined && pricing() === undefined) return noPricing(ctx);
           // The viewer's grant (authorize's `capabilities` / `access`) applies here as on another app.
           if (!viewerConsoleCapabilities(verdict).includes(PRICING_WRITE)) {
             return ctx.response.status(403).json({
@@ -2969,8 +3323,9 @@ export default class AgentProvider {
             });
           }
           // Narrowed for the compiler: the no-store case answered above.
-          if (pricing === undefined) return noPricing(ctx);
-          await pricing.upsertModelPrice(price);
+          const currentPricing = pricing();
+          if (currentPricing === undefined) return noPricing(ctx);
+          await currentPricing.upsertModelPrice(price);
           return ctx.response.json({ ok: true });
         });
       }
@@ -3215,7 +3570,6 @@ export default class AgentProvider {
     ctx: HttpContext,
     actorResolver: ActorResolver,
     consoleAuthorize: AgentConsoleAuthorize | undefined,
-    governance: AgentGovernanceQueries,
   ): Promise<AgentGovernanceQueries | null> {
     const verdict = await this.#consoleVerdict(ctx, actorResolver, consoleAuthorize);
     if (verdict === null) return null;
@@ -3229,6 +3583,13 @@ export default class AgentProvider {
     if (picked !== undefined) {
       const other = await this.#onApp(ctx, picked, async (app) => app.governance);
       return (other as AgentGovernanceQueries | undefined) ?? null;
+    }
+    const governance = this.#governance;
+    if (governance === undefined) {
+      ctx.response
+        .status(501)
+        .json({ error: 'not_configured', message: 'governanceQueries is off' });
+      return null;
     }
     if (!this.#tenancy.enabled) return governance;
     const { scope } = this.#consoleTenants(ctx, verdict.tenants);
@@ -3703,6 +4064,85 @@ function resumableStaging(
     return undefined;
   }
   return candidate as ResumableAttachmentStaging;
+}
+
+/**
+ * Config fields whose wiring is created once at boot (routes, runner/engine, store/sink, identity,
+ * attachments, genui/mcp, workers). `reload()` refuses a change to any of them; every other field
+ * is rebuilt by the provider and swapped in place.
+ */
+const BOOT_ONLY_CONFIG_FIELDS: ReadonlyArray<keyof AgentConfig> = [
+  'path',
+  'actorResolver',
+  'actorDirectory',
+  'adapters',
+  'engine',
+  'durable',
+  'store',
+  'stores',
+  'schema',
+  'sink',
+  'quota',
+  'tenancy',
+  'accountConsole',
+  'attachments',
+  'retriever',
+  'defaultRoles',
+  'genui',
+  'mcpServers',
+  'memoryEngine',
+  'actionApprovalMode',
+  'backgroundActorResolver',
+  'actionProposalWorker',
+  'dashboard',
+  'consoleCommands',
+  'emitDiagnostics',
+];
+
+/** Structural normalization for comparing boot-only config values across configProvider resolves. */
+function normalizedConfigValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === 'function') {
+    const descriptor = factoryDescriptorOf(value);
+    const stack = stackUsesOf(value);
+    return {
+      $fn: String(value),
+      ...(descriptor !== undefined ? { $descriptor: descriptor } : {}),
+      ...(stack.length > 0 ? { $stack: stack } : {}),
+    };
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[circular]';
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((entry) => normalizedConfigValue(entry, seen));
+  if (value instanceof Date) return { $date: value.toISOString() };
+  if (value instanceof RegExp) return { $regexp: String(value) };
+  const constructorName = (value as { constructor?: { name?: string } }).constructor?.name;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    out[key] = normalizedConfigValue((value as Record<string, unknown>)[key], seen);
+  }
+  return constructorName !== undefined && constructorName !== 'Object'
+    ? { $ctor: constructorName, ...out }
+    : out;
+}
+
+function configFingerprint(value: unknown): string {
+  return JSON.stringify(normalizedConfigValue(value, new WeakSet<object>()));
+}
+
+/**
+ * Did a config factory field change between two resolutions? Reference equality for instances and
+ * custom functions, plus built-in factory descriptors so a `configProvider` re-creating
+ * `pricingStores.lucid({...})` on every resolve compares equal when its options did not change.
+ */
+function sameFactoryValue(previous: unknown, next: unknown): boolean {
+  if (previous === next) return true;
+  if (typeof previous === 'function' && typeof next === 'function') {
+    const before = factoryDescriptorOf(previous);
+    const after = factoryDescriptorOf(next);
+    return before !== undefined && before === after;
+  }
+  return false;
 }
 
 /** Copy the resolved provider's LLM uses onto the `model` thunk the config holds. */

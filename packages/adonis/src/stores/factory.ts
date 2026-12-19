@@ -131,6 +131,49 @@ export function lucidStoreConnection(factory: unknown): string | null | undefine
   return value === undefined ? undefined : (value as string | null);
 }
 
+/**
+ * A built-in factory's stable identity across live config reloads: two `stores.lucid({ connection:
+ * 'pg' })` thunks created by separate `configProvider` resolutions compare equal even though they are
+ * different function objects, while a change of options compares unequal.
+ */
+const FACTORY_DESCRIPTOR = Symbol.for('@adonis-agora/agent:factory-descriptor');
+
+function tagFactory<T extends (...args: never[]) => unknown>(factory: T, description: string): T {
+  Object.defineProperty(factory, FACTORY_DESCRIPTOR, {
+    value: description,
+    enumerable: false,
+    configurable: true,
+  });
+  return factory;
+}
+
+/** The descriptor of a built-in factory (`stores.*`, `pricingStores.*`, `governanceQueries.*`), if any. */
+export function factoryDescriptorOf(factory: unknown): string | undefined {
+  if (typeof factory !== 'function') return undefined;
+  const value = (factory as unknown as Record<symbol, unknown>)[FACTORY_DESCRIPTOR];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** Stable JSON for a factory's config options, with object keys sorted. */
+function descriptorOptions(config: unknown): string {
+  const sort = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sort);
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.keys(value as Record<string, unknown>)
+          .sort()
+          .map((key) => [key, sort((value as Record<string, unknown>)[key])]),
+      );
+    }
+    return value;
+  };
+  try {
+    return JSON.stringify(sort(config ?? {}));
+  } catch {
+    return '[unserializable]';
+  }
+}
+
 /** Options for the Lucid-backed persistent store. */
 export interface LucidStoreConfig {
   /** Lucid connection name to use. Defaults to the `Database` default connection. */
@@ -174,10 +217,10 @@ export type MemoryStoreConfig = Record<string, never>;
 export const stores = {
   /** In-memory store — single-process, non-durable. Handy for tests and scratch/dev apps. */
   memory(_config: MemoryStoreConfig = {}): StoreFactory {
-    return async () => {
+    return tagFactory(async () => {
       const { InMemoryAgentStore } = await import('../testing/in-memory-store.js');
       return new InMemoryAgentStore();
-    };
+    }, 'stores:memory');
   },
 
   /** Persist threads/messages/tool-calls/usage in SQL via `@adonisjs/lucid`. */
@@ -198,7 +241,11 @@ export const stores = {
     };
     // Tag with the connection and schema so the provider can mirror them for pricing/governance.
     describeStackUse(factory, sqlUse(config.connection, 'chat history'));
-    return tagLucidStore(factory, config.connection, config.schema);
+    return tagLucidStore(
+      tagFactory(factory, `stores:lucid:${descriptorOptions(config)}`),
+      config.connection,
+      config.schema,
+    );
   },
 };
 
@@ -244,10 +291,10 @@ export interface LucidPricingConfig {
 export const pricingStores = {
   /** In-memory pricing table — for tests and the offline demo. */
   memory(): PricingFactory {
-    return async () => {
+    return tagFactory(async () => {
       const { InMemoryPricingStore } = await import('../testing/in-memory-pricing.js');
       return new InMemoryPricingStore();
-    };
+    }, 'pricing:memory');
   },
 
   /** Persist per-model prices in SQL (the `agent_model_pricing` table) via `@adonisjs/lucid`. */
@@ -264,7 +311,10 @@ export const pricingStores = {
         ...schemaOf(config.schema, ctx),
       });
     };
-    return describeStackUse(factory, sqlUse(config.connection, 'model pricing'));
+    return tagFactory(
+      describeStackUse(factory, sqlUse(config.connection, 'model pricing')),
+      `pricing:lucid:${descriptorOptions(config)}`,
+    );
   },
 };
 
@@ -338,7 +388,10 @@ export const governanceQueries = {
         ...schemaOf(config.schema, ctx),
       });
     };
-    return describeStackUse(factory, sqlUse(config.connection, 'governance'));
+    return tagFactory(
+      describeStackUse(factory, sqlUse(config.connection, 'governance')),
+      `governance:lucid:${descriptorOptions(config)}`,
+    );
   },
 };
 

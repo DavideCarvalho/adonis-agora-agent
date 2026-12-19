@@ -23,13 +23,28 @@ export class GovernanceUnavailableError extends Error {
  */
 export class AgentGovernanceConsole {
   constructor(
-    private readonly options: {
+    private options: {
       queries: AgentGovernanceQueries | undefined;
       pricing: AgentPricingStore | undefined;
       actorDirectory: ActorDirectory | null;
       tenancy: ResolvedAgentTenancy;
     },
   ) {}
+
+  /**
+   * Point the console at the next generation's read-model/pricing after a live config reload, on the
+   * same instance bound in the container (`agent:*` commands keep working).
+   *
+   * @internal
+   */
+  applyOptions(options: {
+    queries: AgentGovernanceQueries | undefined;
+    pricing: AgentPricingStore | undefined;
+    actorDirectory: ActorDirectory | null;
+    tenancy: ResolvedAgentTenancy;
+  }): void {
+    this.options = options;
+  }
 
   get actorDirectory(): ActorDirectory | null {
     return this.options.actorDirectory;

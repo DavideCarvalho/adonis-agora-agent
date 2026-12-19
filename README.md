@@ -70,6 +70,73 @@ the checkpoints on either side stay sequential in call order.
 `historyWindow` bounds how much of a thread rides into a turn — a message count, a token budget, or
 both, optionally folding what it left out into a leading summary.
 
+## Live config reload (no redeploy)
+
+`config/agent.ts` can stay a plain `defineConfig({...})` object, or export a `configProvider` from
+`@adonisjs/core` so its values are resolved from another source (a config server,
+`@adonis-agora/config`) at boot and again on every reload:
+
+```ts
+// config/agent.ts
+import { configProvider } from '@adonisjs/core'
+import configService from '@adonis-agora/config/services/main'
+import { defineConfig, defineTool, pricingStores, stores } from '@adonis-agora/agent'
+
+export default configProvider.create(async () =>
+  defineConfig({
+    model: () => buildModelFrom(configService.agent.model), // thunk re-runs on reload
+    store: 'lucid',
+    stores: { lucid: stores.lucid() },
+    pricingStore: pricingStores.lucid(),
+    tools: [defineTool({ name: 'ping', kind: 'read', description: 'Ping', input: z.object({}) }, async () => 'pong')],
+    models: configService.agent.models, // fixed ModelCatalogView or ModelCatalog
+    approvalPolicy: { ttlMs: configService.agent.approvalTtlMs },
+    defaultAgent: { name: 'assistant', systemPrompt: configService.agent.systemPrompt },
+  })
+)
+```
+
+The main service is the `AgentService` singleton bound by `AgentProvider`; it exposes
+`reload(nextConfig?)`:
+
+```ts
+// A preloaded start file, or your own provider's start() hook.
+import config from '@adonis-agora/config/services/main'
+import agent from '@adonis-agora/agent/services/main'
+
+config.onChange('agent.*', () => {
+  void agent.reload().catch((error) => {
+    console.warn('invalid agent config; keeping the previous one', error)
+  })
+})
+```
+
+Without arguments `reload()` re-resolves `config/agent.ts` (`configProvider.resolve` runs again, then
+`defineConfig` and the provider's checks); with an argument it validates and applies that config
+directly. The next model (its thunk runs again), model catalog, config-level `tools` and
+delegate tools, `defaultAgent`/`agents`, `authorizer`/`rolesPolicy`/`emptyRoles`, `approvalPolicy`,
+`actionProposalText`, `pricingStore`/`priceCatalog`, `governanceQueries` (the read-model is rebuilt
+and swapped into the routes, governance console and Telescope registry), `onPresentationError`, and
+the shared runtime options (`historyWindow`, `toolTransientRetry`, `messageTimestamps`, `skills`,
+`memory`, `inputProcessors`, `outputProcessors`, `retrievalTopK`, `retrievalFilter`) are built and
+validated before swapping atomically **on the same `AgentService`, `AgentDepsFactory`,
+`ToolRegistry`, `AgentRegistry`, store, sink and runner instances**. If resolution, validation or a
+factory throws, the promise rejects and the previous config keeps serving; `reload()` returns the
+applied config. In-flight in-process turns keep the deps they started with, while the next turn uses
+the new generation (a durable workflow rebuilt from a replay uses the reloaded config, so reload
+between turns when a running workflow's prompt/model must stay pinned).
+
+Boot-only wiring is refused with an error naming the field, keeping the previous config:
+`path`, `actorResolver`, `actorDirectory`, `adapters`, `engine`, `durable`, `store`/`stores`/`schema`,
+`sink`, `quota`, `tenancy`, `accountConsole`, `attachments`, `retriever`, `defaultRoles` (discovered
+tools are stamped at boot), `genui`, `mcpServers`, `memoryEngine`, `actionApprovalMode`,
+`backgroundActorResolver`, `actionProposalWorker`, `dashboard` and `consoleCommands`. Tools
+discovered from `app/agent_tools`, MCP tools and `genui` tools imported at boot stay registered;
+only the config-level `tools` array and delegate tools are replaced. `priceCatalog` seeding runs in
+the background after a reload just like at boot. The `dashboard_provider` reads its block at boot,
+so changing `dashboard` needs a restart; the Telescope governance registry is updated when
+`governanceQueries`/`pricingStore` reload.
+
 ## Independent approvals
 
 Pending actions can release the chat turn, accept authenticated decisions by button, text or

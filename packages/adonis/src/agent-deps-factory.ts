@@ -240,7 +240,22 @@ export interface AgentDepsFactoryConfig {
  * own prompt, personas, tool allow-list and step budget. Model/store/sink/roles are shared.
  */
 export class AgentDepsFactory {
-  constructor(private readonly config: AgentDepsFactoryConfig) {}
+  constructor(private config: AgentDepsFactoryConfig) {}
+
+  /**
+   * Replace the shared config in place (live config reload). In-flight turns already hold the deps
+   * bundle they were started with; the next `forAgent()` call builds from the new config.
+   *
+   * @internal
+   */
+  applyConfig(config: AgentDepsFactoryConfig): void {
+    this.config = config;
+  }
+
+  /** The config the factory currently builds deps from. */
+  get currentConfig(): AgentDepsFactoryConfig {
+    return this.config;
+  }
 
   /** Every registered agent definition, in registration order. */
   agentDefinitions(): AgentDefinition[] {

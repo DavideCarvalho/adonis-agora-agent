@@ -19,4 +19,12 @@ export class AgentRegistry {
   list(): AgentDefinition[] {
     return [...this.definitions.values()];
   }
+
+  /** Replace every definition in place (live config reload keeps this same registry instance). */
+  replaceAll(definitions: Iterable<AgentDefinition>): void {
+    this.definitions.clear();
+    for (const definition of definitions) {
+      this.register(definition);
+    }
+  }
 }
