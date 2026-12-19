@@ -410,7 +410,8 @@ export class FederatedAppError extends Error {
  */
 export function agentConsoleCommandHandler(options: {
   service: AgentService;
-  pricing?: AgentPricingStore | undefined;
+  /** The configured pricing store, or a getter read on every command (live config reload). */
+  pricing?: AgentPricingStore | (() => AgentPricingStore | undefined) | undefined;
   /** Take actions (decide, upsertPrice) from another console. Default `false`: refuse them. */
   actions?: boolean | undefined;
   /** This app's partition: a verified token must be for it. */
@@ -499,7 +500,8 @@ export function agentConsoleCommandHandler(options: {
       const { status, message, code } = outcome.refusal;
       throw Object.assign(new Error(message), { status, ...(code !== undefined ? { code } : {}) });
     }
-    if (options.pricing === undefined) {
+    const pricing = typeof options.pricing === 'function' ? options.pricing() : options.pricing;
+    if (pricing === undefined) {
       throw Object.assign(new Error('no pricing store is configured'), { status: 501 });
     }
     const price = parseModelPriceInput(command.args[0]);
@@ -509,7 +511,7 @@ export function agentConsoleCommandHandler(options: {
     options.log?.(
       `[@adonis-agora/agent] federated console: upsertPrice ${price.modelId} by ${by}${via}`,
     );
-    await options.pricing.upsertModelPrice(price);
+    await pricing.upsertModelPrice(price);
     return { ok: true };
   };
 }

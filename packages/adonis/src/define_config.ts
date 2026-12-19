@@ -549,8 +549,138 @@ export interface AgentConsoleCommandsConfig {
   secret?: string | { release(): string };
 }
 
-/** Identity helper giving `config/agent.ts` full type-checking. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate the shape `defineConfig` accepts before the provider builds anything from it. Covers the
+ * container-level values (routes, tools, agents, approval rules) so a reload rejects a malformed
+ * config with a clear error instead of partially applying it; provider-dependent checks (model
+ * resolution, catalog membership, schema provisioning, independent-action runtime, dashboard apps)
+ * run in the provider before the swap.
+ */
+function validateAgentConfig(config: AgentConfig): void {
+  const configError = (message: string) =>
+    new Error(`[@adonis-agora/agent] config/agent.ts: ${message}`);
+  const fail = (message: string): never => {
+    throw configError(message);
+  };
+  if (!isPlainRecord(config)) fail('expected an object');
+  if (config.path !== undefined && (typeof config.path !== 'string' || config.path.trim() === '')) {
+    fail('`path` must be a non-empty string');
+  }
+  if (config.durable !== undefined && typeof config.durable !== 'boolean') {
+    fail('`durable` must be a boolean');
+  }
+  if (
+    config.store !== undefined &&
+    typeof config.store !== 'string' &&
+    !isPlainRecord(config.store)
+  ) {
+    fail('`store` must be a string naming an entry of `stores`');
+  }
+  if (config.stores !== undefined && !isPlainRecord(config.stores)) {
+    fail('`stores` must be an object of store factories');
+  }
+  if (
+    config.defaultRoles !== undefined &&
+    (!Array.isArray(config.defaultRoles) ||
+      config.defaultRoles.some((role) => typeof role !== 'string'))
+  ) {
+    fail('`defaultRoles` must be an array of strings');
+  }
+  if (
+    config.emptyRoles !== undefined &&
+    config.emptyRoles !== 'allow' &&
+    config.emptyRoles !== 'deny'
+  ) {
+    fail("`emptyRoles` must be 'allow' or 'deny'");
+  }
+  if (config.defaultAgent !== undefined) {
+    if (!isPlainRecord(config.defaultAgent)) fail('`defaultAgent` must be an object');
+    if (
+      config.defaultAgent.name !== undefined &&
+      (typeof config.defaultAgent.name !== 'string' || config.defaultAgent.name.trim() === '')
+    ) {
+      fail('`defaultAgent.name` must be a non-empty string');
+    }
+  }
+  if (config.agents !== undefined) {
+    if (!Array.isArray(config.agents)) fail('`agents` must be an array');
+    const names = new Set<string>();
+    for (const [index, definition] of config.agents.entries()) {
+      if (!isPlainRecord(definition)) fail(`agents[${index}] must be an object`);
+      if (typeof definition.name !== 'string' || definition.name.trim() === '') {
+        fail(`agents[${index}].name must be a non-empty string`);
+      }
+      if (names.has(definition.name)) fail(`agent "${definition.name}" is defined more than once`);
+      names.add(definition.name);
+    }
+  }
+  if (config.tools !== undefined) {
+    if (!Array.isArray(config.tools)) fail('`tools` must be an array');
+    for (const [index, tool] of config.tools.entries()) {
+      if (!isPlainRecord(tool) || !isPlainRecord(tool.spec)) {
+        fail(`tools[${index}] must be a defineTool() result ({ spec, handler })`);
+      }
+      if (typeof tool.spec.name !== 'string' || tool.spec.name.trim() === '') {
+        fail(`tools[${index}].spec.name must be a non-empty string`);
+      }
+      if (typeof tool.handler !== 'object' || tool.handler === null) {
+        fail(`tools[${index}].handler must be a tool handler`);
+      }
+    }
+  }
+  if (config.models !== undefined && !isPlainRecord(config.models)) {
+    fail('`models` must be a ModelCatalog or a ModelCatalogView');
+  }
+  if (config.approvalPolicy !== undefined) {
+    if (!isPlainRecord(config.approvalPolicy)) {
+      fail('`approvalPolicy` must be an ApprovalPolicy or an ApprovalRules object');
+    }
+    const policy = config.approvalPolicy as { ttlMs?: unknown; tools?: unknown };
+    if (
+      policy.ttlMs !== undefined &&
+      (typeof policy.ttlMs !== 'number' || !Number.isFinite(policy.ttlMs) || policy.ttlMs < 0)
+    ) {
+      fail('`approvalPolicy.ttlMs` must be a non-negative number');
+    }
+    if (policy.tools !== undefined) {
+      const tools = policy.tools;
+      if (!isPlainRecord(tools)) throw configError('`approvalPolicy.tools` must be an object');
+      for (const [name, rule] of Object.entries(tools)) {
+        if (!isPlainRecord(rule)) {
+          throw configError(`approvalPolicy.tools.${name} must be an object`);
+        }
+        const ttlMs = (rule as { ttlMs?: unknown }).ttlMs;
+        if (
+          ttlMs !== undefined &&
+          (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs < 0)
+        ) {
+          fail(`approvalPolicy.tools.${name}.ttlMs must be a non-negative number`);
+        }
+      }
+    }
+  }
+  if (
+    config.actionApprovalMode !== undefined &&
+    config.actionApprovalMode !== 'blocking' &&
+    config.actionApprovalMode !== 'independent'
+  ) {
+    fail("`actionApprovalMode` must be 'blocking' or 'independent'");
+  }
+  if (
+    config.maxSteps !== undefined &&
+    (!Number.isInteger(config.maxSteps) || config.maxSteps < 1)
+  ) {
+    fail('`maxSteps` must be a positive integer');
+  }
+}
+
+/** Identity helper giving `config/agent.ts` full type-checking (and basic shape validation). */
 export function defineConfig(config: AgentConfig): AgentConfig {
+  validateAgentConfig(config);
   return config;
 }
 

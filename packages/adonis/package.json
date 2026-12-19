@@ -38,6 +38,11 @@
       "import": "./dist/src/index.js",
       "default": "./dist/src/index.js"
     },
+    "./services/main": {
+      "types": "./dist/services/main.d.ts",
+      "import": "./dist/services/main.js",
+      "default": "./dist/services/main.js"
+    },
     "./ai-sdk": {
       "types": "./dist/src/ai-sdk/index.d.ts",
       "import": "./dist/src/ai-sdk/index.js",

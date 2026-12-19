@@ -23,6 +23,7 @@ import {
 } from './attachment-limits.js';
 import type { ChatQueueService } from './chat-queue-service.js';
 import { RunNotActiveError, settleDeadRun } from './dead-run.js';
+import type { AgentConfig } from './define_config.js';
 import { readElicitationQuestions, validateElicitationAnswer } from './elicitation-input.js';
 import type { MemoryService } from './memory/memory-service.js';
 import { normalizeSentAt } from './message-timestamps.js';
@@ -251,6 +252,8 @@ export interface AgentServiceOptions {
   tenancy?: ResolvedAgentTenancy;
   /** Structured memory service (`memoryEngine` in `config/agent.ts`), when configured. */
   memory?: MemoryService;
+  /** The resolved `config/agent.ts` this service currently serves (set by the provider). */
+  config?: AgentConfig;
 }
 
 /** A send's attachments were refused — `status` is what the chat route answers (`403`, `501`). */
@@ -287,11 +290,13 @@ export class AttachmentInventoryError extends Error {
 }
 
 export class AgentService {
+  #reloadHandler: ((nextConfig?: unknown) => Promise<AgentConfig>) | undefined;
+
   constructor(
-    private readonly runner: AgentRunner,
-    private readonly store: AgentStore,
-    private readonly deps: AgentDepsFactory,
-    private readonly options: AgentServiceOptions = {},
+    private runner: AgentRunner,
+    private store: AgentStore,
+    private deps: AgentDepsFactory,
+    private options: AgentServiceOptions = {},
   ) {
     const mode =
       typeof deps.actionApprovalMode === 'function' ? deps.actionApprovalMode() : 'blocking';
@@ -303,6 +308,53 @@ export class AgentService {
     );
     if (mode === 'independent' && !options.actionProposals)
       throw new Error('Independent action decision service is required');
+  }
+
+  /** The resolved `config/agent.ts` this service currently serves (`undefined` when hand-built). */
+  get config(): AgentConfig | undefined {
+    return this.options.config;
+  }
+
+  /**
+   * Replaces the runtime options in place (the provider calls this on reload so routes, providers
+   * and app code holding this same `AgentService` see the new config).
+   *
+   * @internal
+   */
+  applyOptions(options: AgentServiceOptions): void {
+    this.options = options;
+  }
+
+  /**
+   * Binds the provider reload entry point. Kept on the instance so the service stays the same
+   * singleton app code already holds.
+   *
+   * @internal
+   */
+  bindReload(handler: (nextConfig?: unknown) => Promise<AgentConfig>): void {
+    this.#reloadHandler = handler;
+  }
+
+  /**
+   * Reload `config/agent.ts` in place (no redeploy). Without an argument the provider re-resolves
+   * the stored config source (a `configProvider` included); with an argument it validates and
+   * applies that config directly. The provider builds and validates the next model, catalog,
+   * tools, approval policy, pricing store and governance read-model before swapping them
+   * atomically on this same service instance; an invalid config or a boot-only change throws and
+   * keeps the previous config working.
+   *
+   * ```ts
+   * const agent = await app.container.make(AgentService)
+   * await agent.reload()
+   * ```
+   */
+  async reload(nextConfig?: AgentConfig): Promise<AgentConfig> {
+    if (!this.#reloadHandler) {
+      throw new Error(
+        '[@adonis-agora/agent] reload() is only available on the AgentService bound by AgentProvider (config/agent.ts)',
+      );
+    }
+    return this.#reloadHandler(nextConfig);
   }
 
   /**

@@ -30,6 +30,7 @@
     "src/**/*.ts",
     "src/**/*.tsx",
     "providers/**/*.ts",
+    "services/**/*.ts",
     "commands/**/*.ts",
     "configure.ts",
     "stubs/main.ts"
