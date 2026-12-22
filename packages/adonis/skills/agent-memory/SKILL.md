@@ -93,13 +93,15 @@ Source: `packages/adonis/docs/memory/structured-memory.mdx`.
 ### Pattern 2 — erase a person
 
 One bank per person: `purgeBank(bankId)` erases everything. In shared banks, `forgetByTag({ tag })`
-deletes the units, mental models and suppressions with the tag, and the entities nothing else
-mentions. Delete or stop retaining the source first, or its facts come back.
+deletes the units, mental models, suppressions and kept files with the tag, and the entities nothing
+else mentions. Delete or stop retaining the source first, or its facts come back.
 
 Source: `packages/adonis/docs/memory/forgetting.mdx`.
 
-With `memoryEngine.person: { banks, tags }`, `memory.erasePerson(id)` does both, and `memoryEngine.eraseOn`
-runs it when an account is deleted: `'authkit'`, or `{ event, personId }` for an event the app emits.
+With `memoryEngine.person: { banks, tags }` (functions of the person id returning bank ids and tags),
+`memory.erasePerson(id)` purges those banks and forgets those tags, and `memoryEngine.eraseOn` runs it
+when an account is deleted: `'authkit'`, or `{ event, personId: (payload) => id }` for an event the
+app emits.
 
 ### Pattern 3 — change the embedding model
 
@@ -115,9 +117,11 @@ Build `resolveBank` with `memoryScope({ bank, write, read: { 'channel:managers':
 `read` maps each tag to the permission that reveals it. `can` is any
 `(actor, permission, context) => boolean | Promise<boolean>`, or `authzMemoryPermissions({ authz })` from
 `@adonis-agora/agent/authz`. Remember files with `memory.retainFile({ bankId, name, contentType,
-bytes })`; `memoryEngine.files: memoryFiles.drive({ disk })` or `memoryFiles.media()` keeps them, and
-`memory.openFile({ bankId, sourceId: hit.sourceId, scopeFilter })` answers a link. PDFs need a reader
-in `fileText`.
+bytes })`; `memoryEngine.files: memoryFiles.drive({ disk })`, `memoryFiles.media()` or a
+`MemoryFileStore` keeps them. `memory.openFile({ bankId, sourceId: hit.sourceId, scopeFilter })`
+answers `{ name, contentType, size, url }` or `null` for a file the reader may not see, and
+`memory.readFile(...)` with the same input answers `{ name, contentType, bytes }` or `null`. Files
+are deleted with their last fact. PDFs need a reader in `fileText`.
 
 Source: `packages/adonis/docs/memory/integrations.mdx`.
 
