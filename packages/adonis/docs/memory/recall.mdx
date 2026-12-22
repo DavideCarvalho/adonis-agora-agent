@@ -34,7 +34,7 @@ export async function launchMemories(memory: MemoryService) {
 | --- | --- | --- |
 | **Meaning** | paraphrases | cosine similarity between the query's vector and each memory's |
 | **Text** | names, codes, exact words | the query's words without stop words (English, Portuguese, Spanish). PostgreSQL uses a full-text index with no stemming, so "launches" does not match "launch" |
-| **Graph** | memories about someone or something named in the query | an entity's name or alias in the query, as whole words, then the units that mention it, then links from those, up to 2 hops |
+| **Graph** | memories about someone or something named in the query | an entity's name or alias in the query, as whole words, then the 200 newest units that mention it, then links from those, up to 2 hops. With a [reranker](#reranking), also what shares entities or links with the 5 closest units in meaning |
 | **Time** | memories from a period | a `timeRange` you pass, or a period named in the query |
 
 The periods recognized in a query are an ISO date (`2026-05-04`) or month (`2026-05`), and these words in English and Portuguese: today, yesterday, last week, past week, last month, past month. They are generous windows counted back from now ("last week" is the last 10 days), not calendar weeks. Anything else ("in spring", "two years ago") is ignored, so pass `timeRange`:
@@ -55,7 +55,7 @@ A period favors the memories inside it. It is not a filter: a strong match from 
 
 ## How results are combined
 
-1. **Candidates.** Each database search brings at most 100.
+1. **Candidates.** Each database search brings at most 100, plus the reader's 200 most recent mental models.
 2. **Fusion.** Each search ranks its candidates, and a memory scores the sum of `weight / (60 + rank)` over the searches that found it (reciprocal rank fusion). The weights are 1.2 for meaning, 1.1 for graph, 1.0 for text, and 0.25 for time, or 0.9 when there is a period. Being found by several searches counts more than being first in one.
 3. **Relevance.** A memory has to be found by meaning, text or graph, or fall inside the period. Being recent is only a tie-breaker. Pinned units (`remember({ pinned: true })`) always enter and get a boost.
 4. **Reranking**, if there is a [`reranker`](#reranking).
@@ -90,7 +90,20 @@ The recalled block tells the model that memories can be wrong and that what the 
 
 ## Reranking
 
-A reranker reads the query and each candidate together, which orders them better than fusion alone and costs one more request. It gets twice the `limit` in candidates. Pass any [`Reranker`](/docs/agent/retrieval/rag#the-seams):
+A reranker reads the query and each candidate together, which finds paraphrases better than fusion alone. It gets twice the `limit` in candidates, and its order and the fusion's count the same. With one, recall also follows the graph from the facts closest in meaning, so "is anything blocking what Marina runs?" can reach a fact about her project that never mentions her.
+
+`'local'` runs a multilingual cross-encoder in your process, with no key. It needs `@huggingface/transformers`, downloads about 280 MB on first use (keep it on a Drive disk with `cache`, like the [local embeddings](/docs/agent/memory/production#embeddings)), and added 0.15 to 0.45 seconds per recall in our tests:
+
+```ts title="config/agent.ts"
+import { structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  embeddings: 'local',
+  reranker: 'local',
+})
+```
+
+Or pass any [`Reranker`](/docs/agent/retrieval/rag#the-seams):
 
 ```ts title="config/agent.ts"
 import { HttpReranker } from '@adonis-agora/agent'

@@ -597,7 +597,8 @@ export interface AgentStructuredMemoryConfig {
   /**
    * Last word on what auto-retain sends to extraction. Return the (possibly redacted) transcript,
    * or `null` to skip retaining this turn (e.g. a consultation, an exhausted quota). Runs after
-   * the turn, inside the retain step; a throw skips the retain like any other retain failure.
+   * the turn, inside the retain step, once per part of the conversation and once for the few messages
+   * before it that the extraction model reads as context; a throw skips the retain like any other retain failure.
    */
   beforeRetain?: (input: {
     content: string;

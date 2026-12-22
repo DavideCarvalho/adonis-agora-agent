@@ -1,6 +1,7 @@
 import type { EmbeddingProvider } from '../spi/embedding-provider.js';
 import { InProcessMemoryDispatcher } from './dispatchers.js';
 import { InMemoryMemoryStore } from './in-memory-store.js';
+import { localReranker } from './local-reranker.js';
 import { LucidMemoryStore } from './lucid-store.js';
 import { MemoryService } from './memory-service.js';
 import type { MemoryEngineOptions, MemoryStore } from './types.js';
@@ -35,12 +36,20 @@ export {
   type ExtractMemoriesArgs,
   extractMemoriesFromContent,
   parseJsonObject,
+  splitForExtraction,
 } from './extraction.js';
 export {
   createGovernanceMemoryHandlers,
   type GovernanceMemoryHttpResponse,
 } from './governance-routes.js';
 export { InMemoryMemoryStore } from './in-memory-store.js';
+export {
+  DEFAULT_LOCAL_RERANKER_MODEL,
+  type LocalRerankerOptions,
+  localReranker,
+  type MemoryRerankerSetting,
+  resolveMemoryReranker,
+} from './local-reranker.js';
 export { LucidMemoryStore, type LucidMemoryStoreOptions } from './lucid-store.js';
 export {
   type AsMemoryProviderOptions,
@@ -165,8 +174,14 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     modelProvider: options.modelProvider,
     extractionModel: options.extractionModel,
     reflectionModel: options.reflectionModel,
-    reranker: options.reranker,
+    reranker:
+      options.reranker === 'local'
+        ? localReranker()
+        : options.reranker && 'provider' in options.reranker
+          ? localReranker(options.reranker)
+          : options.reranker,
     maxExtractFacts: options.maxExtractFacts,
+    retainChunkSize: options.retainChunkSize,
     defaultMaxTokens: options.defaultMaxTokens,
     autoRetain: options.autoRetain,
     debounceMs: options.debounceMs,

@@ -9,6 +9,7 @@ import type {
   ListUnitsResult,
   MemoryBank,
   MemoryBankStats,
+  MemoryCandidateQuery,
   MemoryEntity,
   MemoryEntityMention,
   MemoryEntityType,
@@ -36,6 +37,17 @@ function slugify(value: string): string {
 function matchesTenant(recordTenantId: string | null, filterTenantId?: string | null): boolean {
   if (filterTenantId === undefined) return true;
   return recordTenantId === filterTenantId;
+}
+
+function isCandidate(unit: MemoryUnit, query: MemoryCandidateQuery): boolean {
+  return (
+    unit.bankId === query.bankId &&
+    unit.deletedAt === null &&
+    matchesTenant(unit.tenantId, query.tenantId) &&
+    query.kinds.includes(unit.kind) &&
+    (query.includeSuperseded || unit.validUntil === null) &&
+    matchesScopeFilter(unit.scopeTags, query.scopeFilter)
+  );
 }
 
 function isDocumentPart(documentId: string | null, whole: string): boolean {
@@ -619,7 +631,11 @@ export class InMemoryMemoryStore implements MemoryStore {
     return map;
   }
 
-  async getUnitIdsByEntityIds(bankId: string, entityIds: readonly string[]): Promise<string[]> {
+  async getUnitIdsByEntityIds(
+    bankId: string,
+    entityIds: readonly string[],
+    candidates?: MemoryCandidateQuery,
+  ): Promise<string[]> {
     const unitIds = new Set<string>();
     for (const entityId of entityIds) {
       const entity = this.#entities.get(entityId);
@@ -633,7 +649,32 @@ export class InMemoryMemoryStore implements MemoryStore {
         }
       }
     }
-    return [...unitIds];
+    if (!candidates) return [...unitIds];
+    return [...unitIds]
+      .map((id) => this.#units.get(id)!)
+      .filter((unit) => isCandidate(unit, candidates))
+      .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
+      .slice(0, candidates.limit)
+      .map((unit) => unit.id);
+  }
+
+  async relatedUnitIds(
+    seedUnitIds: readonly string[],
+    candidates: MemoryCandidateQuery,
+  ): Promise<Map<string, number>> {
+    const seeds = new Set(seedUnitIds);
+    const scores = new Map<string, number>();
+    for (const entityId of new Set(
+      seedUnitIds.flatMap((id) => [...(this.#unitEntities.get(id) ?? [])]),
+    )) {
+      const weight = 1 / (1 + (this.#entities.get(entityId)?.mentionCount ?? 0));
+      for (const id of this.#entityUnits.get(entityId) ?? []) {
+        const unit = this.#units.get(id);
+        if (seeds.has(id) || !unit || !isCandidate(unit, candidates)) continue;
+        scores.set(id, (scores.get(id) ?? 0) + weight);
+      }
+    }
+    return new Map([...scores].sort((a, b) => b[1] - a[1]).slice(0, candidates.limit));
   }
 
   async insertLinks(links: Array<Omit<MemoryLink, 'createdAt'>>): Promise<void> {

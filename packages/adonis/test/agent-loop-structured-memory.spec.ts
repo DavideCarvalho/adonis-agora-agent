@@ -253,4 +253,29 @@ describe('agent loop with structured memory', () => {
       items.length,
     );
   });
+
+  it('a later part of a conversation is read with the messages before it, also reviewed', async () => {
+    const service = new MemoryService({ store: new InMemoryMemoryStore() });
+    const retained: Array<{ content: string; precedingText?: string }> = [];
+    const retain = service.retain.bind(service);
+    service.retain = async (input) => {
+      retained.push(input);
+      return retain(input);
+    };
+    await conversation(service, 11, {
+      structuredMemory: {
+        service,
+        config: {
+          resolveBank: () => ({ bankId: 'long' }),
+          autoRetain: 'after_turn',
+          beforeRetain: ({ content }) => content.replaceAll('statement', '[redacted]'),
+        },
+      },
+    });
+    const last = retained.at(-1)!;
+    expect(last.content).toContain('user [redacted] 10.');
+    expect(last.precedingText).toContain('user [redacted] 9.');
+    expect(last.precedingText).not.toContain('user [redacted] 7.');
+    expect(retained[0]!.precedingText).toBeUndefined();
+  });
 });

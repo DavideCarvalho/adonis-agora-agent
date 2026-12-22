@@ -25,6 +25,16 @@ const RRF_K = 60;
 const CANDIDATES_PER_LEG = 100;
 /** Without a vector index, recall ranks this many of the bank's most recent units in process. */
 const SCAN_WINDOW = 500;
+/** Mental models ranked per recall, the most recently written the caller can see. */
+const MENTAL_MODEL_WINDOW = 200;
+/** Units taken per recall for the entities the query names, newest first. */
+const NAMED_UNITS = 200;
+/** How many of the closest units in meaning the graph is followed from. */
+const GRAPH_SEEDS = 5;
+/** Fusion weight of a unit found that way (1.1 for one about someone the query names). */
+const RELATED_WEIGHT = 0.5;
+/** Smooths the mix of the reranker's order with the fusion's (lower = the top counts more). */
+const RERANK_K = 10;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Approximate token count (conservative 4 chars/token) for budget enforcement. */
@@ -125,6 +135,19 @@ export function matchQueryEntities(
       candidates.has(normalizeEntityName(name)),
     ),
   );
+}
+
+/** Cosine similarity, or 0 for a vector of another model or width. */
+function similarityTo(
+  query: number[],
+  embedded: { embedding: number[] | null; embeddingModel?: string | null },
+  model: string | undefined,
+): number {
+  if (!embedded.embedding || embedded.embedding.length !== query.length) return 0;
+  if (model !== undefined && embedded.embeddingModel != null && embedded.embeddingModel !== model) {
+    return 0;
+  }
+  return cosineSimilarity(query, embedded.embedding);
 }
 
 /** BM25-style IDF-weighted lexical match over candidate texts using `keywordTerms`. */
@@ -309,7 +332,14 @@ export async function hybridRecall(
   const [named, allMentalModels, queryEmbedding] = await Promise.all([
     entitiesNamed(input, deps.store, bankId, scopeFilter),
     wantMentalModels
-      ? deps.store.listMentalModels(bankId, input.tenantId)
+      ? deps.store.visibleMentalModels
+        ? deps.store.visibleMentalModels({
+            bankId,
+            tenantId: input.tenantId,
+            scopeFilter,
+            limit: MENTAL_MODEL_WINDOW,
+          })
+        : deps.store.listMentalModels(bankId, input.tenantId)
       : Promise.resolve([] as MemoryMentalModel[]),
     (async (): Promise<number[] | null> => {
       if (!deps.embedder || !input.query.trim()) return null;
@@ -333,7 +363,12 @@ export async function hybridRecall(
 
   // Channel 3: Entity graph seeds + 1-2 hop traversal
   const entityUnitIds =
-    named.length > 0 ? await deps.store.getUnitIdsByEntityIds(bankId, named) : [];
+    named.length > 0
+      ? await deps.store.getUnitIdsByEntityIds(bankId, named, {
+          ...candidateQuery,
+          limit: NAMED_UNITS,
+        })
+      : [];
 
   const graphWeights =
     entityUnitIds.length > 0
@@ -352,6 +387,30 @@ export async function hybridRecall(
   // Channel 1 (units): semantic scores, from the vector index or computed in process below.
   const semanticScores = new Map<string, number>();
   let loadedUnits: MemoryUnit[] = [];
+
+  // From what the question resembles to what it is about: the closest units, then those sharing
+  // their entities or linked to them. A guess at what the query is about, so it is ranked on its own
+  // and weighs less than a unit about someone the query names.
+  const relatedScores = new Map<string, number>();
+  // Only when a reranker sorts out the good guesses: without one they push better answers down
+  // (bench/memory-eval.md).
+  const followFrom = async (closest: readonly string[]): Promise<void> => {
+    if (!useReranker || !deps.reranker) return;
+    const seeds = (await deps.store.getUnitsByIds(bankId, closest.slice(0, GRAPH_SEEDS * 2)))
+      .filter((unit) => matchesScopeFilter(unit.scopeTags, scopeFilter))
+      .sort((a, b) => (semanticScores.get(b.id) ?? 0) - (semanticScores.get(a.id) ?? 0))
+      .slice(0, GRAPH_SEEDS)
+      .map((unit) => unit.id);
+    if (seeds.length === 0) return;
+    const [related, linked] = await Promise.all([
+      deps.store.relatedUnitIds?.(seeds, { ...candidateQuery, limit: CANDIDATES_PER_LEG }),
+      deps.store.getLinkedUnitIds(bankId, seeds, 1),
+    ]);
+    for (const [unitId, score] of [...(related ?? []), ...linked]) {
+      if (graphScores.has(unitId)) continue;
+      relatedScores.set(unitId, Math.max(relatedScores.get(unitId) ?? 0, Math.min(1, score)));
+    }
+  };
 
   if (wantUnits && deps.vectorIndex) {
     const fromIso = fromMs !== null ? new Date(fromMs).toISOString() : undefined;
@@ -375,11 +434,13 @@ export async function hybridRecall(
     for (const hit of vectorHits) {
       if (hit.score > 0) semanticScores.set(hit.unitId, hit.score);
     }
+    await followFrom([...semanticScores.keys()]);
     const ids = new Set<string>([
       ...vectorHits.map((hit) => hit.unitId),
       ...(lexicalIds ?? []),
       ...temporalIds,
       ...graphScores.keys(),
+      ...relatedScores.keys(),
     ]);
     loadedUnits = await deps.store.getUnitsByIds(bankId, [...ids]);
     if (lexicalIds === null) {
@@ -404,6 +465,13 @@ export async function hybridRecall(
         limit: SCAN_WINDOW,
       })
     ).items;
+    if (queryEmbedding) {
+      for (const unit of loadedUnits) {
+        const similarity = similarityTo(queryEmbedding, unit, deps.embeddingModel);
+        if (similarity > 0) semanticScores.set(unit.id, similarity);
+      }
+      await followFrom([...rankMap(semanticScores).keys()]);
+    }
   }
 
   // Hard filter units by bank, tenant, kind & scopeFilter (defense in depth: a vector index or a
@@ -478,17 +546,11 @@ export async function hybridRecall(
     for (const candidate of candidates) {
       if (semanticScores.has(candidate.id)) continue;
       if (candidate.type === 'unit' && deps.vectorIndex) continue;
-      if (!candidate.embedding || candidate.embedding.length !== queryEmbedding.length) continue;
-      const embeddedWith =
-        candidate.type === 'unit' ? candidate.unit.embeddingModel : candidate.model.embeddingModel;
-      if (
-        deps.embeddingModel !== undefined &&
-        embeddedWith != null &&
-        embeddedWith !== deps.embeddingModel
-      ) {
-        continue;
-      }
-      const sim = cosineSimilarity(queryEmbedding, candidate.embedding);
+      const sim = similarityTo(
+        queryEmbedding,
+        candidate.type === 'unit' ? candidate.unit : candidate.model,
+        deps.embeddingModel,
+      );
       if (sim > 0) semanticScores.set(candidate.id, sim);
     }
   }
@@ -529,6 +591,7 @@ export async function hybridRecall(
   const semRanks = rankMap(semanticScores);
   const lexRanks = rankMap(lexScores);
   const graphRanks = rankMap(graphScores);
+  const relatedRanks = rankMap(relatedScores);
   const tempRanks = rankMap(temporalScores);
 
   const scored: Array<{
@@ -546,15 +609,21 @@ export async function hybridRecall(
     const semR = semRanks.get(candidate.id);
     const lexR = lexRanks.get(candidate.id);
     const graphR = graphRanks.get(candidate.id);
+    const relatedR = relatedRanks.get(candidate.id);
     const tempR = tempRanks.get(candidate.id);
 
     const hasContentMatch =
-      semR !== undefined || lexR !== undefined || graphR !== undefined || !input.query.trim();
+      semR !== undefined ||
+      lexR !== undefined ||
+      graphR !== undefined ||
+      relatedR !== undefined ||
+      !input.query.trim();
 
     let rrf = 0;
     if (semR !== undefined) rrf += 1.2 / (RRF_K + semR);
     if (lexR !== undefined) rrf += 1.0 / (RRF_K + lexR);
     if (graphR !== undefined) rrf += 1.1 / (RRF_K + graphR);
+    if (relatedR !== undefined) rrf += RELATED_WEIGHT / (RRF_K + relatedR);
     // Temporal boost adds strongly when an explicit/inferred time range was requested, otherwise tie-breaks.
     if (tempR !== undefined) {
       const weight = fromMs !== null || toMs !== null ? 0.9 : 0.25;
@@ -572,7 +641,7 @@ export async function hybridRecall(
       scores: {
         semantic: semanticScores.get(candidate.id) ?? 0,
         lexical: lexScores.get(candidate.id) ?? 0,
-        graph: graphScores.get(candidate.id) ?? 0,
+        graph: graphScores.get(candidate.id) ?? relatedScores.get(candidate.id) ?? 0,
         temporal: temporalScores.get(candidate.id) ?? 0,
         rrf,
       },
@@ -598,7 +667,9 @@ export async function hybridRecall(
       text: entry.candidate.text,
       score: entry.scores.rrf,
     }));
-    const reranked = await deps.reranker.rerank(input.query, passages, { topK: limit });
+    const reranked = await deps.reranker.rerank(input.query, passages, {
+      topK: passages.length,
+    });
     const byId = new Map(topSlice.map((entry) => [entry.candidate.id, entry]));
     const ordered: typeof topSlice = [];
     for (const passage of reranked) {
@@ -613,7 +684,20 @@ export async function hybridRecall(
         });
       }
     }
-    if (ordered.length > 0) topSlice = ordered;
+    if (ordered.length > 0) {
+      // Both orders count: a reranker reads the words of one passage, and cannot know that it is
+      // about the same person or project as the others the way the fusion does.
+      const fused = new Map(topSlice.map((entry, index) => [entry.candidate.id, index]));
+      const position = new Map(
+        ordered.map((entry, index) => [
+          entry.candidate.id,
+          1 / (RERANK_K + index) + 1 / (RERANK_K + fused.get(entry.candidate.id)!),
+        ]),
+      );
+      topSlice = ordered.sort(
+        (a, b) => position.get(b.candidate.id)! - position.get(a.candidate.id)!,
+      );
+    }
   }
 
   // Fetch entity names for the winning units

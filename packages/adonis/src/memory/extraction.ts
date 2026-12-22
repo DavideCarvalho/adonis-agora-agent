@@ -1,6 +1,12 @@
 import type { ModelProvider } from '../spi/model-provider.js';
 import type { SinkWriter } from '../spi/token-stream-sink.js';
-import type { MemoryEntityType, MemoryLinkType, MemoryNetwork, MemoryUsageEvent } from './types.js';
+import {
+  type MemoryEntityType,
+  MemoryExtractionError,
+  type MemoryLinkType,
+  type MemoryNetwork,
+  type MemoryUsageEvent,
+} from './types.js';
 
 export interface ExtractedEntity {
   name: string;
@@ -170,6 +176,10 @@ function fallbackHeuristicExtract(
 
 export interface ExtractMemoriesArgs {
   content: string;
+  /** Read by the model to understand `content`; no facts come from it. */
+  precedingText?: string | null | undefined;
+  /** Longest text one call reads. Default 8000 characters. */
+  chunkSize?: number | undefined;
   bankId: string;
   tenantId: string | null;
   actorRef: string | null;
@@ -182,9 +192,48 @@ export interface ExtractMemoriesArgs {
   onUsage?: ((event: MemoryUsageEvent) => void | Promise<void>) | undefined;
 }
 
+const DEFAULT_CHUNK_SIZE = 8000;
+/** How much of the text before a chunk the model sees, in characters. */
+const CONTEXT_SIZE = 1000;
+/** Chunks extracted at once. */
+const CONCURRENCY = 3;
+/** Calls per chunk before giving up on its reply. */
+const ATTEMPTS = 2;
+/** A chunk longer than this is cut in two when its replies stay unusable (often: cut off). */
+const MIN_SPLIT_SIZE = 1500;
+
+/** Cuts `text` at paragraphs, else lines, else sentences, else spaces, into parts up to `size`. */
+export function splitForExtraction(text: string, size: number = DEFAULT_CHUNK_SIZE): string[] {
+  const parts: string[] = [];
+  let rest = text.trim();
+  while (rest.length > size) {
+    const head = rest.slice(0, size);
+    // Not in the first half, or a stray early break would make many tiny parts.
+    const cut =
+      ['\n\n', '\n', '. ', ' ']
+        .map((mark) => head.lastIndexOf(mark) + mark.length)
+        .find((at) => at > size / 2) ?? size;
+    parts.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+/** The end of `text`, from a line start when there is one. */
+export function tailOf(text: string, size: number = CONTEXT_SIZE): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= size) return trimmed;
+  const tail = trimmed.slice(-size);
+  const line = tail.indexOf('\n');
+  return (line >= 0 && line < size / 2 ? tail.slice(line) : tail).trim();
+}
+
 /**
  * Extracts structured facts, entities, and semantic links from raw text or a conversation transcript.
- * Falls back cleanly to line-based extraction when no `ModelProvider` is configured.
+ * Long text is read in parts, each with the end of the one before it as context. Falls back to
+ * line-based extraction when no `ModelProvider` is configured; a model that never gives a usable
+ * reply throws {@link MemoryExtractionError}, so a queue can retry and nothing half-read is stored.
  */
 export async function extractMemoriesFromContent(
   args: ExtractMemoriesArgs,
@@ -198,17 +247,111 @@ export async function extractMemoriesFromContent(
     return fallbackHeuristicExtract(trimmed, args.sourceLabel, args.maxFacts);
   }
 
+  const chunks = splitForExtraction(trimmed, Math.max(500, args.chunkSize ?? DEFAULT_CHUNK_SIZE));
+  const results: ExtractionOutput[] = [];
+  for (let start = 0; start < chunks.length; start += CONCURRENCY) {
+    results.push(
+      ...(await Promise.all(
+        chunks
+          .slice(start, start + CONCURRENCY)
+          .map((chunk, offset) =>
+            extractChunk(args, chunk, chunks[start + offset - 1] ?? args.precedingText ?? ''),
+          ),
+      )),
+    );
+  }
+  return mergeExtractions(results);
+}
+
+/** One list of facts out of several, without repeats; links are renumbered to match. */
+function mergeExtractions(results: readonly ExtractionOutput[]): ExtractionOutput {
+  if (results.length === 1) return results[0]!;
+  const merged: ExtractionOutput = { facts: [], entities: [], links: [] };
+  const seen = new Map<string, number>();
+  const entities = new Map<string, ExtractedEntity>();
+  for (const result of results) {
+    const positions = result.facts.map((fact) => {
+      const key = fact.content.toLowerCase().replace(/\s+/g, ' ');
+      const known = seen.get(key);
+      if (known !== undefined) return known;
+      seen.set(key, merged.facts.length);
+      return merged.facts.push(fact) - 1;
+    });
+    for (const link of result.links) {
+      const fromIndex = positions[link.fromIndex]!;
+      const toIndex = positions[link.toIndex]!;
+      if (fromIndex !== toIndex) merged.links.push({ ...link, fromIndex, toIndex });
+    }
+    for (const entity of result.entities) {
+      const known = entities.get(entity.name.toLowerCase());
+      if (!known) entities.set(entity.name.toLowerCase(), { ...entity });
+      else {
+        known.aliases = [...new Set([...known.aliases, ...entity.aliases])];
+        if (known.type === 'other') known.type = entity.type;
+      }
+    }
+  }
+  merged.entities = [...entities.values()];
+  return merged;
+}
+
+async function extractChunk(
+  args: ExtractMemoriesArgs,
+  chunk: string,
+  before: string,
+): Promise<ExtractionOutput> {
+  let refused = '';
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    const { text, parsed } = await askForFacts(args, chunk, before, refused);
+    if (parsed) return readExtraction(args, parsed);
+    refused = text;
+  }
+  if (chunk.length > MIN_SPLIT_SIZE) {
+    const [first, ...others] = splitForExtraction(chunk, Math.ceil(chunk.length * 0.6));
+    if (others.length > 0) {
+      const second = others.join('\n');
+      return mergeExtractions([
+        await extractChunk(args, first!, before),
+        await extractChunk(args, second, first!),
+      ]);
+    }
+  }
+  throw new MemoryExtractionError(
+    `memory.retain: the extraction model did not answer with a JSON object holding "facts" after ${ATTEMPTS} attempts (bank "${args.bankId}", ${chunk.length} characters). Nothing was stored.`,
+  );
+}
+
+async function askForFacts(
+  args: ExtractMemoriesArgs,
+  chunk: string,
+  before: string,
+  refused: string,
+): Promise<{ text: string; parsed: Record<string, unknown> | null }> {
+  const context = tailOf(before);
   const userPrompt = [
     `Reference timestamp: ${args.defaultOccurredAt}`,
     args.sourceLabel ? `Source context: ${args.sourceLabel}` : null,
+    ...(context
+      ? [
+          '',
+          'What came right before (read it only to understand the content; do NOT extract facts from it):',
+          context,
+        ]
+      : []),
     '',
     'Content to retain:',
-    trimmed,
+    chunk,
+    ...(refused
+      ? [
+          '',
+          'Your previous reply could not be read. Reply with ONLY the JSON object, starting with { and holding a "facts" array (empty when there is nothing to keep).',
+        ]
+      : []),
   ]
     .filter((line) => line !== null)
     .join('\n');
 
-  const turn = await args.modelProvider.runTurn({
+  const turn = await args.modelProvider!.runTurn({
     system: buildExtractionSystemPrompt(args.maxFacts, args.mission),
     messages: [{ role: 'user', content: userPrompt }],
     tools: [],
@@ -231,10 +374,13 @@ export async function extractMemoriesFromContent(
   }
 
   const parsed = parseJsonObject(turn.text);
-  if (!parsed) {
-    return fallbackHeuristicExtract(trimmed, args.sourceLabel, args.maxFacts);
-  }
+  return { text: turn.text || '(empty)', parsed: Array.isArray(parsed?.facts) ? parsed : null };
+}
 
+function readExtraction(
+  args: ExtractMemoriesArgs,
+  parsed: Record<string, unknown>,
+): ExtractionOutput {
   const rawFacts = Array.isArray(parsed.facts) ? parsed.facts : [];
   const facts: ExtractedFact[] = [];
   for (const item of rawFacts.slice(0, args.maxFacts)) {

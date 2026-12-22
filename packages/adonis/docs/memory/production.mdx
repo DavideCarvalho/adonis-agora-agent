@@ -197,7 +197,7 @@ For BullMQ, SQS and others, implement `MemoryJobDispatcher` (`enqueueRetain`, `e
 - `'after_turn'` retains after every turn. With `dispatcher: 'sync'`, both modes run before the turn ends, and the user waits.
 - `'manual'` never does. You call `retain`.
 
-A conversation is kept in parts of 20 messages: `thread:<id>`, `thread:<id>#part-2`, and so on. A turn extracts again only the part it wrote to, so the cost does not grow with the conversation and the facts of earlier parts stay. `beforeRetain` runs once per part.
+A conversation is kept in parts of 20 messages: `thread:<id>`, `thread:<id>#part-2`, and so on. A turn extracts again only the part it wrote to, so the cost does not grow with the conversation and the facts of earlier parts stay. The model also sees the 4 messages before the part, as context. `beforeRetain` runs once for each part and once for those messages.
 
 ## Cost
 
@@ -206,7 +206,7 @@ A conversation is kept in parts of 20 messages: `thread:<id>`, `thread:<id>#part
 | Turn with auto-recall | 0 extra | 1 |
 | `recall` | 0 | 1 |
 | `remember` | 0 | 1 (none when the fact did not change) |
-| Background `retain` that finds facts | 2: extract, then consolidate | 1, plus 1 if mental models were written |
+| Background `retain` that finds facts | 1 per 8000 characters to extract, then 1 to consolidate | 1, plus 1 if mental models were written |
 | `reflect` | 1 | 1 |
 
 - Recalled memories also add up to `maxTokens` (1200) to the turn's prompt.
@@ -278,11 +278,11 @@ From the library's [1.x benchmark](https://github.com/DavideCarvalho/adonis-agor
 | `listUnits`, a page of 50 | 36 ms | 31–47 |
 | `remember` replacing a fact | 16 ms | 8–18 |
 
-Inserting 120 units takes 3 statements, and re-embedding 64 takes 3. These are database times: an embedding API call adds its own latency to `remember` and `recall`. The benchmark does not measure `recall`, so measure it with your own data.
+Inserting 120 units takes 3 statements, and re-embedding 64 takes 3. These are database times: an embedding API call adds its own latency to `remember` and `recall`. They do not include `recall`: [`bench/memory-eval.md`](https://github.com/DavideCarvalho/adonis-agora-agent/blob/master/bench/memory-eval.md) measures how well it finds the right fact, and has a script to compare settings.
 
 Two things make a large bank slower:
 
-- **Many entities.** Every recall reads all the entities and mental models of the bank to match names. Split a bank that grows without limit.
+- **Entities with many facts.** Naming one in a query brings only its 200 newest units through the graph. The others are still found by meaning and text.
 - **`listUnits` with `allowedTags` or a `query`** reads every matching row of the bank before it cuts the page. Scan-mode recalls with `allowedTags` do the same.
 
 ## Watching it
