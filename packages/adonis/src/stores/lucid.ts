@@ -372,6 +372,12 @@ export class LucidAgentStore
   private quotaFlagColumn = true;
   /** Whether `agent_run` has the timing columns (`queue_ms`, `model_ms`…). As {@link ledgerColumns}. */
   private runTimingColumns = true;
+  /**
+   * Row id of the newest tool call this process recorded, by `runId\0toolCallId`: lets the common
+   * `updateToolCall` right after `recordToolCall` update the row by its primary key in one statement
+   * instead of looking it up first. Bounded; a miss falls back to the lookup.
+   */
+  private readonly recordedToolCallRows = new Map<string, string>();
 
   constructor(
     private readonly db: LucidDatabaseLike,
@@ -510,21 +516,26 @@ export class LucidAgentStore
 
   async loadThreadForTurn(query: ThreadTurnQuery): Promise<ThreadTurnPage | null> {
     await this.init();
-    const row = await this.db
-      .from(this.tables.threads)
-      .where('id', query.threadId)
-      .whereNull('deleted_at')
-      .first();
-    if (row === null || row === undefined) return null;
-    const answered = await this.db
-      .from(this.tables.messages)
-      .where('thread_id', query.threadId)
-      .where('role', 'assistant')
-      .limit(1)
-      .select('id');
+    // The thread row and whether it has an assistant message in one statement: one read instead
+    // of a SELECT for the thread, another for the assistant check, then the window below.
+    const rows = rowsOf(
+      await this.db.rawQuery(
+        portableSql(
+          this.db,
+          `SELECT t."title" AS "title", ` +
+            `EXISTS (SELECT 1 FROM ${this.tablesSql.messages} m ` +
+            `WHERE m."thread_id" = t."id" AND m."role" = 'assistant') AS "has_assistant" ` +
+            `FROM ${this.tablesSql.threads} t ` +
+            `WHERE t."id" = ? AND t."deleted_at" IS NULL LIMIT 1`,
+        ),
+        [query.threadId],
+      ),
+    );
+    const row = rows[0];
+    if (row === undefined) return null;
     return {
       title: String(row.title),
-      hasAssistantMessage: answered.length > 0,
+      hasAssistantMessage: row.has_assistant === true || Number(row.has_assistant) > 0,
       messages: await this.loadTurnWindow(query.threadId, query.messageLimit),
     };
   }
@@ -963,33 +974,78 @@ export class LucidAgentStore
     await this.init();
     const id = crypto.randomUUID();
     const now = Date.now();
-    const seq = await this.nextMessageSeq(input.threadId);
-    await this.db.table(this.tables.messages).insert({
-      id,
-      seq,
-      thread_id: input.threadId,
-      role: input.role,
-      content: input.content,
-      tool_calls: safeJson(input.toolCalls),
-      tool_results: safeJson(input.toolResults),
-      attachments: safeJson(input.attachments),
-      follow_ups: safeJson(input.followUps),
-      usage: safeJson(input.usage),
-      persona: input.persona ?? null,
-      run_id: input.runId ?? null,
+    const sentAt = this.sentAtColumn(input.sentAt).sent_at;
+    // The next `seq` and the row in one `INSERT … SELECT MAX(seq) + 1`, like the token-frame sink:
+    // one statement instead of a SELECT then an INSERT. `MAX` over no rows is NULL → seq 1. Two
+    // appends racing on ONE thread can still draw the same number (as they could before): the turn
+    // loop never does that, and the tie then falls back to `created_at`, `id`.
+    const columns = [
+      'id',
+      'seq',
+      'thread_id',
+      'role',
+      'content',
+      'tool_calls',
+      'tool_results',
+      'attachments',
+      'follow_ups',
+      'usage',
+      'persona',
+      'run_id',
       // Only when set: a detached sub-agent's answer is the one message that carries it, so a
       // database whose `agent_name` column has not been added yet keeps every other write working.
-      ...(input.agentName !== undefined ? { agent_name: input.agentName } : {}),
-      reasoning: input.reasoning ?? null,
-      reasoning_ms: input.reasoningMs ?? null,
-      ui: safeJson(input.ui),
-      action_proposal_outcome:
-        input.actionProposalOutcome !== undefined
-          ? canonicalActionProposalJson(input.actionProposalOutcome)
-          : null,
-      ...this.sentAtColumn(input.sentAt),
-      created_at: now,
-    });
+      ...(input.agentName !== undefined ? ['agent_name'] : []),
+      'reasoning',
+      'reasoning_ms',
+      'ui',
+      'action_proposal_outcome',
+      ...(sentAt !== undefined ? ['sent_at'] : []),
+      'created_at',
+    ];
+    const values: unknown[] = [
+      id,
+      input.threadId,
+      input.role,
+      input.content,
+      safeJson(input.toolCalls),
+      safeJson(input.toolResults),
+      safeJson(input.attachments),
+      safeJson(input.followUps),
+      safeJson(input.usage),
+      input.persona ?? null,
+      input.runId ?? null,
+      ...(input.agentName !== undefined ? [input.agentName] : []),
+      input.reasoning ?? null,
+      input.reasoningMs ?? null,
+      safeJson(input.ui),
+      input.actionProposalOutcome !== undefined
+        ? canonicalActionProposalJson(input.actionProposalOutcome)
+        : null,
+      ...(sentAt !== undefined ? [sentAt] : []),
+      now,
+    ];
+    const quoted = columns.map((column) => `"${column}"`).join(', ');
+    const selectList: string[] = [];
+    const bindings: unknown[] = [];
+    let next = 0;
+    for (const column of columns) {
+      if (column === 'seq') {
+        selectList.push('COALESCE(MAX("seq"), 0) + 1');
+      } else {
+        selectList.push('?');
+        bindings.push(values[next]);
+        next += 1;
+      }
+    }
+    bindings.push(input.threadId);
+    await this.db.rawQuery(
+      portableSql(
+        this.db,
+        `INSERT INTO ${this.tablesSql.messages} (${quoted}) ` +
+          `SELECT ${selectList.join(', ')} FROM ${this.tablesSql.messages} WHERE "thread_id" = ?`,
+      ),
+      bindings,
+    );
     // Keep the thread's `updated_at` in step so list ordering reflects the latest activity.
     await this.db.from(this.tables.threads).where('id', input.threadId).update({ updated_at: now });
     return {
@@ -1023,20 +1079,6 @@ export class LucidAgentStore
     if (sentAt === undefined || !this.sentAtColumns) return {};
     const at = Date.parse(sentAt);
     return Number.isFinite(at) ? { sent_at: at } : {};
-  }
-
-  /**
-   * The next `seq` in a thread: one past its highest. Two appends racing on ONE thread can draw the
-   * same number — the turn loop never does that, and the tie then falls back to `created_at`, `id`.
-   */
-  private async nextMessageSeq(threadId: string): Promise<number> {
-    const [last] = await this.db
-      .from(this.tables.messages)
-      .where('thread_id', threadId)
-      .orderBy('seq', 'desc')
-      .limit(1)
-      .select('seq');
-    return toInt(last?.seq) + 1;
   }
 
   async setMessageUi(messageId: string, ui: AgentUiComponent[]): Promise<void> {
@@ -1131,10 +1173,11 @@ export class LucidAgentStore
 
   async recordToolCall(input: RecordToolCallInput): Promise<void> {
     await this.init();
+    const rowId = this.toolCallsScoped
+      ? toolCallRowId(input.toolCallId, input.messageId)
+      : input.toolCallId;
     await this.db.table(this.tables.toolCalls).insert({
-      ...(this.toolCallsScoped
-        ? { id: toolCallRowId(input.toolCallId, input.messageId), call_id: input.toolCallId }
-        : { id: input.toolCallId }),
+      ...(this.toolCallsScoped ? { id: rowId, call_id: input.toolCallId } : { id: rowId }),
       message_id: input.messageId,
       proposal_id: input.proposalId ?? null,
       tool_name: input.toolName,
@@ -1154,6 +1197,13 @@ export class LucidAgentStore
       remember: null,
       decided_via: null,
     });
+    if (input.runId !== undefined) {
+      if (this.recordedToolCallRows.size >= 1024) {
+        const oldest = this.recordedToolCallRows.keys().next().value;
+        if (oldest !== undefined) this.recordedToolCallRows.delete(oldest);
+      }
+      this.recordedToolCallRows.set(`${input.runId}\u0000${input.toolCallId}`, rowId);
+    }
   }
 
   async updateToolCall(input: UpdateToolCallInput): Promise<void> {
@@ -1166,6 +1216,16 @@ export class LucidAgentStore
     if (input.remember !== undefined) patch.remember = input.remember ? 1 : 0;
     if (input.decidedVia !== undefined) patch.decided_via = input.decidedVia;
     if (input.status === 'executed' || input.status === 'failed') patch.executed_at = Date.now();
+    const cached =
+      input.runId !== undefined
+        ? this.recordedToolCallRows.get(`${input.runId}\u0000${input.toolCallId}`)
+        : undefined;
+    if (cached !== undefined) {
+      // Recorded by this store in this run: that row is the newest for the call, so update it
+      // directly. A row deleted since (a truncated tail) affects nothing, as the lookup did.
+      await this.db.from(this.tables.toolCalls).where('id', cached).update(patch);
+      return;
+    }
     // Only the row's key is read: the update never needs the call's input/output payloads.
     const row = await this.findToolCall(input.toolCallId, input.runId, ['id']);
     if (row === null) return;
