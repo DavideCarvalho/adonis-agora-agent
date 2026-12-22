@@ -17,11 +17,12 @@ Structured memory: tags now cover everything derived from tagged facts, and fact
 - A new version of a document with no facts deletes the previous ones.
 - Pending `in-process` jobs run at shutdown, for up to 10 seconds.
 - A write no longer changes the tenant of an existing bank.
-- Parallel first writes to a bank no longer fail.
+- Parallel first writes to a bank no longer fail, and parallel writes of one `key` leave a single current fact.
 
 **Setup**
 
 - `memoryEngine` uses the agent's Lucid store and connection, whatever its name. **If your agent's store is on a non-default connection and you never set `memoryEngine.connection`, your memories are on the default one: set `connection` to keep reading them there.**
 - `autoCreateTables: false` also applies to pgvector.
 - Vectors wider than 2000 dimensions are stored and searched without an index, with a warning, instead of failing.
+- `reembed` also covers mental models (`mentalModels` in its result), and recall no longer compares their vectors across embedding models. Adds the `embedding_model` column to `agent_memory_mental_model`.
 - External indexes receive `markSuperseded`.

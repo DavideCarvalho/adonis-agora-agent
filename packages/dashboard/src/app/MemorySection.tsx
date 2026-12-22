@@ -113,9 +113,9 @@ export function MemorySection() {
       setStatusMessage(
         res.model === null
           ? 'Embeddings are off for this engine — nothing to re-embed.'
-          : res.reembedded === 0
+          : res.reembedded + (res.mentalModels ?? 0) === 0
             ? `All vectors already use ${res.model} (${res.vectorIndex}).`
-            : `Re-embedded ${res.reembedded} units with ${res.model} (${res.vectorIndex}).`,
+            : `Re-embedded ${res.reembedded} units and ${res.mentalModels ?? 0} mental models with ${res.model} (${res.vectorIndex}).`,
       );
       units.reload();
     } catch (error) {

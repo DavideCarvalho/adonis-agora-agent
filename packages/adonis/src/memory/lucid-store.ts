@@ -151,6 +151,7 @@ function rowToMentalModel(row: Record<string, unknown>): MemoryMentalModel {
     confidence: asNumber(row.confidence, 0.8),
     sourceUnitIds: parseJson<string[]>(row.source_unit_ids, []),
     embedding: parseJson<number[] | null>(row.embedding, null),
+    embeddingModel: asNullableString(row.embedding_model),
     autoRefresh: Number(row.auto_refresh) !== 0 && row.auto_refresh !== false,
     scopeTags: parseJson<string[] | null>(row.scope_tags, null),
     lastRefreshedAt: asString(row.last_refreshed_at),
@@ -1369,7 +1370,7 @@ export class LucidMemoryStore implements MemoryStore {
       await this.#query(
         `UPDATE ${this.#t.mentalModels}
          SET "tenant_id" = ?, "title" = ?, "content" = ?, "confidence" = ?, "source_unit_ids" = ?,
-             "embedding" = ?, "auto_refresh" = ?, "scope_tags" = ?, "last_refreshed_at" = ?, "updated_at" = ?
+             "embedding" = ?, "embedding_model" = ?, "auto_refresh" = ?, "scope_tags" = ?, "last_refreshed_at" = ?, "updated_at" = ?
          WHERE "id" = ?`,
         [
           model.tenantId,
@@ -1378,6 +1379,7 @@ export class LucidMemoryStore implements MemoryStore {
           model.confidence,
           JSON.stringify(model.sourceUnitIds),
           model.embedding ? JSON.stringify(model.embedding) : null,
+          model.embeddingModel ?? null,
           model.autoRefresh ? 1 : 0,
           scopeTags === null ? null : JSON.stringify(scopeTags),
           model.lastRefreshedAt,
@@ -1389,8 +1391,8 @@ export class LucidMemoryStore implements MemoryStore {
       await this.#query(
         `INSERT INTO ${this.#t.mentalModels}
          ("id", "bank_id", "tenant_id", "key", "title", "content", "confidence", "source_unit_ids",
-          "embedding", "auto_refresh", "scope_tags", "last_refreshed_at", "updated_at")
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          "embedding", "embedding_model", "auto_refresh", "scope_tags", "last_refreshed_at", "updated_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           model.bankId,
@@ -1401,6 +1403,7 @@ export class LucidMemoryStore implements MemoryStore {
           model.confidence,
           JSON.stringify(model.sourceUnitIds),
           model.embedding ? JSON.stringify(model.embedding) : null,
+          model.embeddingModel ?? null,
           model.autoRefresh ? 1 : 0,
           scopeTags === null ? null : JSON.stringify(scopeTags),
           model.lastRefreshedAt,
@@ -1414,8 +1417,33 @@ export class LucidMemoryStore implements MemoryStore {
       scopeTags: scopeTags === null ? null : [...scopeTags],
       sourceUnitIds: [...model.sourceUnitIds],
       embedding: model.embedding ? [...model.embedding] : null,
+      embeddingModel: model.embeddingModel ?? null,
       updatedAt: now,
     };
+  }
+
+  async setMentalModelEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{
+      id: string;
+      updatedAt: string;
+      embedding: number[] | null;
+      model: string;
+    }>,
+  ): Promise<void> {
+    for (const item of items) {
+      await this.#query(
+        `UPDATE ${this.#t.mentalModels} SET "embedding" = ?, "embedding_model" = ?
+         WHERE "bank_id" = ? AND "id" = ? AND "updated_at" = ?`,
+        [
+          item.embedding ? JSON.stringify(item.embedding) : null,
+          item.model,
+          bankId,
+          item.id,
+          item.updatedAt,
+        ],
+      );
+    }
   }
 
   async listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]> {

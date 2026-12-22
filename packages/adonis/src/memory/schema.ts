@@ -142,6 +142,7 @@ export function memoryTableStatements(schema?: string): {
         "confidence" DOUBLE PRECISION NOT NULL DEFAULT 0.8,
         "source_unit_ids" TEXT NOT NULL DEFAULT ('[]'),
         "embedding" TEXT NULL,
+        "embedding_model" VARCHAR(255) NULL,
         "auto_refresh" INTEGER NOT NULL DEFAULT 1,
         "scope_tags" TEXT NULL,
         "last_refreshed_at" VARCHAR(64) NOT NULL,
@@ -298,10 +299,14 @@ async function createMemoryTables(
 
   const repaired = await addMissingColumns(
     db,
-    [{ table: MEMORY_TABLES.mentalModels, column: 'scope_tags', type: 'TEXT NULL' }],
+    [
+      { table: MEMORY_TABLES.mentalModels, column: 'scope_tags', type: 'TEXT NULL' },
+      { table: MEMORY_TABLES.mentalModels, column: 'embedding_model', type: 'VARCHAR(255) NULL' },
+    ],
     schema,
   );
-  if (repaired.length > 0) await scopeExistingSummaries(db, schema);
+  if (repaired.includes(`${MEMORY_TABLES.mentalModels}.scope_tags`))
+    await scopeExistingSummaries(db, schema);
 
   const dialect = dialectOf(db);
   const allIndexes = /postgres|pg/i.test(dialect)

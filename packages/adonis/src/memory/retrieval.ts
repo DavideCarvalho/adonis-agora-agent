@@ -443,11 +443,12 @@ export async function hybridRecall(
       if (semanticScores.has(candidate.id)) continue;
       if (candidate.type === 'unit' && deps.vectorIndex) continue;
       if (!candidate.embedding || candidate.embedding.length !== queryEmbedding.length) continue;
+      const embeddedWith =
+        candidate.type === 'unit' ? candidate.unit.embeddingModel : candidate.model.embeddingModel;
       if (
-        candidate.type === 'unit' &&
         deps.embeddingModel !== undefined &&
-        candidate.unit.embeddingModel !== null &&
-        candidate.unit.embeddingModel !== deps.embeddingModel
+        embeddedWith != null &&
+        embeddedWith !== deps.embeddingModel
       ) {
         continue;
       }

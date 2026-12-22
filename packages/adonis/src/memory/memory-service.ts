@@ -363,15 +363,18 @@ export class MemoryService {
   /**
    * Re-embeds units whose vector came from another model (or never had one) — after switching
    * `embeddings`, or to backfill a bank stored with embeddings off. Hindsight's `reembed`. Runs in
-   * batches until nothing is stale; returns how many units it embedded.
+   * batches until nothing is stale; returns how many units and mental models it embedded.
    */
   async reembed(options: { bankId?: string; batchSize?: number } = {}): Promise<{
     reembedded: number;
+    mentalModels: number;
     model: string | null;
   }> {
     const embedder = await this.#getEmbedder();
     const model = this.embeddingModel;
-    if (!embedder || model === undefined) return { reembedded: 0, model: null };
+    if (!embedder || model === undefined) {
+      return { reembedded: 0, mentalModels: 0, model: null };
+    }
     const batchSize = Math.max(1, options.batchSize ?? 64);
     let total = 0;
     for (;;) {
@@ -418,7 +421,61 @@ export class MemoryService {
       }
       total += batch.length;
     }
-    return { reembedded: total, model };
+    const mentalModels = await this.#reembedMentalModels(
+      embedder,
+      model,
+      options.bankId,
+      batchSize,
+    );
+    return { reembedded: total, mentalModels, model };
+  }
+
+  async #reembedMentalModels(
+    embedder: EmbeddingProvider,
+    model: string,
+    onlyBank: string | undefined,
+    batchSize: number,
+  ): Promise<number> {
+    if (!this.#store.setMentalModelEmbeddings) return 0;
+    const bankIds =
+      onlyBank !== undefined
+        ? [onlyBank]
+        : (await this.#store.listBanks()).map((stats) => stats.bank.id);
+    let total = 0;
+    for (const bankId of bankIds) {
+      const stale = (await this.#store.listMentalModels(bankId)).filter(
+        (entry) => entry.embeddingModel !== model,
+      );
+      for (let start = 0; start < stale.length; start += batchSize) {
+        const batch = stale.slice(start, start + batchSize);
+        const embedded = await embedCountingUsage(
+          embedder,
+          batch.map((entry) => `${entry.title}: ${entry.content}`),
+        );
+        if (embedded.usage && this.#onUsage) {
+          await this.#onUsage({
+            feature: 'memory_embed',
+            actorRef: null,
+            tenantId: batch[0]?.tenantId ?? null,
+            bankId,
+            ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
+            inputTokens: embedded.usage.inputTokens,
+            outputTokens: 0,
+          });
+        }
+        await this.#store.setMentalModelEmbeddings(
+          bankId,
+          batch.map((entry, idx) => ({
+            id: entry.id,
+            updatedAt: entry.updatedAt,
+            embedding: embedded.vectors[idx] ?? null,
+            model,
+          })),
+        );
+        total += batch.length;
+      }
+    }
+    return total;
   }
 
   get defaultAutoRetain(): AutoRetainMode {
@@ -776,7 +833,11 @@ export class MemoryService {
       }
     }
 
-    const now = this.#now().toISOString();
+    // Later than the fact it replaces even when another server's clock is ahead: `#settleKey` orders
+    // by this, and an order that disagreed with the replacement could leave no fact current.
+    const now = new Date(
+      Math.max(this.#now().getTime(), previous ? Date.parse(previous.observedAt) + 1 : 0),
+    ).toISOString();
     const occurredAt =
       input.occurredAt instanceof Date
         ? input.occurredAt.toISOString()
@@ -814,7 +875,40 @@ export class MemoryService {
       await this.#store.supersedeUnit(bankId, previous.id, inserted.id, now);
       await this.#vectorIndex?.markSuperseded?.(bankId, previous.id);
     }
-    return { unit: inserted, superseded: previous, unchanged: false };
+    const winner = await this.#settleKey(inserted, tenantId);
+    return {
+      unit:
+        winner.id === inserted.id
+          ? inserted
+          : { ...inserted, validUntil: now, supersededBy: winner.id },
+      superseded: previous,
+      unchanged: false,
+    };
+  }
+
+  /**
+   * Leaves one current fact per key and tags. Writes of the same key at the same time each miss the
+   * other's, so each looks again after its own insert: the last one to look sees them all, and all
+   * pick the same winner.
+   */
+  async #settleKey(unit: MemoryUnit, tenantId: string | null): Promise<MemoryUnit> {
+    const { items } = await this.#store.listUnits({
+      bankId: unit.bankId,
+      tenantId,
+      key: unit.key!,
+      includeSuperseded: false,
+      limit: 50,
+    });
+    const live = items.filter((entry) => sameScopeTags(entry.scopeTags, unit.scopeTags));
+    // Already replaced by a write that looked first: nothing left to settle but who won.
+    if (live.length === 0) return unit;
+    live.sort((a, b) => b.observedAt.localeCompare(a.observedAt) || b.id.localeCompare(a.id));
+    const winner = live[0]!;
+    for (const loser of live.slice(1)) {
+      await this.#store.supersedeUnit(unit.bankId, loser.id, winner.id, winner.observedAt);
+      await this.#vectorIndex?.markSuperseded?.(unit.bankId, loser.id);
+    }
+    return winner;
   }
 
   /**
@@ -1292,6 +1386,7 @@ export class MemoryService {
       modelProvider: this.#modelProvider,
       modelId: this.#extractionModel,
       embedder: () => this.#getEmbedder(),
+      embeddingModel: () => this.embeddingModel,
       vectorIndex: this.#vectorIndex,
       onUsage: this.#onUsage,
     });

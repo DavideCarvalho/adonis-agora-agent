@@ -675,10 +675,29 @@ export class InMemoryMemoryStore implements MemoryStore {
       scopeTags: scopeTags === null ? null : [...scopeTags],
       sourceUnitIds: [...model.sourceUnitIds],
       embedding: model.embedding ? [...model.embedding] : null,
+      embeddingModel: model.embeddingModel ?? null,
       updatedAt: now,
     };
     this.#mentalModels.set(composite, saved);
     return { ...saved };
+  }
+
+  async setMentalModelEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{
+      id: string;
+      updatedAt: string;
+      embedding: number[] | null;
+      model: string;
+    }>,
+  ): Promise<void> {
+    const byId = new Map(items.map((item) => [item.id, item]));
+    for (const model of this.#mentalModels.values()) {
+      const item = byId.get(model.id);
+      if (!item || model.bankId !== bankId || model.updatedAt !== item.updatedAt) continue;
+      model.embedding = item.embedding ? [...item.embedding] : null;
+      model.embeddingModel = item.model;
+    }
   }
 
   async listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]> {

@@ -74,7 +74,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | `remember(input)` | `bankId`, `key`, `content`; `tenantId?`, `context?`, `kind?` (`'world'`), `scopeTags?`, `source?`, `documentId?`, `actorRef?`, `occurredAt?` (now), `pinned?`, `confidence?` (`1`), `bank?` | `{ unit, superseded, unchanged }` |
 | `retain(input)` | `bankId`, `content`; `tenantId?`, `documentId?`, `idempotencyKey?`, `occurredAt?`, `source?`, `scopeTags?`, `actorRef?`, `bank?`, `async?`, `debounceMs?`, `consolidate?` | `{ queued, runId?, skipped?, units, unitsCreated, entitiesTouched, linksCreated, … }` |
 | `consolidate(input)` | `bankId`; `tenantId?`, `scopeTags?` (only this group), `actorRef?`, `mentalModelKeys?` (also refresh these, even with `autoRefresh: false`), `async?` (`true` queues it) | `{ queued, runId?, supersededCount, entitiesUpdated, mentalModelsUpdated, … }` |
-| `reembed(options?)` | `bankId?`, `batchSize?` (`64`) | `{ reembedded, model }` |
+| `reembed(options?)` | `bankId?`, `batchSize?` (`64`) | `{ reembedded, mentalModels, model }` |
 | `executeRetain(input)`, `executeConsolidate(input)` | same as above | Run now, for a custom worker. |
 
 `source` is `{ type, id?, label? }`, with `type` one of `thread`, `meeting`, `document`, `manual`, `system`. With `documentId` and `debounceMs`, a queued retain replaces one that is still waiting.

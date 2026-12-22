@@ -215,6 +215,66 @@ describe.each([
     expect((await memory.listUnits({ bankId: 'b' })).total).toBe(2);
   });
 
+  it('parallel writes of one key leave exactly one current, and keep the rest as history', async () => {
+    const memory = new MemoryService({ store: makeStore() });
+    await memory.remember({ bankId: 'b', key: 'k', content: 'first' });
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        memory.remember({ bankId: 'b', key: 'k', content: `value ${i}` }),
+      ),
+    );
+    const live = await memory.listUnits({ bankId: 'b', key: 'k' });
+    expect(live.total).toBe(1);
+    expect(results.filter((r) => r.unit.supersededBy === null).length).toBeGreaterThan(0);
+    const all = await memory.listUnits({ bankId: 'b', key: 'k', includeSuperseded: true });
+    expect(all.total).toBe(7);
+    // The same key under other tags is another fact.
+    await memory.remember({ bankId: 'b', key: 'k', content: 'hers', scopeTags: ada });
+    expect((await memory.listUnits({ bankId: 'b', key: 'k' })).total).toBe(2);
+  });
+
+  it('a server whose clock is behind still replaces the current fact', async () => {
+    const store = makeStore();
+    const at = (iso: string) => new MemoryService({ store, now: () => new Date(iso) });
+    await at('2026-01-01T00:00:10Z').remember({ bankId: 'b', key: 'k', content: 'old' });
+    await at('2026-01-01T00:00:00Z').remember({ bankId: 'b', key: 'k', content: 'new' });
+    const live = await at('2026-01-01T00:00:00Z').listUnits({ bankId: 'b', key: 'k' });
+    expect(live.items.map((unit) => unit.content)).toEqual(['new']);
+  });
+
+  it('reembed covers mental models, and recall ignores their vector until then', async () => {
+    const store = makeStore();
+    const service = (name: string, vector: number[]) =>
+      new MemoryService({
+        store,
+        embedder: { embed: async (texts) => texts.map(() => vector) },
+        embeddingModel: name,
+        modelProvider: scriptedModel(),
+      });
+    const before = service('old', [1, 0]);
+    await before.retain({ bankId: 'b', content: 'Ada: likes tea', consolidate: true });
+    await before.upsertMentalModel({
+      id: 'hand',
+      bankId: 'b',
+      tenantId: null,
+      key: 'hand',
+      title: 'Hand',
+      content: 'written',
+      confidence: 1,
+      sourceUnitIds: [],
+      embedding: null,
+      autoRefresh: false,
+      lastRefreshedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const after = service('new', [1, 0]);
+    const semantic = async () =>
+      (await after.recall({ bankId: 'b', query: 'zzz', kinds: ['mental_model'] })).hits.length;
+    expect(await semantic()).toBe(0);
+    expect(await after.reembed()).toEqual({ reembedded: 1, mentalModels: 2, model: 'new' });
+    expect(await semantic()).toBe(2);
+    expect(await after.reembed()).toMatchObject({ reembedded: 0, mentalModels: 0 });
+  });
+
   it('parallel first writes to a bank all succeed', async () => {
     const memory = new MemoryService({ store: makeStore() });
     await Promise.all(

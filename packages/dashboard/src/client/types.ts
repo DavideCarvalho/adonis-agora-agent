@@ -580,6 +580,8 @@ export interface MemoryRecallDebugResponse {
 export interface MemoryReembedResponse {
   bankId: string;
   reembedded: number;
+  /** Mental models embedded again; absent from servers before 1.5. */
+  mentalModels?: number;
   /** The embedding model now stamped on the bank's vectors (`null` = embeddings off). */
   model: string | null;
   /** `'pgvector'`, `'scan'` or a custom index's name. */

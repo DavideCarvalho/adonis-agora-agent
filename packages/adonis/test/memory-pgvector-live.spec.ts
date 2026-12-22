@@ -233,4 +233,16 @@ describe.skipIf(url === undefined)('memory on pgvector (live)', () => {
     });
     expect((await resolveMemoryVectorIndex('auto', migrated))?.name).toBe('pgvector');
   });
+
+  it('parallel writes of one key from a pool of connections leave one current fact', async () => {
+    for (let round = 0; round < 5; round++) {
+      const key = `race-${round}`;
+      await Promise.all(
+        Array.from({ length: 8 }, (_, n) =>
+          service.remember({ bankId: 'race', key, content: `value ${n}` }),
+        ),
+      );
+      expect((await service.listUnits({ bankId: 'race', key })).total).toBe(1);
+    }
+  });
 });

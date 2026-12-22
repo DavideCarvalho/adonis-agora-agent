@@ -156,12 +156,12 @@ Each vector is stored with the name of its model, and only vectors of the curren
 import type { MemoryService } from '@adonis-agora/agent/memory'
 
 export async function reembedAll(memory: MemoryService) {
-  const { reembedded, model } = await memory.reembed({ batchSize: 64 })
-  return `${reembedded} units now use ${model}`
+  const { reembedded, mentalModels, model } = await memory.reembed({ batchSize: 64 })
+  return `${reembedded} units and ${mentalModels} mental models now use ${model}`
 }
 ```
 
-Deploy the new setting, then run it once. It takes one bank with `bankId`, works in batches, and continues where it stopped if you run it again. Changing `dimensions` counts as another model. Only units are embedded again. Mental models do not record their model: each keeps its old vector until consolidation rewrites it, and that vector is still compared when it has the same number of dimensions.
+Deploy the new setting, then run it once. It takes one bank with `bankId`, works in batches, and continues where it stopped if you run it again. Changing `dimensions` counts as another model. It covers units and mental models.
 
 ## Background jobs
 
@@ -265,7 +265,7 @@ export async function loadCatalog(
 
 If you run `remember` in parallel instead:
 
-- Never write the same `key` twice at the same time. Both would stay current.
+- Writing the same `key` twice at once is safe: one stays current and the other becomes history.
 - Record which rows are done, so a failed run can resume. Repeating an unchanged fact is cheap: it is not embedded again.
 
 ## Measured numbers

@@ -20,6 +20,8 @@ export interface ConsolidateDeps {
   modelProvider?: ModelProvider | undefined;
   modelId?: string | undefined;
   embedder?: (() => Promise<EmbeddingProvider | undefined>) | undefined;
+  /** Id of the model `embedder` uses, read after it resolves. */
+  embeddingModel?: (() => string | undefined) | undefined;
   vectorIndex?: MemoryVectorIndex | undefined;
   onUsage?: ((event: MemoryUsageEvent) => void | Promise<void>) | undefined;
 }
@@ -361,6 +363,7 @@ async function consolidateGroup(
       confidence: item.confidence,
       sourceUnitIds: item.sourceUnitIds,
       embedding: modelVectors[i] ?? null,
+      embeddingModel: modelVectors[i] ? (deps.embeddingModel?.() ?? null) : null,
       autoRefresh: true,
       scopeTags,
       lastRefreshedAt: now,

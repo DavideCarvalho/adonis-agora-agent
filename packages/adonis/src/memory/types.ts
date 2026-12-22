@@ -131,6 +131,8 @@ export interface MemoryMentalModel {
   confidence: number;
   sourceUnitIds: string[];
   embedding: number[] | null;
+  /** The model that produced `embedding`; recall skips it when the engine now uses another. */
+  embeddingModel?: string | null;
   autoRefresh: boolean;
   /**
    * The tags of the units it was built from; recall applies the caller's `scopeFilter` to them, like
@@ -578,6 +580,16 @@ export interface MemoryStore {
   /** One model per (`bankId`, `key`, set of `scopeTags`). */
   upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel>;
   listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]>;
+  /** Replaces vectors, skipping a model rewritten since it was read. Needed to `reembed` them. */
+  setMentalModelEmbeddings?(
+    bankId: string,
+    items: ReadonlyArray<{
+      id: string;
+      updatedAt: string;
+      embedding: number[] | null;
+      model: string;
+    }>,
+  ): Promise<void>;
   /** Deletes the models with `key`: every audience's, or only the one with exactly `scopeTags`. */
   deleteMentalModel(
     bankId: string,

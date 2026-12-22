@@ -219,11 +219,12 @@ describe('LucidMemoryStore batched writes (statement counts)', () => {
     traffic.statements = 0;
     await memory.remember({ bankId: 'bank-a', key: 'k-1', content: 'first' });
     // The bank is read back after its insert, which a concurrent first write may have won.
-    expect(traffic.statements).toBe(6);
+    // Then one read to settle a concurrent write of the same key.
+    expect(traffic.statements).toBe(7);
 
     traffic.statements = 0;
     await memory.remember({ bankId: 'bank-a', key: 'k-1', content: 'second' });
-    expect(traffic.statements).toBe(6);
+    expect(traffic.statements).toBe(7);
 
     await store.insertUnits(
       Array.from({ length: 64 }, (_, index) => unit(`r-${index}`, { embeddingModel: null })),
@@ -231,7 +232,8 @@ describe('LucidMemoryStore batched writes (statement counts)', () => {
     traffic.statements = 0;
     const result = await memory.reembed({ bankId: 'bank-a', batchSize: 64 });
     expect(result.reembedded).toBe(64);
-    // One SELECT for the batch, one batched UPDATE, one final SELECT that finds nothing stale.
-    expect(traffic.statements).toBe(3);
+    // One SELECT for the batch, one batched UPDATE, one final SELECT that finds nothing stale,
+    // and one SELECT of the bank's mental models.
+    expect(traffic.statements).toBe(4);
   });
 });
