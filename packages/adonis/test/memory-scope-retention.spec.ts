@@ -10,14 +10,15 @@ import {
 import { MemoryService } from '../src/memory/memory-service.js';
 import type { ModelProvider } from '../src/spi/model-provider.js';
 import type { LucidRawRunner } from '../src/stores/lucid.js';
-import { asStoreDb, makeMemoryDb } from './helpers/make-db.js';
+import { asStoreDb, makeStoreDb } from './helpers/make-db.js';
 
-const openDbs: Array<ReturnType<typeof makeMemoryDb>> = [];
+const openDbs: Array<Awaited<ReturnType<typeof makeStoreDb>>> = [];
 afterEach(async () => {
   while (openDbs.length > 0) await openDbs.pop()?.manager.closeAll();
 });
-function sqlite(): LucidRawRunner {
-  const db = makeMemoryDb();
+/** SQLite, or the Postgres / MySQL of the running project. */
+async function database(): Promise<LucidRawRunner> {
+  const db = await makeStoreDb();
   openDbs.push(db);
   return asStoreDb(db) as unknown as LucidRawRunner;
 }
@@ -66,11 +67,14 @@ const ada = ['user:ada'];
 const thread = (id: string) => ({ type: 'thread' as const, id });
 
 describe.each([
-  ['in-memory', () => new InMemoryMemoryStore() as MemoryStore],
-  ['lucid (sqlite)', () => new LucidMemoryStore(sqlite()) as MemoryStore],
+  ['in-memory', async () => new InMemoryMemoryStore() as MemoryStore],
+  ['lucid', async () => new LucidMemoryStore(await database()) as MemoryStore],
 ])('memory audiences and retention (%s)', (_name, makeStore) => {
   async function shared(prompts: string[] = []) {
-    const memory = new MemoryService({ store: makeStore(), modelProvider: scriptedModel(prompts) });
+    const memory = new MemoryService({
+      store: await makeStore(),
+      modelProvider: scriptedModel(prompts),
+    });
     const base = { bankId: 'b', consolidate: true };
     await memory.retain({
       ...base,
@@ -135,7 +139,7 @@ describe.each([
   });
 
   it('consolidating the same key under other tags keeps both facts', async () => {
-    const memory = new MemoryService({ store: makeStore() });
+    const memory = new MemoryService({ store: await makeStore() });
     const fact = (who: string, occurredAt: string) =>
       memory.remember({
         bankId: 'b',
@@ -172,7 +176,7 @@ describe.each([
   });
 
   it('a write never changes the tenant of a bank; without one it takes the bank’s', async () => {
-    const memory = new MemoryService({ store: makeStore() });
+    const memory = new MemoryService({ store: await makeStore() });
     await memory.remember({ bankId: 'b', tenantId: 't1', key: 'a', content: 'one' });
     const { unit } = await memory.remember({ bankId: 'b', key: 'b', content: 'two' });
     expect(unit.tenantId).toBe('t1');
@@ -183,14 +187,14 @@ describe.each([
   });
 
   it('a new version of a document with nothing to keep drops the old facts', async () => {
-    const memory = new MemoryService({ store: makeStore(), modelProvider: scriptedModel() });
+    const memory = new MemoryService({ store: await makeStore(), modelProvider: scriptedModel() });
     await memory.retain({ bankId: 'b', documentId: 'd', content: 'Ada: likes tea' });
     await memory.retain({ bankId: 'b', documentId: 'd', content: 'nothing here' });
     expect((await memory.listUnits({ bankId: 'b' })).total).toBe(0);
   });
 
   it('a document retained without a source stays forgotten', async () => {
-    const memory = new MemoryService({ store: makeStore() });
+    const memory = new MemoryService({ store: await makeStore() });
     const retain = () =>
       memory.retain({ bankId: 'b', documentId: 'd', content: 'Ada likes tea a lot' });
     const { units } = await retain();
@@ -200,7 +204,7 @@ describe.each([
   });
 
   it('forget by document takes its later parts, and only those', async () => {
-    const memory = new MemoryService({ store: makeStore() });
+    const memory = new MemoryService({ store: await makeStore() });
     for (const documentId of ['thread:1', 'thread:1#part-2', 'thread:10', 'thread:1#x']) {
       await memory.retain({ bankId: 'b', documentId, content: `Fact from ${documentId}` });
     }
@@ -216,7 +220,7 @@ describe.each([
   });
 
   it('parallel writes of one key leave exactly one current, and keep the rest as history', async () => {
-    const memory = new MemoryService({ store: makeStore() });
+    const memory = new MemoryService({ store: await makeStore() });
     await memory.remember({ bankId: 'b', key: 'k', content: 'first' });
     const results = await Promise.all(
       Array.from({ length: 6 }, (_, i) =>
@@ -234,7 +238,7 @@ describe.each([
   });
 
   it('a server whose clock is behind still replaces the current fact', async () => {
-    const store = makeStore();
+    const store = await makeStore();
     const at = (iso: string) => new MemoryService({ store, now: () => new Date(iso) });
     await at('2026-01-01T00:00:10Z').remember({ bankId: 'b', key: 'k', content: 'old' });
     await at('2026-01-01T00:00:00Z').remember({ bankId: 'b', key: 'k', content: 'new' });
@@ -243,7 +247,7 @@ describe.each([
   });
 
   it('reembed covers mental models, and recall ignores their vector until then', async () => {
-    const store = makeStore();
+    const store = await makeStore();
     const service = (name: string, vector: number[]) =>
       new MemoryService({
         store,
@@ -276,7 +280,7 @@ describe.each([
   });
 
   it('parallel first writes to a bank all succeed', async () => {
-    const memory = new MemoryService({ store: makeStore() });
+    const memory = new MemoryService({ store: await makeStore() });
     await Promise.all(
       Array.from({ length: 6 }, (_, i) =>
         memory.remember({ bankId: 'b', key: `k${i}`, content: `fact ${i}` }),
@@ -314,7 +318,7 @@ it('background consolidation only touches the tags that were retained', async ()
 });
 
 it('upgrading a table scopes what was consolidated before models had tags', async () => {
-  const db = sqlite();
+  const db = await database();
   const seed = new LucidMemoryStore(db);
   const memory = new MemoryService({ store: seed });
   const model = (bankId: string, key: string, autoRefresh: boolean) =>
@@ -341,7 +345,7 @@ it('upgrading a table scopes what was consolidated before models had tags', asyn
   // Another runner object: provisioning is remembered per runner.
   const upgraded = new LucidMemoryStore({
     rawQuery: (sql: string, bindings?: unknown[]) => db.rawQuery(sql, bindings),
-    dialect: (db as { dialect?: unknown }).dialect,
+    connection: () => (db as unknown as { connection(): unknown }).connection(),
   } as unknown as LucidRawRunner);
   const tags = async (bankId: string) =>
     Object.fromEntries(
@@ -354,4 +358,29 @@ it('upgrading a table scopes what was consolidated before models had tags', asyn
     query: 'text',
   });
   expect(hits.hits.map((hit) => hit.sourceId)).toEqual(['manual']);
+});
+
+it('units the caller cannot see do not use up the time search', async () => {
+  const store = new LucidMemoryStore(await database());
+  const memory = new MemoryService({ store });
+  await memory.remember({ bankId: 'b', key: 'open', content: 'x', occurredAt: '2026-01-01' });
+  await memory.remember({
+    bankId: 'b',
+    key: 'hers',
+    content: 'y',
+    scopeTags: ada,
+    occurredAt: '2026-01-02',
+  });
+  const found = (scopeFilter: { strictTagsOnly?: boolean }) =>
+    store.temporalCandidateIds({
+      bankId: 'b',
+      kinds: ['world'],
+      includeSuperseded: false,
+      from: '2025-12-31',
+      scopeFilter,
+      limit: 1,
+    });
+  const [open] = (await memory.listUnits({ bankId: 'b', key: 'open' })).items;
+  expect(await found({})).toEqual([open!.id]);
+  expect(await found({ strictTagsOnly: true })).toEqual([]);
 });

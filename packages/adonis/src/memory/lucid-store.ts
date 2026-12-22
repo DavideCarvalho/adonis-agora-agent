@@ -990,7 +990,12 @@ export class LucidMemoryStore implements MemoryStore {
   ): Promise<string[]> {
     const bindings: unknown[] = [];
     let where = unitFilterClause(input, bindings);
-    if (isPostgresDb(this.#db)) where += pgScopeClause(input.scopeFilter, bindings);
+    if (isPostgresDb(this.#db)) {
+      where += pgScopeClause(input.scopeFilter, bindings);
+    } else if (input.scopeFilter && !input.scopeFilter.allowedTags?.length) {
+      // Before the LIMIT, or units the caller cannot see use it up.
+      where += input.scopeFilter.strictTagsOnly ? ' AND 1 = 0' : ` AND "scope_tags" = '[]'`;
+    }
     const range: string[] = [];
     if (input.from !== undefined) {
       range.push(`"occurred_at" >= ?`);

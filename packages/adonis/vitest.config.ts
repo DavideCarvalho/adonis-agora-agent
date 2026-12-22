@@ -27,6 +27,8 @@ const LUCID_STORE_SPECS = [
   'test/inline-agent.spec.ts',
   'test/lucid-confirm-token-store.spec.ts',
   'test/lucid-store.spec.ts',
+  'test/memory-recall-scope.spec.ts',
+  'test/memory-scope-retention.spec.ts',
   'test/message-fields.spec.ts',
   'test/poppy-connections/stores.spec.ts',
   'test/pricing.spec.ts',
