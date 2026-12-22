@@ -47,6 +47,7 @@ import {
   settleElicitation,
 } from './elicitation.js';
 import { renderHistorySummary } from './history-window.js';
+import { tailOf } from './memory/extraction.js';
 import { formatRecallBlock } from './memory/memory-service.js';
 import { documentPartId } from './memory/scope-tags.js';
 import {
@@ -1160,6 +1161,8 @@ function turnMessageLimit(window: HistoryWindow | undefined): number | undefined
 
 /** Messages per part when a conversation is retained (see `documentPartId`). */
 const RETAIN_PART_MESSAGES = 20;
+/** Messages before a part the extraction model sees, to understand how the part begins. */
+const RETAIN_CONTEXT_MESSAGES = 4;
 
 /**
  * Read the thread: the store's bounded WINDOW where it offers one, else its whole transcript cut to
@@ -4434,24 +4437,35 @@ async function runAgentTurn<TOutput = unknown>(
           const lastPart = Math.floor((lines.length - 1) / RETAIN_PART_MESSAGES);
           for (let part = firstPart; part <= lastPart; part++) {
             const start = part * RETAIN_PART_MESSAGES;
-            let content: string | null = lines
-              .slice(start, start + RETAIN_PART_MESSAGES)
-              .join('\n\n');
-            if (sm.config.beforeRetain) {
-              content = await sm.config.beforeRetain({
-                content,
-                actor: input.actor,
-                threadId: input.threadId,
-                ...(input.agentName !== undefined ? { agentName: input.agentName } : {}),
-                ...(input.pageContext !== undefined ? { pageContext: input.pageContext } : {}),
-                scope,
-              });
-            }
+            const review = async (text: string): Promise<string | null> =>
+              sm.config.beforeRetain
+                ? sm.config.beforeRetain({
+                    content: text,
+                    actor: input.actor,
+                    threadId: input.threadId,
+                    ...(input.agentName !== undefined ? { agentName: input.agentName } : {}),
+                    ...(input.pageContext !== undefined ? { pageContext: input.pageContext } : {}),
+                    scope,
+                  })
+                : text;
+            const content = await review(
+              lines.slice(start, start + RETAIN_PART_MESSAGES).join('\n\n'),
+            );
             if (content === null || !content.trim()) continue;
+            // The model reads these too, so they pass the same review.
+            const preceding =
+              start > 0
+                ? await review(
+                    tailOf(
+                      lines.slice(Math.max(0, start - RETAIN_CONTEXT_MESSAGES), start).join('\n\n'),
+                    ),
+                  )
+                : null;
             await sm.service.retain({
               bankId: scope.bankId,
               tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
               content,
+              ...(preceding?.trim() ? { precedingText: preceding } : {}),
               documentId: documentPartId(`thread:${input.threadId}`, part + 1),
               ...(scope.bank !== undefined ? { bank: scope.bank } : {}),
               source: { type: 'thread', id: input.threadId },

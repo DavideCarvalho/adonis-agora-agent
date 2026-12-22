@@ -22,11 +22,12 @@ In `config/agent.ts`: `structuredMemory(options)`, or a function that returns it
 | `vectorIndex` | `'auto'` | `'pgvector'`, `'scan'`, or a `MemoryVectorIndex`. `'auto'` is pgvector on PostgreSQL and scan elsewhere. |
 | `extractionModel` | the agent's default model | Catalog id used to extract and consolidate. |
 | `reflectionModel` | `extractionModel` | Catalog id used by `reflect`. |
-| `reranker` | none | A `Reranker` for `mid` and `high` recalls. |
+| `reranker` | none | For `mid` and `high` recalls: `'local'`, `{ provider: 'local', model?, cache?, dtype? }`, or a `Reranker`. |
 | `dispatcher` | `'auto'` | [Where background jobs run](/docs/agent/memory/production#background-jobs). |
 | `autoRetain` | `'debounced'` | Default for agents: `'debounced'`, `'after_turn'`, `'manual'`. |
 | `debounceMs` | `30000` | Wait after the last turn, for `'debounced'`. |
-| `maxExtractFacts` | `25` | Most facts taken from one `retain`. |
+| `maxExtractFacts` | `25` | Most facts taken from one part of a `retain`. |
+| `retainChunkSize` | `8000` | Longest part, in characters, one extraction call reads. |
 | `defaultMaxTokens` | `1200` | Token budget of a recall that sets none. |
 | `modelProvider` | the agent's `model` | Another `ModelProvider` for memory. |
 | `lucidDb` | — | A Lucid database to use directly, for scripts and tests. |
@@ -72,7 +73,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | Method | Input | Returns |
 | --- | --- | --- |
 | `remember(input)` | `bankId`, `key`, `content`; `tenantId?`, `context?`, `kind?` (`'world'`), `scopeTags?`, `source?`, `documentId?`, `actorRef?`, `occurredAt?` (now), `pinned?`, `confidence?` (`1`), `bank?` | `{ unit, superseded, unchanged }` |
-| `retain(input)` | `bankId`, `content`; `tenantId?`, `documentId?`, `idempotencyKey?`, `occurredAt?`, `source?`, `scopeTags?`, `actorRef?`, `bank?`, `async?`, `debounceMs?`, `consolidate?` | `{ queued, runId?, skipped?, units, unitsCreated, entitiesTouched, linksCreated, … }` |
+| `retain(input)` | `bankId`, `content`; `tenantId?`, `precedingText?`, `documentId?`, `idempotencyKey?`, `occurredAt?`, `source?`, `scopeTags?`, `actorRef?`, `bank?`, `async?`, `debounceMs?`, `consolidate?` | `{ queued, runId?, skipped?, units, unitsCreated, entitiesTouched, linksCreated, … }` |
 | `consolidate(input)` | `bankId`; `tenantId?`, `scopeTags?` (only this group), `actorRef?`, `mentalModelKeys?` (also refresh these, even with `autoRefresh: false`), `async?` (`true` queues it) | `{ queued, runId?, supersededCount, entitiesUpdated, mentalModelsUpdated, … }` |
 | `reembed(options?)` | `bankId?`, `batchSize?` (`64`) | `{ reembedded, mentalModels, model }` |
 | `executeRetain(input)`, `executeConsolidate(input)` | same as above | Run now, for a custom worker. |

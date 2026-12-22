@@ -1,5 +1,4 @@
 import type { ModelProvider } from '../spi/model-provider.js';
-import type { Reranker } from '../spi/reranker.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
 
 /** The three stored fact/observation networks (mental models live in their own table). */
@@ -177,6 +176,14 @@ export class MemoryScopeError extends Error {
   }
 }
 
+/** The extraction model did not answer with usable JSON, even when asked again. */
+export class MemoryExtractionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MemoryExtractionError';
+  }
+}
+
 export interface RetainSource {
   type: MemorySourceType;
   id?: string | null;
@@ -188,6 +195,11 @@ export interface RetainInput {
   tenantId?: string | null;
   /** Raw text or formatted chronological conversation to extract memories from. */
   content: string;
+  /**
+   * What came right before `content` (the previous messages), so a reply like "yes, the second one"
+   * can be understood. The extraction model reads it but takes no facts from it.
+   */
+  precedingText?: string;
   /**
    * Stable container id (e.g. `thread:<id>` or `meeting:<id>`). Re-retaining with the same
    * `documentId` replaces previously extracted units for that document (Hindsight upsert pattern).
@@ -585,7 +597,21 @@ export interface MemoryStore {
     }>,
   ): Promise<void>;
   getUnitEntityNames(bankId: string, unitIds: readonly string[]): Promise<Map<string, string[]>>;
-  getUnitIdsByEntityIds(bankId: string, entityIds: readonly string[]): Promise<string[]>;
+  /** Units mentioning these entities. With `candidates`: the newest that pass its filters. */
+  getUnitIdsByEntityIds(
+    bankId: string,
+    entityIds: readonly string[],
+    candidates?: MemoryCandidateQuery,
+  ): Promise<string[]>;
+  /**
+   * Units that share entities with `seedUnitIds`, with a score that is higher the more they share
+   * and the rarer those entities are. Lets recall follow what the question resembles to what it is
+   * about, without the question naming anyone.
+   */
+  relatedUnitIds?(
+    seedUnitIds: readonly string[],
+    candidates: MemoryCandidateQuery,
+  ): Promise<Map<string, number>>;
 
   insertLinks(links: Array<Omit<MemoryLink, 'createdAt'>>): Promise<void>;
   getLinkedUnitIds(
@@ -597,6 +623,13 @@ export interface MemoryStore {
   /** One model per (`bankId`, `key`, set of `scopeTags`). */
   upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel>;
   listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]>;
+  /** The models a caller may see, newest first: what recall ranks. */
+  visibleMentalModels?(input: {
+    bankId: string;
+    tenantId?: string | null | undefined;
+    scopeFilter?: RecallScopeFilter | undefined;
+    limit: number;
+  }): Promise<MemoryMentalModel[]>;
   /** Replaces vectors, skipping a model rewritten since it was read. Needed to `reembed` them. */
   setMentalModelEmbeddings?(
     bankId: string,
@@ -670,8 +703,11 @@ export interface MemoryEngineOptions {
   extractionModel?: string;
   /** Model id in the agent's `ModelCatalog` used for `reflect()`. */
   reflectionModel?: string;
-  /** Optional cross-encoder / HTTP reranker (e.g. `HttpReranker`) for `mid`/`high` recall budgets. */
-  reranker?: Reranker;
+  /**
+   * Reorders `mid`/`high` recalls: `'local'` (a cross-encoder in this process) or any `Reranker`, such
+   * as `HttpReranker`. With one, recall also follows the entities of the closest facts.
+   */
+  reranker?: import('./local-reranker.js').MemoryRerankerSetting;
   /**
    * How async `retain` / `consolidate` jobs are dispatched (mirrors `@adonis-agora/payments` & `@adonis-agora/flags`):
    * - `'auto'` (default): `@adonis-agora/durable` → `@adonisjs/queue` → `'in-process'`
@@ -686,6 +722,11 @@ export interface MemoryEngineOptions {
   autoRetain?: AutoRetainMode;
   /** Default debounce window in ms for conversation `retain` by `documentId` (default `30_000`). */
   debounceMs?: number;
+  /**
+   * Longest text, in characters, one extraction call reads (default `8000`). A longer `retain` is cut
+   * between paragraphs or lines and extracted in several calls.
+   */
+  retainChunkSize?: number;
   /** Max facts extracted per retain chunk (default `25`). */
   maxExtractFacts?: number;
   /** Default token budget for `recall()` (default `1200`). */

@@ -72,6 +72,7 @@ export interface MemoryServiceDeps {
   reflectionModel?: string | undefined;
   reranker?: Reranker | undefined;
   maxExtractFacts?: number | undefined;
+  retainChunkSize?: number | undefined;
   defaultMaxTokens?: number | undefined;
   autoRetain?: AutoRetainMode | undefined;
   debounceMs?: number | undefined;
@@ -273,6 +274,7 @@ export class MemoryService {
   readonly #reflectionModel?: string | undefined;
   readonly #reranker?: Reranker | undefined;
   readonly #maxExtractFacts: number;
+  readonly #retainChunkSize: number | undefined;
   readonly #defaultMaxTokens: number;
   readonly #autoRetain: AutoRetainMode;
   readonly #debounceMs: number;
@@ -290,6 +292,7 @@ export class MemoryService {
     this.#reflectionModel = deps.reflectionModel;
     this.#reranker = deps.reranker;
     this.#maxExtractFacts = deps.maxExtractFacts ?? 25;
+    this.#retainChunkSize = deps.retainChunkSize;
     this.#defaultMaxTokens = deps.defaultMaxTokens ?? 1200;
     this.#autoRetain = deps.autoRetain ?? 'debounced';
     this.#debounceMs = deps.debounceMs ?? 30_000;
@@ -1009,6 +1012,8 @@ export class MemoryService {
 
     let extracted = await extractMemoriesFromContent({
       content: input.content,
+      precedingText: input.precedingText,
+      chunkSize: this.#retainChunkSize,
       bankId,
       tenantId,
       actorRef: input.actorRef ?? null,

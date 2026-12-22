@@ -190,7 +190,7 @@ export async function historyOf(memory: MemoryService, bankId: string, key: stri
 | | `remember` | `retain` |
 | --- | --- | --- |
 | Input | one fact, already written | any text: a conversation, meeting notes |
-| Model call | none (only the embedding) | one to extract; background runs add one to consolidate |
+| Model call | none (only the embedding) | one per 8000 characters to extract; background runs add one to consolidate |
 | Identity | `key` + `scopeTags`: a new value supersedes the old | `documentId`: a new version **replaces** the document's units |
 | Runs | inline | in the background when a [dispatcher](/docs/agent/memory/production#background-jobs) is configured (the default) |
 | Use it for | what someone states explicitly, imports, structured data | what has to be found inside text |
@@ -215,9 +215,10 @@ export async function retainMeeting(
 - With a dispatcher, `retain` returns `{ queued: true, runId }` before anything is extracted. Pass `async: false` to wait for the units.
 - `source` defaults to `document` when there is a `documentId`, else to `manual`. Set it to trace a fact back to where it came from.
 - `idempotencyKey` skips a retain that already ran with that key, before the model call.
-- One call extracts at most `maxExtractFacts` facts (25). Split long documents, each part with its own `documentId`.
+- A long text is cut into parts of up to `retainChunkSize` characters (8000), between paragraphs or lines. Each part is one model call that extracts at most `maxExtractFacts` facts (25), and also sees the end of the part before it, as context.
+- `precedingText` gives the first part that context: what was said right before, so that "yes, the second one" makes sense. No facts are taken from it.
 - If a new version of a document yields no facts, the units of the previous version are deleted.
-- If the model does not answer with valid JSON, each line of the text of 8 characters or more is stored as a `world` fact with confidence `0.75`.
+- If the model does not answer with valid JSON, it is asked once more, and a long part is then cut in two. If that fails too, `retain` throws `MemoryExtractionError` and stores nothing, so a queue can retry.
 
 ### Letting the model write a fact
 
@@ -326,7 +327,7 @@ Checked against [Hindsight's documentation](https://hindsight.ai/oss) in Decembe
 | Deleting a source | also deletes the observations derived from it | also deletes the consolidated mental models built from it, and the entities nothing else mentions |
 | `reflect` | an agentic loop with its own search tools | one recall and one model call |
 | Entity matching | fuzzy names plus co-occurrence | exact name or alias |
-| Reranking | a local cross-encoder by default | none, unless you pass a `reranker` |
+| Reranking | a local cross-encoder by default | the same idea, off until you set `reranker: 'local'` |
 | Default recall budget | 4096 tokens | 1200 tokens |
 
 **What does not exist here:** directives, returning the source text (chunks) with a recall, pages and knowledge banks, webhooks, and decision models.

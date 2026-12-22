@@ -88,6 +88,12 @@ export class MemoryEmbeddingsConfigError extends Error {
   }
 }
 
+export interface TransformersEnv {
+  cacheDir?: string | null;
+  useCustomCache?: boolean;
+  customCache?: TransformersCustomCache | null;
+}
+
 interface TransformersModuleLike {
   pipeline: (
     task: 'feature-extraction',
@@ -101,11 +107,7 @@ interface TransformersModuleLike {
       tolist(): number[][];
     }>
   >;
-  env?: {
-    cacheDir?: string | null;
-    useCustomCache?: boolean;
-    customCache?: TransformersCustomCache | null;
-  };
+  env?: TransformersEnv;
 }
 
 type TransformersLoader = () => Promise<TransformersModuleLike>;
@@ -137,6 +139,27 @@ export async function hasLocalEmbeddingRuntime(
   }
 }
 
+/** Points transformers.js at the folder or Drive disk where models are kept. */
+export function applyModelCache(
+  env: TransformersEnv | undefined,
+  options: { cacheDir?: string; cache?: LocalModelCacheOptions },
+): void {
+  const dir = options.cache?.dir ?? options.cacheDir;
+  const disk = options.cache?.disk;
+  if (typeof disk === 'string') {
+    throw new MemoryEmbeddingsConfigError(
+      `cache.disk '${disk}' is a Drive disk name: set it in config/agent.ts (which reads @adonisjs/drive) or pass the Disk itself.`,
+    );
+  }
+  if (!env) return;
+  if (disk !== undefined) {
+    env.useCustomCache = true;
+    env.customCache = driveModelCache({ disk, dir, prefix: options.cache?.prefix });
+  } else if (dir) {
+    env.cacheDir = dir;
+  }
+}
+
 /**
  * In-process embeddings over transformers.js (ONNX). The pipeline loads once, lazily, on the first
  * `embed` — boot never downloads a model. Vectors are mean-pooled and L2-normalized.
@@ -162,25 +185,7 @@ export function localEmbeddings(
           }`,
         );
       }
-      const dir = options.cache?.dir ?? options.cacheDir;
-      const disk = options.cache?.disk;
-      if (disk !== undefined && typeof disk === 'string') {
-        throw new MemoryEmbeddingsConfigError(
-          `cache.disk '${disk}' is a Drive disk name: resolve it with resolveMemoryEmbeddings (which reads @adonisjs/drive) or pass the Disk itself.`,
-        );
-      }
-      if (transformers.env) {
-        if (disk !== undefined) {
-          transformers.env.useCustomCache = true;
-          transformers.env.customCache = driveModelCache({
-            disk,
-            dir,
-            prefix: options.cache?.prefix,
-          });
-        } else if (dir) {
-          transformers.env.cacheDir = dir;
-        }
-      }
+      applyModelCache(transformers.env, options);
       return transformers.pipeline('feature-extraction', model, { dtype: options.dtype ?? 'q8' });
     })();
     // A failed load (no network, bad model id) must not poison every later call.

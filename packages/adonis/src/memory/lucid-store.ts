@@ -157,6 +157,9 @@ function sameAudience(a: readonly string[] | null, b: readonly string[] | null):
   return a === null || b === null ? a === b : sameScopeTags(a, b);
 }
 
+/** An entity mentioned more than this says little about what two facts have in common. */
+const MAX_ENTITY_MENTIONS = 500;
+
 /** For `LIKE ? ESCAPE '!'`: a backslash means different things in MySQL and Postgres literals. */
 function likeEscaped(value: string): string {
   return value.replace(/[%_!]/g, (c) => `!${c}`);
@@ -1411,17 +1414,59 @@ export class LucidMemoryStore implements MemoryStore {
     return map;
   }
 
-  async getUnitIdsByEntityIds(bankId: string, entityIds: readonly string[]): Promise<string[]> {
+  async getUnitIdsByEntityIds(
+    bankId: string,
+    entityIds: readonly string[],
+    candidates?: MemoryCandidateQuery,
+  ): Promise<string[]> {
     if (entityIds.length === 0) return [];
-    const placeholders = entityIds.map(() => '?').join(', ');
+    if (candidates) {
+      const bindings: unknown[] = [];
+      let where = unitFilterClause(candidates, bindings);
+      where += this.#scopeClause(candidates.scopeFilter, bindings);
+      const rows = await this.#query(
+        `SELECT "id" FROM ${this.#t.units}
+         WHERE ${where} AND "id" IN (SELECT "unit_id" FROM ${this.#t.unitEntities}
+           WHERE "bank_id" = ? AND "entity_id" IN (${placeholders(entityIds.length)}))
+         ORDER BY "occurred_at" DESC, "id" LIMIT ?`,
+        [...bindings, bankId, ...entityIds, Math.max(1, candidates.limit)],
+      );
+      return rows.map((row) => asString(row.id)).filter(Boolean);
+    }
+    const marks = placeholders(entityIds.length);
     const rows = await this.#query(
       `SELECT DISTINCT ue."unit_id"
        FROM ${this.#t.unitEntities} ue
        INNER JOIN ${this.#t.units} u ON u."id" = ue."unit_id"
-       WHERE ue."bank_id" = ? AND u."deleted_at" IS NULL AND ue."entity_id" IN (${placeholders})`,
+       WHERE ue."bank_id" = ? AND u."deleted_at" IS NULL AND ue."entity_id" IN (${marks})`,
       [bankId, ...entityIds],
     );
     return rows.map((row) => asString(row.unit_id)).filter(Boolean);
+  }
+
+  async relatedUnitIds(
+    seedUnitIds: readonly string[],
+    candidates: MemoryCandidateQuery,
+  ): Promise<Map<string, number>> {
+    if (seedUnitIds.length === 0) return new Map();
+    const seeds = placeholders(seedUnitIds.length);
+    const { bankId } = candidates;
+    const bindings: unknown[] = [bankId, ...seedUnitIds, MAX_ENTITY_MENTIONS, ...seedUnitIds];
+    let where = unitFilterClause(candidates, bindings);
+    where += this.#scopeClause(candidates.scopeFilter, bindings);
+    bindings.push(Math.max(1, candidates.limit));
+    const rows = await this.#query(
+      `SELECT b."unit_id", SUM(1.0 / (1 + a."mention_count")) AS "score"
+       FROM (SELECT DISTINCT ue."entity_id", e."mention_count"
+             FROM ${this.#t.unitEntities} ue INNER JOIN ${this.#t.entities} e ON e."id" = ue."entity_id"
+             WHERE ue."bank_id" = ? AND ue."unit_id" IN (${seeds}) AND e."mention_count" <= ?) a
+       INNER JOIN ${this.#t.unitEntities} b ON b."entity_id" = a."entity_id"
+       WHERE b."unit_id" NOT IN (${seeds})
+         AND b."unit_id" IN (SELECT "id" FROM ${this.#t.units} WHERE ${where})
+       GROUP BY b."unit_id" ORDER BY "score" DESC, b."unit_id" LIMIT ?`,
+      bindings,
+    );
+    return new Map(rows.map((row) => [asString(row.unit_id), asNumber(row.score)]));
   }
 
   async insertLinks(links: Array<Omit<MemoryLink, 'createdAt'>>): Promise<void> {
@@ -1576,6 +1621,24 @@ export class LucidMemoryStore implements MemoryStore {
       embeddingModel: model.embeddingModel ?? null,
       updatedAt: now,
     };
+  }
+
+  async visibleMentalModels(input: {
+    bankId: string;
+    tenantId?: string | null | undefined;
+    scopeFilter?: RecallScopeFilter | undefined;
+    limit: number;
+  }): Promise<MemoryMentalModel[]> {
+    const bindings: unknown[] = [input.bankId];
+    let where = `"bank_id" = ?${this.#tenantClause(input.tenantId, bindings)}`;
+    if (input.scopeFilter) {
+      where += ` AND "scope_tags" IS NOT NULL${this.#scopeClause(input.scopeFilter, bindings)}`;
+    }
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.mentalModels} WHERE ${where} ORDER BY "updated_at" DESC, "id" LIMIT ?`,
+      [...bindings, Math.max(1, input.limit)],
+    );
+    return rows.map(rowToMentalModel);
   }
 
   async setMentalModelEmbeddings(

@@ -1846,20 +1846,21 @@ export default class AgentProvider {
     const { resolveMemoryEmbeddings } = await import('../src/memory/embeddings.js');
     type ModelCacheDisk = import('../src/memory/model-cache.js').ModelCacheDisk;
     const { resolveMemoryVectorIndex } = await import('../src/memory/engine-setup.js');
-    const embeddings = await resolveMemoryEmbeddings(opts.embeddings, {
-      // `cache: { disk: 's3' }` on the local model reads the disk from @adonisjs/drive.
-      resolveDisk: async (name) => {
-        if (!this.app.container.hasBinding('drive.manager' as never)) {
-          throw new Error(
-            `[@adonis-agora/agent] memoryEngine.embeddings cache.disk '${name}' needs @adonisjs/drive (node ace add @adonisjs/drive).`,
-          );
-        }
-        const drive = (await this.app.container.make('drive.manager' as never)) as {
-          use(disk: string): ModelCacheDisk;
-        };
-        return drive.use(name);
-      },
-    });
+    // `cache: { disk: 's3' }` on a local model reads the disk from @adonisjs/drive.
+    const resolveDisk = async (name: string) => {
+      if (!this.app.container.hasBinding('drive.manager' as never)) {
+        throw new Error(
+          `[@adonis-agora/agent] memoryEngine cache.disk '${name}' needs @adonisjs/drive (node ace add @adonisjs/drive).`,
+        );
+      }
+      const drive = (await this.app.container.make('drive.manager' as never)) as {
+        use(disk: string): ModelCacheDisk;
+      };
+      return drive.use(name);
+    };
+    const embeddings = await resolveMemoryEmbeddings(opts.embeddings, { resolveDisk });
+    const { resolveMemoryReranker } = await import('../src/memory/local-reranker.js');
+    const reranker = await resolveMemoryReranker(opts.reranker, { resolveDisk });
     const vectorIndex = await resolveMemoryVectorIndex(opts.vectorIndex, memoryStore);
 
     const userOnUsage = opts.onUsage;
@@ -1871,8 +1872,9 @@ export default class AgentProvider {
       modelProvider: opts.modelProvider ?? model,
       extractionModel: opts.extractionModel,
       reflectionModel: opts.reflectionModel,
-      reranker: opts.reranker,
+      reranker,
       maxExtractFacts: opts.maxExtractFacts,
+      retainChunkSize: opts.retainChunkSize,
       defaultMaxTokens: opts.defaultMaxTokens,
       autoRetain: opts.autoRetain,
       debounceMs: opts.debounceMs,

@@ -38,7 +38,9 @@ async function boot() {
           connections: { app: sqlite('app'), domain: sqlite('domain') },
         },
         agent: defineConfig({
-          model: new FakeModelProvider(() => ({ text: 'ok' })),
+          model: new FakeModelProvider(() => ({
+            text: '{"facts":[{"kind":"world","content":"Noted right before a deploy"}]}',
+          })),
           actorResolver: headerActorResolver,
           pricingStore: false,
           governanceQueries: false,
