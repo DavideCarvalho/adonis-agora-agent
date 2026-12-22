@@ -312,7 +312,9 @@ export function agentAccountExtension(deps: AgentAccountDeps): AccountExtension 
       title: { key: 'agent.memory.title' },
       nav: { label: { key: 'agent.memory.nav' }, group: 'ai', order: 104 },
       async load(ctx) {
-        const { units } = await memory.memoriesOf((await actorOf(ctx)).id);
+        const { units } = await memory.memoriesOf((await actorOf(ctx)).id, {
+          onlyUnits: true,
+        });
         const offset = cursorOffset(ctx.query.cursor);
         const items: ListItem[] = units.slice(offset, offset + PAGE_SIZE).map((unit) => ({
           title: truncate(unit.content, MAX_PREVIEW),
@@ -344,7 +346,7 @@ export function agentAccountExtension(deps: AgentAccountDeps): AccountExtension 
           async handle(ctx, input) {
             const person = (await actorOf(ctx)).id;
             // Only among their own: the id comes from the browser.
-            const unit = (await memory.memoriesOf(person)).units.find(
+            const unit = (await memory.memoriesOf(person, { onlyUnits: true })).units.find(
               (entry) => entry.id === input.target,
             );
             if (!unit) return notFound('agent.notFound');
@@ -491,10 +493,9 @@ async function exportOf(deps: AgentAccountDeps, actor: Actor): Promise<unknown> 
     limit: MAX_EXPORTED_THREADS + 1,
     tenantScope: null,
   });
-  const conversations = [];
-  for (const summary of listed.slice(0, MAX_EXPORTED_THREADS)) {
+  const read = async (summary: (typeof listed)[number]) => {
     const thread = await deps.service.getThread(summary.id);
-    conversations.push({
+    return {
       id: summary.id,
       title: summary.title,
       createdAt: summary.createdAt,
@@ -508,13 +509,21 @@ async function exportOf(deps: AgentAccountDeps, actor: Actor): Promise<unknown> 
             ? { attachments: message.attachments.map((file) => file.name) }
             : {}),
         })),
-    });
+    };
+  };
+  // A few at a time: authkit waits 30 seconds, and the database serves others too.
+  const conversations: Array<Awaited<ReturnType<typeof read>>> = [];
+  for (let start = 0; start < Math.min(listed.length, MAX_EXPORTED_THREADS); start += 8) {
+    const end = Math.min(start + 8, MAX_EXPORTED_THREADS);
+    conversations.push(...(await Promise.all(listed.slice(start, end).map(read))));
   }
   // With the facts since replaced: they are still kept.
   const memory = deps.memory?.knowsPeople
     ? await deps.memory.memoriesOf(actor.id, { history: true })
     : null;
-  if (conversations.length === 0 && !memory?.units.length && !memory?.files.length) return null;
+  const remembers =
+    memory && memory.units.length + memory.mentalModels.length + memory.files.length > 0;
+  if (conversations.length === 0 && !remembers) return null;
   return {
     conversations,
     ...(listed.length > MAX_EXPORTED_THREADS ? { truncated: true } : {}),
