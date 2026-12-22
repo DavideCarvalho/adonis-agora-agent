@@ -1,5 +1,11 @@
 # @adonis-agora/agent-dashboard
 
+## 1.1.2
+
+### Patch Changes
+
+- [#790](https://github.com/DavideCarvalho/adonis-agora-agent/pull/790) [`ac29f08`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/ac29f08e500bfa1ac233883194bb4c8e6d903685) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - The Memory page also reports how many mental models a re-embed updated.
+
 ## 1.1.1
 
 ### Patch Changes

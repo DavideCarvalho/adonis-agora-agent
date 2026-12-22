@@ -1,5 +1,66 @@
 # @adonis-agora/agent
 
+## 1.5.0
+
+### Minor Changes
+
+- [#792](https://github.com/DavideCarvalho/adonis-agora-agent/pull/792) [`5d4f172`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/5d4f172896f802c85bc0765920bde6631f1d950c) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory connects to the rest of the app, with Agora's libraries or your own:
+  
+  - `memoryScope({ bank, write, read, can })` builds `resolveBank` from permissions. `can` is any function, or `authzMemoryPermissions()` (`@adonis-agora/agent/authz`).
+  - `memoryEngine.person` and `memory.erasePerson(id)` erase everything about a person. `eraseOn` runs it when an account is deleted: `'authkit'`, or an event your app emits.
+  - `memory.retainFile()` remembers a file, and `memoryEngine.files` keeps it: `memoryFiles.drive()`, `memoryFiles.media()` or a `MemoryFileStore`. `memory.openFile()` links a recalled fact to its file, checking tags, and `memory.readFile()` answers its bytes. Files are deleted with their facts. Adds the `agent_memory_file` table (created at boot).
+
+- [#789](https://github.com/DavideCarvalho/adonis-agora-agent/pull/789) [`c18e5e1`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/c18e5e1c2343e98d053d746be19fe3cdd42ccc00) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory: `recall` and `reflect` hide tagged units when no `scopeFilter` is given, instead of returning the whole bank. This also covers the memory tools and agent turns whose `resolveBank` returns neither `scopeTags` nor `scopeFilter`. To read every unit whatever its tags, pass the new `scopeFilter: 'all'`. `listUnits` is unchanged, and the console still sees the whole bank.
+
+- [#791](https://github.com/DavideCarvalho/adonis-agora-agent/pull/791) [`75ef072`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/75ef072b5fd90487cf85d5da3c7a9818a129a0d0) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory: better extraction and recall, closer to how Hindsight does them.
+  
+  - Long texts are extracted in parts (`retainChunkSize`, 8000 characters), each with the end of the one before as context, instead of one call limited to 25 facts. `retain({ precedingText })` gives the first part context, and automatic retain passes the messages before the part.
+  - **An unreadable reply from the extraction model is no longer stored as facts.** The model is asked again, a long part is cut in two, and then `retain` throws `MemoryExtractionError`, which a queue or durable run retries.
+  - `reranker: 'local'` runs a multilingual cross-encoder in the process. With any reranker, recall follows the entities and links of the closest facts, and mixes the reranker's order with the fusion's instead of replacing it.
+  - Recall no longer loads every entity and mental model of the bank: names are looked up by index, a named entity brings its 200 newest units, and the 200 most recent mental models the reader can see are ranked.
+  - The `in-process` dispatcher tries a failed retain twice more.
+  - `beforeRetain` also runs for the context messages, so it is called once more per part after the first.
+
+- [#790](https://github.com/DavideCarvalho/adonis-agora-agent/pull/790) [`ac29f08`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/ac29f08e500bfa1ac233883194bb4c8e6d903685) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory: tags now cover everything derived from tagged facts, and facts are no longer lost by accident.
+  
+  **Privacy**
+  
+  - Consolidation works on one group of `scopeTags` at a time. Mental models carry the tags of their units and follow the reader's `scopeFilter`, and a fact no longer supersedes one with the same `key` and other tags. In banks that have tagged units, mental models consolidated by an earlier version are hidden, except from `scopeFilter: 'all'`, until consolidation writes them again. Adds the `agent_memory_mental_model.scope_tags` column (created at boot).
+  - Each unit records the names it uses for an entity (new table `agent_memory_entity_name`, created and filled at boot). A reader only sees, and matches, names and aliases used by units they can see; tagged facts no longer write entity summaries; and forgetting a fact erases the names only it used. Names match whole words, so "Ana" is no longer found in "semana". `hit.entities` has the names as each fact wrote them.
+  - `forgetByTag` also deletes mental models with the tag. `forget` deletes the consolidated mental models built from the unit. Both delete the entities nothing else mentions.
+  - A document retained without a `source` has the source type `document`, so facts forgotten from it stay forgotten.
+  
+  **Retention**
+  
+  - Automatic retain keeps a conversation in parts of 20 messages, so facts from its beginning are no longer deleted as it grows. `forget({ documentId })` covers every part.
+  - A new version of a document with no facts deletes the previous ones.
+  - Pending `in-process` jobs run at shutdown, for up to 10 seconds.
+  - A write no longer changes the tenant of an existing bank.
+  - Parallel first writes to a bank no longer fail, and parallel writes of one `key` leave a single current fact.
+  
+  **Setup**
+  
+  - `memoryEngine` uses the agent's Lucid store and connection, whatever its name. **If your agent's store is on a non-default connection and you never set `memoryEngine.connection`, your memories are on the default one: set `connection` to keep reading them there.**
+  - `autoCreateTables: false` also applies to pgvector.
+  - Vectors wider than 2000 dimensions are stored and searched without an index, with a warning, instead of failing.
+  - `reembed` also covers mental models (`mentalModels` in its result), and recall no longer compares their vectors across embedding models. Adds the `embedding_model` column to `agent_memory_mental_model`.
+  - External indexes receive `markSuperseded`.
+
+- [#794](https://github.com/DavideCarvalho/adonis-agora-agent/pull/794) [`202fa7c`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/202fa7ca64ca0a10d1b09a00e5d3d5f2ac148baa) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory learns from the rest of the app, and looks after itself:
+  
+  - `memoryEngine.sources` turns events into memories. `memorySources.event()` follows your app's events and `memorySources.channel()` any diagnostics event. Ready-made ones follow published content (`cms`), subscriptions (`payments`), documents written together (`collaboration`) and files deleted from the media library (`media`). A `MemorySource` of your own works too.
+  - `memory.maintain()` embeds what has no vector and consolidates the banks that changed. Schedule the durable workflow `agora.agent.memory.maintain`, or run `node ace agent:memory:maintain`.
+  - `autoRecall` can be a function of the turn, to decide with a feature flag. `rerank: true | false` on `recall` and `autoRecall` overrides the budget.
+
+- [#793](https://github.com/DavideCarvalho/adonis-agora-agent/pull/793) [`facb570`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/facb570efbbe9d5134e896027bf1a6233d783a78) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory can be seen, by people and by operators:
+  
+  - With `memoryEngine.person`, authkit's account console gets a **Memory** page where a person reads what is remembered about them and forgets one fact or everything. `memory.memoriesOf(id)` answers the same for a page of your own.
+  - The agent fills in authkit's data export (`exportData`) with the person's conversations, memories and file names.
+  - Diagnostics events `memory.retained`, `memory.recalled`, `memory.consolidated`, `memory.forgotten` and `memory.failed`, without any content, and a Memory section on Telescope's Agent tab.
+  - `agora:doctor --deep` checks memory (`agent.memory`).
+  - Commands `agent:memory:banks`, `agent:memory:reembed`, `agent:memory:consolidate` and `agent:memory:erase-person`.
+  - `createMemoryService` refuses `eraseOn`, which it used to ignore.
+
 ## 1.4.1
 
 ### Patch Changes
