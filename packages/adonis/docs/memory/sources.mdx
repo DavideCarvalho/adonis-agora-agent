@@ -141,11 +141,11 @@ export const chatSource: MemorySource = {
 }
 ```
 
-`apply(key, fn)` does the work in the background. Work with the same key runs in order.
+`apply(key, fn)` does the work in the background. Work with the same key runs in order. With `null` as the key, what is done to one bank follows the order of the events, across sources.
 
 ## What to expect
 
-- The work runs in the process where the event happened, after the event, up to four at a time. It does not use the [`dispatcher`](/docs/agent/memory/production#background-jobs), so that forgetting a document never runs before learning it.
+- The work runs in the process where the event happened, after the event, up to four at a time. What `event` and `channel` do to one bank follows the order of the events. Their functions run one at a time, so keep them quick. It does not use the [`dispatcher`](/docs/agent/memory/production#background-jobs), so that forgetting a document never runs before learning it.
 - Each one is tried 3 times, then logged as an error. A normal shutdown waits up to 10 seconds for the rest. A crash loses it.
 - When it cannot be lost, call `memory.retain` or `memory.forget` from a job of your own.
 - What existed before you added a source is not read. Load it once from a command.

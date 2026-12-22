@@ -185,10 +185,79 @@ describe('memory sources', () => {
         content: 'Opens at ten',
         tenantId: 'acme',
         scopeTags: ['public'],
-        documentId: 'cms:posts:1',
+        documentId: 'cms:acme:posts:1',
       },
     ]);
     expect(bank.mock.calls.every(([given]) => !('doc' in given))).toBe(true);
+  });
+
+  it('cms: two tenants sharing a bank keep a document with the same id each', async () => {
+    const memory = engine();
+    let emit!: (event: MemoryCmsEvent) => void;
+    const on = (listener: typeof emit) => {
+      emit = listener;
+      return () => {};
+    };
+    const cms = { events: { on } };
+    const started = await follow(
+      memory,
+      memorySources.cms({ cms, bank: () => 'site', collections: { posts: (doc) => doc.body } }),
+    );
+    const base = {
+      collection: 'posts',
+      operation: 'update',
+      documentId: '1',
+      userId: null,
+    } as const;
+    emit({ ...base, tenant: 'acme', doc: { body: 'Acme opens at nine' } });
+    emit({ ...base, tenant: 'globex', doc: { body: 'Globex opens at ten' } });
+    emit({ ...base, tenant: null, doc: { body: 'Everyone closes at six' } });
+    await started.stop();
+    expect(await facts(memory, 'site')).toEqual([
+      'Acme opens at nine',
+      'Everyone closes at six',
+      'Globex opens at ten',
+    ]);
+  });
+
+  it('two events about one document keep their order, however slow the first is', async () => {
+    const memory = engine();
+    const listeners = new Map<string, (payload: unknown) => void>();
+    const emitter = {
+      on: (name: string, listener: (payload: unknown) => void) =>
+        void listeners.set(name, listener),
+    };
+    const app = { container: { hasBinding: () => true, make: async () => emitter } };
+    const about = (id: string) => ({ bankId: 'team', documentId: `meeting:${id}` });
+    const retain = memory.retain.bind(memory);
+    const order: string[] = [];
+    vi.spyOn(memory, 'retain').mockImplementation(async (input) => {
+      if (input.bankId === 'team') await new Promise((resolve) => setTimeout(resolve, 30));
+      const result = await retain(input);
+      order.push(input.bankId);
+      return result;
+    });
+    const started = await startMemorySources(
+      [
+        memorySources.event('ended', async ({ id }) => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return { retain: { ...about(id), content: 'The launch is in May' } };
+        }),
+        memorySources.event('deleted', ({ id }) => ({ forget: about(id) })),
+        memorySources.channel('agora:test:other', () => ({
+          retain: { bankId: 'other', content: 'Another bank does not wait' },
+        })),
+      ],
+      memory,
+      { app },
+    );
+    running.push(started);
+    listeners.get('ended')!({ id: '1' });
+    listeners.get('deleted')!({ id: '1' });
+    publish('agora:test:other', {});
+    await started.stop();
+    expect(await facts(memory, 'team')).toEqual([]);
+    expect(order).toEqual(['other', 'team']);
   });
 
   it('payments: the plan and the state are two facts, and the state replaces itself', async () => {

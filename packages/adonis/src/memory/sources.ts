@@ -21,9 +21,14 @@ export interface MemorySourceContext {
   };
   /**
    * Does what `actions` answers in the background, trying 3 times. Work with the same `key` runs in
-   * the order it was asked for. Answers whether it was done; never rejects.
+   * the order it was asked for. A `null` key is for work that cannot name what it is about: what is
+   * done to one bank then follows the order it was asked for, whichever source asked. Answers
+   * whether it was done; never rejects.
    */
-  apply(key: string, actions: () => MemoryActions | Promise<MemoryActions>): Promise<boolean>;
+  apply(
+    key: string | null,
+    actions: () => MemoryActions | Promise<MemoryActions>,
+  ): Promise<boolean>;
 }
 
 /** Something in the app that memory follows: a `memorySources.*`, or your own. */
@@ -70,18 +75,47 @@ export async function startMemorySources(
     }
   };
 
+  const chain = (id: string, work: () => Promise<boolean>): Promise<boolean> => {
+    const task = (chains.get(id) ?? Promise.resolve(true)).then(work);
+    chains.set(id, task);
+    void task.then(() => {
+      if (chains.get(id) === task) chains.delete(id);
+    });
+    return task;
+  };
+  const retryDelayMs = options.retryDelayMs ?? 1000;
+
+  /** Two events can be about one document, so what each wants is asked for in order, across sources. */
+  const inBankOrder = async (
+    label: string,
+    actions: () => MemoryActions | Promise<MemoryActions>,
+  ): Promise<boolean> => {
+    const done: Promise<boolean>[] = [];
+    const asked = await chain('ask', () =>
+      attempt(label, retryDelayMs, async () => {
+        for (const action of listOf(await actions())) {
+          done.push(
+            chain(`bank\n${bankOf(action)}`, () =>
+              slot(() => attempt(label, retryDelayMs, () => perform(action, memory))),
+            ),
+          );
+        }
+      }),
+    );
+    return asked && (await Promise.all(done)).every(Boolean);
+  };
+
   const applyFor =
     (source: string): MemorySourceContext['apply'] =>
     (key, actions) => {
-      const id = `${source}\n${key}`;
-      const task = (chains.get(id) ?? Promise.resolve(true)).then(() =>
-        slot(() => attempt(`${source} (${key})`, options.retryDelayMs ?? 1000, actions, memory)),
+      if (key === null) return inBankOrder(source, actions);
+      return chain(`${source}\n${key}`, () =>
+        slot(() =>
+          attempt(`${source} (${key})`, retryDelayMs, async () => {
+            for (const action of listOf(await actions())) await perform(action, memory);
+          }),
+        ),
       );
-      chains.set(id, task);
-      void task.then(() => {
-        if (chains.get(id) === task) chains.delete(id);
-      });
-      return task;
     };
 
   const stop = async () => {
@@ -106,22 +140,28 @@ export async function startMemorySources(
   return { stop };
 }
 
+const listOf = (actions: MemoryActions): readonly MemoryAction[] =>
+  !actions ? [] : Array.isArray(actions) ? actions : [actions as MemoryAction];
+
+const bankOf = (action: MemoryAction): string =>
+  ('remember' in action ? action.remember : 'retain' in action ? action.retain : action.forget)
+    .bankId;
+
+async function perform(action: MemoryAction, memory: MemoryService): Promise<void> {
+  if ('remember' in action) await memory.remember(action.remember);
+  else if ('retain' in action) {
+    await memory.retain({ consolidate: true, ...action.retain, async: false });
+  } else await memory.forget(action.forget);
+}
+
 async function attempt(
   label: string,
   delayMs: number,
-  actions: () => MemoryActions | Promise<MemoryActions>,
-  memory: MemoryService,
+  work: () => Promise<void>,
 ): Promise<boolean> {
   for (let count = 1; ; count++) {
     try {
-      const wanted = await actions();
-      if (!wanted) return true;
-      for (const action of Array.isArray(wanted) ? wanted : [wanted as MemoryAction]) {
-        if ('remember' in action) await memory.remember(action.remember);
-        else if ('retain' in action) {
-          await memory.retain({ consolidate: true, ...action.retain, async: false });
-        } else await memory.forget(action.forget);
-      }
+      await work();
       return true;
     } catch (error) {
       if (count >= ATTEMPTS) {
@@ -253,7 +293,7 @@ export const memorySources = {
         if (!app) throw new Error(`[@adonis-agora/agent] memory source '${name}' needs the app.`);
         const emitter = (await app.container.make('emitter' as never)) as EmitterLike;
         const off = emitter.on(name, (payload) => {
-          void apply('all', () => actions(payload));
+          void apply(null, () => actions(payload));
         });
         return () => {
           if (typeof off === 'function') off();
@@ -267,7 +307,7 @@ export const memorySources = {
     return {
       name,
       start: ({ apply }) =>
-        onChannels({ [name]: (payload) => void apply('all', () => actions(payload)) }),
+        onChannels({ [name]: (payload) => void apply(null, () => actions(payload)) }),
     };
   },
 
@@ -328,7 +368,8 @@ export const memorySources = {
           void apply(`${event.tenant ?? ''}/${collection}/${documentId}`, async () => {
             const hidden = event.operation === 'delete' || !doc || doc._status === 'draft';
             const found = await options.bank(event);
-            // Two tenants can share a bank by mistake; never a fact without its tenant.
+            // Tenants may share a bank, and a document id is unique only inside its tenant.
+            const tenant = event.tenant === null ? '' : `${encodeURIComponent(event.tenant)}:`;
             const target =
               found && event.tenant !== null
                 ? {
@@ -338,7 +379,7 @@ export const memorySources = {
                 : found;
             return documentNow(
               target,
-              `cms:${collection}:${documentId}`,
+              `cms:${tenant}${collection}:${documentId}`,
               hidden ? null : await read(doc),
               collection,
             );
