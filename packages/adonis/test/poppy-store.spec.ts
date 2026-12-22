@@ -312,3 +312,26 @@ describe('LucidPoppyStore schema', () => {
     }
   });
 });
+
+describe('redisPoppyStore caught-up reads', () => {
+  it('answers listEvents with no events after afterSeq without reading the conversation', async () => {
+    const calls: Record<string, number> = {};
+    const base = fakeRedis();
+    const counting: PoppyRedisClient = {
+      ...base,
+      get: async (key) => {
+        calls.get = (calls.get ?? 0) + 1;
+        return base.get(key);
+      },
+    };
+    const store = redisPoppyStore(counting);
+    await store.createConversation(record('cnv_1'));
+    const appended = await store.appendEvent('cnv_1', {
+      type: 'user_requested',
+      reason: 'x',
+    });
+    calls.get = 0;
+    expect(await store.listEvents('cnv_1', appended.event.seq, 10)).toEqual([]);
+    expect(calls.get).toBe(1);
+  });
+});

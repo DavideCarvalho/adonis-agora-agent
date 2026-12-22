@@ -108,6 +108,8 @@ export function redisPoppyStore(
 
     async listEvents(conversationId, afterSeq, limit) {
       const last = await lastSeq(conversationId);
+      // Nothing after `afterSeq`: the pruned floor cannot add a seq past `last`, so skip its read.
+      if (afterSeq >= last) return [];
       const pruned = (await getConversation(conversationId))?.prunedSeq ?? 0;
       const seqs: number[] = [];
       for (let seq = Math.max(afterSeq, pruned) + 1; seq <= last && seqs.length < limit; seq++)
