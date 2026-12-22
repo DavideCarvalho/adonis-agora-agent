@@ -18,6 +18,7 @@ import { consolidateBank } from './consolidation.js';
 import type { MemoryJobDispatcher } from './dispatchers.js';
 import { extractMemoriesFromContent, NOOP_SINK } from './extraction.js';
 import { hybridRecall } from './retrieval.js';
+import { normalizeScopeTags, sameScopeTags } from './scope-tags.js';
 import {
   type AutoRetainMode,
   type ConsolidateInput,
@@ -362,15 +363,18 @@ export class MemoryService {
   /**
    * Re-embeds units whose vector came from another model (or never had one) — after switching
    * `embeddings`, or to backfill a bank stored with embeddings off. Hindsight's `reembed`. Runs in
-   * batches until nothing is stale; returns how many units it embedded.
+   * batches until nothing is stale; returns how many units and mental models it embedded.
    */
   async reembed(options: { bankId?: string; batchSize?: number } = {}): Promise<{
     reembedded: number;
+    mentalModels: number;
     model: string | null;
   }> {
     const embedder = await this.#getEmbedder();
     const model = this.embeddingModel;
-    if (!embedder || model === undefined) return { reembedded: 0, model: null };
+    if (!embedder || model === undefined) {
+      return { reembedded: 0, mentalModels: 0, model: null };
+    }
     const batchSize = Math.max(1, options.batchSize ?? 64);
     let total = 0;
     for (;;) {
@@ -417,7 +421,61 @@ export class MemoryService {
       }
       total += batch.length;
     }
-    return { reembedded: total, model };
+    const mentalModels = await this.#reembedMentalModels(
+      embedder,
+      model,
+      options.bankId,
+      batchSize,
+    );
+    return { reembedded: total, mentalModels, model };
+  }
+
+  async #reembedMentalModels(
+    embedder: EmbeddingProvider,
+    model: string,
+    onlyBank: string | undefined,
+    batchSize: number,
+  ): Promise<number> {
+    if (!this.#store.setMentalModelEmbeddings) return 0;
+    const bankIds =
+      onlyBank !== undefined
+        ? [onlyBank]
+        : (await this.#store.listBanks()).map((stats) => stats.bank.id);
+    let total = 0;
+    for (const bankId of bankIds) {
+      const stale = (await this.#store.listMentalModels(bankId)).filter(
+        (entry) => entry.embeddingModel !== model,
+      );
+      for (let start = 0; start < stale.length; start += batchSize) {
+        const batch = stale.slice(start, start + batchSize);
+        const embedded = await embedCountingUsage(
+          embedder,
+          batch.map((entry) => `${entry.title}: ${entry.content}`),
+        );
+        if (embedded.usage && this.#onUsage) {
+          await this.#onUsage({
+            feature: 'memory_embed',
+            actorRef: null,
+            tenantId: batch[0]?.tenantId ?? null,
+            bankId,
+            ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
+            inputTokens: embedded.usage.inputTokens,
+            outputTokens: 0,
+          });
+        }
+        await this.#store.setMentalModelEmbeddings(
+          bankId,
+          batch.map((entry, idx) => ({
+            id: entry.id,
+            updatedAt: entry.updatedAt,
+            embedding: embedded.vectors[idx] ?? null,
+            model,
+          })),
+        );
+        total += batch.length;
+      }
+    }
+    return total;
   }
 
   get defaultAutoRetain(): AutoRetainMode {
@@ -494,29 +552,88 @@ export class MemoryService {
     return this.#store.upsertMentalModel(model);
   }
 
-  deleteMentalModel(bankId: string, key: string): Promise<boolean> {
-    return this.#store.deleteMentalModel(bankId, key);
+  /** Deletes the models with `key`: every audience's, or only the one with exactly `scopeTags`. */
+  deleteMentalModel(
+    bankId: string,
+    key: string,
+    scopeTags?: readonly string[] | null,
+  ): Promise<boolean> {
+    return this.#store.deleteMentalModel(bankId, key, scopeTags);
   }
 
   async forget(input: ForgetInput): Promise<number> {
     if (!input.bankId?.trim()) {
       throw new MemoryScopeError('memory.forget requires a non-empty bankId');
     }
-    // Every forget path (one unit, a whole document, a source) suppresses what it deletes.
-    const suppress = input.suppress !== false && this.#store.recordSuppressions !== undefined;
-    const candidates = suppress ? await this.#unitsToForget(input) : [];
+    const units = await this.#unitsToForget(input);
+    const entityIds = await this.#entitiesOf(
+      input.bankId,
+      units.map((unit) => unit.id),
+    );
     const deleted = await this.#store.deleteUnits(input);
     await this.#dropVectors(input.bankId, deleted);
-    if (suppress && deleted.length > 0) {
-      // Only what was really deleted (a tenant mismatch deletes nothing and records nothing).
-      const gone = new Set(deleted);
-      await this.#suppress(
-        input.bankId,
-        candidates.filter((unit) => gone.has(unit.id)),
-        input.tenantId ?? null,
-      );
+    if (deleted.length === 0) return 0;
+    // Only what was really deleted (a tenant mismatch deletes nothing and records nothing).
+    const gone = new Set(deleted);
+    const forgotten = units.filter((unit) => gone.has(unit.id));
+    // Every forget path (one unit, a whole document, a source) suppresses what it deletes.
+    if (input.suppress !== false && this.#store.recordSuppressions !== undefined) {
+      await this.#suppress(input.bankId, forgotten, input.tenantId ?? null);
     }
+    await this.#store.pruneEntities?.(input.bankId, entityIds);
+    await this.#dropModelsBuiltFrom(input.bankId, forgotten);
     return deleted.length;
+  }
+
+  /**
+   * Replaces what a document said. Entities only its old version mentioned go with it, and when the
+   * new one says nothing, so do the mental models built from the old (otherwise the consolidation
+   * that follows rewrites them).
+   */
+  async #replaceDocument(
+    bankId: string,
+    documentId: string,
+    units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
+  ): Promise<{ units: MemoryUnit[]; entityIds: string[] }> {
+    const old = (
+      await this.#store.listUnits({ bankId, documentId, includeSuperseded: true, limit: 10_000 })
+    ).items;
+    const entityIds = await this.#entitiesOf(
+      bankId,
+      old.map((unit) => unit.id),
+    );
+    const replaced = await this.#store.replaceDocumentUnits(bankId, documentId, units);
+    await this.#dropVectors(bankId, replaced.removedIds);
+    if (units.length === 0 && old.length > 0) {
+      await this.#store.pruneEntities?.(bankId, entityIds);
+      await this.#dropModelsBuiltFrom(bankId, old);
+    }
+    return { units: replaced.units, entityIds };
+  }
+
+  async #entitiesOf(bankId: string, unitIds: readonly string[]): Promise<string[]> {
+    if (unitIds.length === 0 || !this.#store.pruneEntities) return [];
+    return (await this.#store.entityIdsOfUnits?.(bankId, unitIds)) ?? [];
+  }
+
+  /**
+   * Deletes the consolidated mental models that may repeat a forgotten unit: of the same audience,
+   * citing it, or citing sources that can no longer be checked (a unit replaced since, or none).
+   * Consolidation writes them again from what is left. Hand-written models are never touched.
+   */
+  async #dropModelsBuiltFrom(bankId: string, forgotten: readonly MemoryUnit[]): Promise<void> {
+    const gone = new Set(forgotten.map((unit) => unit.id));
+    for (const model of await this.#store.listMentalModels(bankId)) {
+      if (!model.autoRefresh) continue;
+      const tags = model.scopeTags ?? null;
+      if (tags !== null && !forgotten.some((unit) => sameScopeTags(unit.scopeTags, tags))) continue;
+      const sources = [...new Set(model.sourceUnitIds)];
+      const traceable =
+        sources.length > 0 &&
+        !sources.some((id) => gone.has(id)) &&
+        (await this.#store.getUnitsByIds(bankId, sources)).length === sources.length;
+      if (!traceable) await this.#store.deleteMentalModel(bankId, model.key, tags);
+    }
   }
 
   /**
@@ -542,6 +659,7 @@ export class MemoryService {
         bankId: input.bankId,
         ...tenant,
         ...selector,
+        documentParts: true,
         includeSuperseded: true,
         limit: 10_000,
       });
@@ -617,8 +735,9 @@ export class MemoryService {
   }
 
   /**
-   * Forgets every unit carrying `tag` (all banks unless `bankId`) and its suppressions —
-   * erasing one person's memories from shared banks (LGPD/GDPR). Physical delete.
+   * Forgets everything carrying `tag` (all banks unless `bankId`): units, mental models,
+   * suppressions, and the entities nothing else mentions — erasing one person's memories from
+   * shared banks (LGPD/GDPR). Physical delete. Returns how many units it deleted.
    */
   async forgetByTag(input: ForgetByTagInput): Promise<number> {
     if (!input.tag?.trim()) throw new MemoryScopeError('memory.forgetByTag requires a tag');
@@ -628,9 +747,31 @@ export class MemoryService {
       );
     }
     const refs = await this.#store.unitRefsByTag(input);
-    let n = 0;
+    const byBank = new Map<string, string[]>();
     for (const ref of refs) {
-      n += await this.forget({ bankId: ref.bankId, unitId: ref.id, suppress: false });
+      byBank.set(ref.bankId, [...(byBank.get(ref.bankId) ?? []), ref.id]);
+    }
+    let n = 0;
+    for (const [bankId, unitIds] of byBank) {
+      const entityIds = await this.#entitiesOf(bankId, unitIds);
+      for (const unitId of unitIds) {
+        n += (await this.#store.deleteUnits({ bankId, unitId })).length;
+      }
+      await this.#dropVectors(bankId, unitIds);
+      await this.#store.pruneEntities?.(bankId, entityIds);
+    }
+    const modelBanks =
+      input.bankId !== undefined
+        ? [input.bankId]
+        : (await this.#store.listBanks()).map((stats) => stats.bank.id);
+    for (const bankId of modelBanks) {
+      for (const model of await this.#store.listMentalModels(bankId)) {
+        const tags = model.scopeTags ?? null;
+        // `null`: written before models had tags, so it may come from the units just erased.
+        if (tags === null ? byBank.has(bankId) : tags.includes(input.tag)) {
+          await this.#store.deleteMentalModel(bankId, model.key, tags);
+        }
+      }
     }
     await this.#store.deleteSuppressionsByTag?.(input);
     return n;
@@ -652,6 +793,23 @@ export class MemoryService {
   }
 
   /**
+   * The bank a write goes to, and the tenant its units get: the one given, else the bank's. A write
+   * never moves a bank to another tenant; it only claims one that has none.
+   */
+  async #bankForWrite(
+    bankId: string,
+    input: Pick<RetainInput, 'tenantId' | 'bank'>,
+  ): Promise<{ bank: MemoryBank; tenantId: string | null }> {
+    let bank = await this.#store.upsertBank({ id: bankId, ...input.bank });
+    if (input.tenantId != null && bank.tenantId === null) {
+      if (this.#store.claimBank) await this.#store.claimBank(bankId, input.tenantId);
+      else await this.#store.upsertBank({ id: bankId, tenantId: input.tenantId });
+      bank = (await this.#store.getBank(bankId)) ?? bank;
+    }
+    return { bank, tenantId: input.tenantId !== undefined ? input.tenantId : bank.tenantId };
+  }
+
+  /**
    * Writes one keyed fact as-is — no extraction model. For what someone states explicitly (a
    * `lembrar` tool) and for importing memory from another system. A previous fact with the same
    * `key` and the same `scopeTags` is superseded (kept as history, never recalled again); the
@@ -665,12 +823,8 @@ export class MemoryService {
     if (!key) throw new MemoryScopeError('memory.remember requires a non-empty key');
     const content = input.content?.trim();
     if (!content) throw new MemoryScopeError('memory.remember requires non-empty content');
-    const tenantId = input.tenantId ?? null;
-    const scopeTags = [...new Set((input.scopeTags ?? []).map((t) => t.trim()).filter(Boolean))];
-    const sameTags = (tags: readonly string[]) =>
-      tags.length === scopeTags.length && tags.every((tag) => scopeTags.includes(tag));
-
-    const bank = await this.#store.upsertBank({ id: bankId, tenantId, ...input.bank });
+    const scopeTags = normalizeScopeTags(input.scopeTags);
+    const { tenantId } = await this.#bankForWrite(bankId, input);
     const current = await this.#store.listUnits({
       bankId,
       tenantId,
@@ -678,7 +832,7 @@ export class MemoryService {
       includeSuperseded: false,
       limit: 50,
     });
-    const previous = current.items.find((unit) => sameTags(unit.scopeTags)) ?? null;
+    const previous = current.items.find((unit) => sameScopeTags(unit.scopeTags, scopeTags)) ?? null;
     if (
       previous &&
       previous.content === content &&
@@ -698,7 +852,7 @@ export class MemoryService {
         await this.#onUsage({
           feature: 'memory_embed',
           actorRef: input.actorRef ?? null,
-          tenantId: bank.tenantId,
+          tenantId,
           bankId,
           ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
           inputTokens: embedded.usage.inputTokens,
@@ -707,7 +861,11 @@ export class MemoryService {
       }
     }
 
-    const now = this.#now().toISOString();
+    // Later than the fact it replaces even when another server's clock is ahead: `#settleKey` orders
+    // by this, and an order that disagreed with the replacement could leave no fact current.
+    const now = new Date(
+      Math.max(this.#now().getTime(), previous ? Date.parse(previous.observedAt) + 1 : 0),
+    ).toISOString();
     const occurredAt =
       input.occurredAt instanceof Date
         ? input.occurredAt.toISOString()
@@ -718,7 +876,7 @@ export class MemoryService {
       {
         id: randomUUID(),
         bankId,
-        tenantId: bank.tenantId,
+        tenantId,
         kind: input.kind ?? 'world',
         key,
         content,
@@ -743,8 +901,42 @@ export class MemoryService {
     await this.#storeVectors([inserted], [embedding]);
     if (previous) {
       await this.#store.supersedeUnit(bankId, previous.id, inserted.id, now);
+      await this.#vectorIndex?.markSuperseded?.(bankId, previous.id);
     }
-    return { unit: inserted, superseded: previous, unchanged: false };
+    const winner = await this.#settleKey(inserted, tenantId);
+    return {
+      unit:
+        winner.id === inserted.id
+          ? inserted
+          : { ...inserted, validUntil: now, supersededBy: winner.id },
+      superseded: previous,
+      unchanged: false,
+    };
+  }
+
+  /**
+   * Leaves one current fact per key and tags. Writes of the same key at the same time each miss the
+   * other's, so each looks again after its own insert: the last one to look sees them all, and all
+   * pick the same winner.
+   */
+  async #settleKey(unit: MemoryUnit, tenantId: string | null): Promise<MemoryUnit> {
+    const { items } = await this.#store.listUnits({
+      bankId: unit.bankId,
+      tenantId,
+      key: unit.key!,
+      includeSuperseded: false,
+      limit: 50,
+    });
+    const live = items.filter((entry) => sameScopeTags(entry.scopeTags, unit.scopeTags));
+    // Already replaced by a write that looked first: nothing left to settle but who won.
+    if (live.length === 0) return unit;
+    live.sort((a, b) => b.observedAt.localeCompare(a.observedAt) || b.id.localeCompare(a.id));
+    const winner = live[0]!;
+    for (const loser of live.slice(1)) {
+      await this.#store.supersedeUnit(unit.bankId, loser.id, winner.id, winner.observedAt);
+      await this.#vectorIndex?.markSuperseded?.(unit.bankId, loser.id);
+    }
+    return winner;
   }
 
   /**
@@ -788,7 +980,6 @@ export class MemoryService {
       throw new MemoryScopeError('memory.retain requires a non-empty bankId');
     }
     const documentId = input.documentId ?? null;
-    const tenantId = input.tenantId ?? null;
 
     if (input.idempotencyKey) {
       const seen = await this.#store.hasIngested(bankId, input.idempotencyKey);
@@ -806,11 +997,7 @@ export class MemoryService {
       }
     }
 
-    const bank = await this.#store.upsertBank({
-      id: bankId,
-      tenantId,
-      ...input.bank,
-    });
+    const { bank, tenantId } = await this.#bankForWrite(bankId, input);
 
     const nowIso = this.#now().toISOString();
     const defaultOccurredAt =
@@ -823,7 +1010,7 @@ export class MemoryService {
     let extracted = await extractMemoriesFromContent({
       content: input.content,
       bankId,
-      tenantId: bank.tenantId,
+      tenantId,
       actorRef: input.actorRef ?? null,
       mission: bank.mission,
       sourceLabel: input.source?.label ?? null,
@@ -835,6 +1022,10 @@ export class MemoryService {
     });
 
     if (extracted.facts.length === 0) {
+      // The new version of the document says nothing worth keeping: neither does the old one now.
+      if (documentId) {
+        await this.#replaceDocument(bankId, documentId, []);
+      }
       if (input.idempotencyKey) {
         await this.#store.recordIngest(bankId, input.idempotencyKey, documentId);
       }
@@ -862,7 +1053,7 @@ export class MemoryService {
         await this.#onUsage({
           feature: 'memory_embed',
           actorRef: input.actorRef ?? null,
-          tenantId: bank.tenantId,
+          tenantId,
           bankId,
           ...(embedded.usage.modelId !== undefined ? { modelId: embedded.usage.modelId } : {}),
           inputTokens: embedded.usage.inputTokens,
@@ -915,20 +1106,20 @@ export class MemoryService {
       }
     }
 
-    const scopeTags = [...new Set((input.scopeTags ?? []).map((t) => t.trim()).filter(Boolean))];
+    const scopeTags = normalizeScopeTags(input.scopeTags);
     const unitPayloads: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>> =
       extracted.facts.map((fact, idx) => {
         const occurredAt = fact.occurredAt ?? defaultOccurredAt;
         return {
           id: randomUUID(),
           bankId,
-          tenantId: bank.tenantId,
+          tenantId,
           kind: fact.kind,
           key: fact.key ?? null,
           content: fact.content,
           context: fact.context,
           scopeTags,
-          sourceType: input.source?.type ?? 'manual',
+          sourceType: input.source?.type ?? (documentId ? 'document' : 'manual'),
           sourceId: input.source?.id ?? null,
           documentId,
           actorRef: input.actorRef ?? null,
@@ -945,10 +1136,11 @@ export class MemoryService {
       });
 
     let savedUnits: MemoryUnit[];
+    let oldEntityIds: string[] = [];
     if (documentId) {
-      const replaced = await this.#store.replaceDocumentUnits(bankId, documentId, unitPayloads);
-      await this.#dropVectors(bankId, replaced.removedIds);
+      const replaced = await this.#replaceDocument(bankId, documentId, unitPayloads);
       savedUnits = replaced.units;
+      oldEntityIds = replaced.entityIds;
     } else {
       savedUnits = await this.#store.insertUnits(unitPayloads);
     }
@@ -959,7 +1151,7 @@ export class MemoryService {
       extracted.entities.length > 0
         ? await this.#store.upsertEntities(
             bankId,
-            bank.tenantId,
+            tenantId,
             extracted.entities.map((ent) => ({
               canonicalName: ent.name,
               entityType: ent.type,
@@ -977,7 +1169,15 @@ export class MemoryService {
       }
     }
 
-    const unitEntityPairs: Array<{ unitId: string; entityId: string; role?: string }> = [];
+    const aliasesOf = new Map(
+      extracted.entities.map((entity) => [entity.name.toLowerCase(), entity.aliases]),
+    );
+    const unitEntityPairs: Array<{
+      unitId: string;
+      entityId: string;
+      role?: string;
+      names: string[];
+    }> = [];
     const unitsByEntity = new Map<string, string[]>();
 
     for (let i = 0; i < extracted.facts.length; i++) {
@@ -987,7 +1187,12 @@ export class MemoryService {
       for (const entName of fact.entities) {
         const matched = entityByLower.get(entName.toLowerCase());
         if (!matched) continue;
-        unitEntityPairs.push({ unitId: unit.id, entityId: matched.id, role: 'mentioned' });
+        unitEntityPairs.push({
+          unitId: unit.id,
+          entityId: matched.id,
+          role: 'mentioned',
+          names: [entName, ...(aliasesOf.get(entName.toLowerCase()) ?? [])],
+        });
         const list = unitsByEntity.get(matched.id) ?? [];
         list.push(unit.id);
         unitsByEntity.set(matched.id, list);
@@ -997,6 +1202,8 @@ export class MemoryService {
     if (unitEntityPairs.length > 0) {
       await this.#store.linkUnitEntities(bankId, unitEntityPairs);
     }
+    // After the new links, so an entity both versions mention is kept.
+    if (oldEntityIds.length > 0) await this.#store.pruneEntities?.(bankId, oldEntityIds);
 
     // Persist explicit extracted links + entity co-mention links
     const linksToInsert: Array<Omit<MemoryLink, 'createdAt'>> = [];
@@ -1052,13 +1259,15 @@ export class MemoryService {
       if (this.#dispatcher && input.async !== false) {
         await this.#dispatcher.enqueueConsolidate({
           bankId,
-          tenantId: bank.tenantId,
+          tenantId,
+          scopeTags,
           actorRef: input.actorRef ?? null,
         });
       } else {
         await this.executeConsolidate({
           bankId,
-          tenantId: bank.tenantId,
+          tenantId,
+          scopeTags,
           actorRef: input.actorRef ?? null,
         });
       }
@@ -1220,6 +1429,8 @@ export class MemoryService {
       modelProvider: this.#modelProvider,
       modelId: this.#extractionModel,
       embedder: () => this.#getEmbedder(),
+      embeddingModel: () => this.embeddingModel,
+      vectorIndex: this.#vectorIndex,
       onUsage: this.#onUsage,
     });
   }

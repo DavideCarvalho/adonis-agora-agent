@@ -5,8 +5,15 @@ import {
   validateSchema,
 } from '../stores/db-schema.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
-import { type AgentSchemaOptions, forDialect } from '../stores/lucid-schema.js';
+import {
+  type AgentSchemaOptions,
+  addMissingColumns,
+  forDialect,
+  hasColumn,
+  rowsOf,
+} from '../stores/lucid-schema.js';
 import { dialectOf, isMySql, portableSql } from '../stores/sql-dialect.js';
+import { normalizeEntityName } from './entity-names.js';
 
 export const MEMORY_TABLES = {
   banks: 'agent_memory_bank',
@@ -17,6 +24,7 @@ export const MEMORY_TABLES = {
   mentalModels: 'agent_memory_mental_model',
   ingests: 'agent_memory_ingest',
   suppressions: 'agent_memory_suppression',
+  entityNames: 'agent_memory_entity_name',
 } as const;
 
 export type MemoryTableKey = keyof typeof MEMORY_TABLES;
@@ -34,7 +42,7 @@ export function memoryTablesSql(schema?: string): Record<MemoryTableKey, string>
   ) as Record<MemoryTableKey, string>;
 }
 
-/** Portable DDL for all 8 `agent_memory_*` tables (Postgres, SQLite, and MySQL). */
+/** Portable DDL for all 9 `agent_memory_*` tables (Postgres, SQLite, and MySQL). */
 export function memoryTableStatements(schema?: string): {
   tables: Array<{ key: MemoryTableKey; table: string; sql: string }>;
   indexes: Array<{ name: string; sql: string }>;
@@ -117,6 +125,20 @@ export function memoryTableStatements(schema?: string): {
       )`,
     },
     {
+      // Which unit uses which name for an entity: a name is only shown to who sees such a unit.
+      key: 'entityNames',
+      table: MEMORY_TABLES.entityNames,
+      sql: `CREATE TABLE IF NOT EXISTS ${q.entityNames} (
+        "bank_id" VARCHAR(255) NOT NULL,
+        "entity_id" VARCHAR(255) NOT NULL,
+        "unit_id" VARCHAR(255) NOT NULL,
+        "normalized" VARCHAR(255) NOT NULL,
+        "name" VARCHAR(255) NOT NULL,
+        "is_primary" INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY ("unit_id", "entity_id", "normalized")
+      )`,
+    },
+    {
       key: 'links',
       table: MEMORY_TABLES.links,
       sql: `CREATE TABLE IF NOT EXISTS ${q.links} (
@@ -142,7 +164,9 @@ export function memoryTableStatements(schema?: string): {
         "confidence" DOUBLE PRECISION NOT NULL DEFAULT 0.8,
         "source_unit_ids" TEXT NOT NULL DEFAULT ('[]'),
         "embedding" TEXT NULL,
+        "embedding_model" VARCHAR(255) NULL,
         "auto_refresh" INTEGER NOT NULL DEFAULT 1,
+        "scope_tags" TEXT NULL,
         "last_refreshed_at" VARCHAR(64) NOT NULL,
         "updated_at" VARCHAR(64) NOT NULL
       )`,
@@ -213,6 +237,14 @@ export function memoryTableStatements(schema?: string): {
       sql: `CREATE INDEX IF NOT EXISTS "agent_memory_unit_entity_ent_idx" ON ${q.unitEntities} ("bank_id", "entity_id")`,
     },
     {
+      name: 'agent_memory_entity_name_norm_idx',
+      sql: `CREATE INDEX IF NOT EXISTS "agent_memory_entity_name_norm_idx" ON ${q.entityNames} ("bank_id", "normalized")`,
+    },
+    {
+      name: 'agent_memory_entity_name_ent_idx',
+      sql: `CREATE INDEX IF NOT EXISTS "agent_memory_entity_name_ent_idx" ON ${q.entityNames} ("bank_id", "entity_id")`,
+    },
+    {
       name: 'agent_memory_link_from_idx',
       sql: `CREATE INDEX IF NOT EXISTS "agent_memory_link_from_idx" ON ${q.links} ("bank_id", "from_unit_id")`,
     },
@@ -246,6 +278,99 @@ export function memoryPostgresStatements(schema?: string): Array<{ name: string;
   ];
 }
 
+/**
+ * Brings banks written by an earlier version under scope tags. Each step can be repeated, so a boot
+ * that dies halfway is finished by the next one, and two booting at once do no harm.
+ *
+ * Mental models, entity summaries and entity names used to belong to the whole bank, whoever's units
+ * they came from. A bank without tagged units has nothing to hide, and a hand-written model
+ * (`auto_refresh` off) is what someone chose to share: those become bank-wide. The other models keep
+ * `NULL` (hidden until consolidation rewrites them), their banks' summaries go, and a name is kept
+ * only where every unit that mentions the entity has the same tags.
+ */
+async function scopeExistingBanks(db: LucidRawRunner, schema: string | undefined): Promise<void> {
+  const q = memoryTablesSql(schema);
+  const run = (sql: string, bindings: unknown[] = []) =>
+    db.rawQuery(portableSql(db, sql), bindings);
+  const hasTagged = (bank: string) =>
+    `EXISTS (SELECT 1 FROM ${q.units} u WHERE u."bank_id" = ${bank} AND u."scope_tags" <> '[]')`;
+
+  const mentalModels = MEMORY_TABLES.mentalModels;
+  if (!(await hasColumn(db, mentalModels, 'scope_tags', schema))) {
+    // Before the column exists: it is what says this step is done.
+    await run(
+      `UPDATE ${q.entities} SET "summary" = NULL
+       WHERE "summary" IS NOT NULL AND ${hasTagged(`${q.entities}."bank_id"`)}`,
+    );
+  }
+  await addMissingColumns(
+    db,
+    [
+      { table: mentalModels, column: 'scope_tags', type: 'TEXT NULL' },
+      { table: mentalModels, column: 'embedding_model', type: 'VARCHAR(255) NULL' },
+    ],
+    schema,
+  );
+  await run(
+    `UPDATE ${q.mentalModels} SET "scope_tags" = '[]'
+     WHERE "scope_tags" IS NULL
+       AND ("auto_refresh" = 0 OR NOT ${hasTagged(`${q.mentalModels}."bank_id"`)})`,
+  );
+
+  const named = rowsOf(
+    await run(
+      `SELECT 1 AS "found" FROM ${q.entityNames} n
+       INNER JOIN ${q.entities} e ON e."id" = n."entity_id" AND e."normalized_name" = n."normalized"
+       LIMIT 1`,
+    ),
+  );
+  if (named.length > 0) return;
+  const oneAudience = `SELECT ue."entity_id" FROM ${q.unitEntities} ue
+    INNER JOIN ${q.units} u ON u."id" = ue."unit_id"
+    GROUP BY ue."entity_id" HAVING COUNT(DISTINCT u."scope_tags") = 1`;
+  const insert = isMySql(db)
+    ? 'INSERT IGNORE INTO'
+    : /sqlite/i.test(dialectOf(db))
+      ? 'INSERT OR IGNORE INTO'
+      : 'INSERT INTO';
+  const onConflict = /postgres|pg/i.test(dialectOf(db)) ? ' ON CONFLICT DO NOTHING' : '';
+  const columns = '("bank_id", "entity_id", "unit_id", "normalized", "name", "is_primary")';
+  // The aliases first: the canonical names, in one statement, are what says this step is done.
+  const withAliases = rowsOf(
+    await run(
+      `SELECT "id", "aliases" FROM ${q.entities}
+       WHERE "aliases" <> '[]' AND "id" IN (${oneAudience})`,
+    ),
+  );
+  for (const row of withAliases) {
+    for (const alias of parseAliases(row.aliases)) {
+      const normalized = normalizeEntityName(alias);
+      if (!normalized) continue;
+      await run(
+        `${insert} ${q.entityNames} ${columns}
+         SELECT "bank_id", "entity_id", "unit_id", ?, ?, 0 FROM ${q.unitEntities}
+         WHERE "entity_id" = ?${onConflict}`,
+        [normalized, alias.slice(0, 255), row.id],
+      );
+    }
+  }
+  await run(
+    `${insert} ${q.entityNames} ${columns}
+     SELECT ue."bank_id", ue."entity_id", ue."unit_id", e."normalized_name", e."canonical_name", 1
+     FROM ${q.unitEntities} ue INNER JOIN ${q.entities} e ON e."id" = ue."entity_id"
+     WHERE ue."entity_id" IN (${oneAudience})${onConflict}`,
+  );
+}
+
+function parseAliases(value: unknown): string[] {
+  try {
+    const parsed: unknown = typeof value === 'string' ? JSON.parse(value) : value;
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 const provisionedMemory = new WeakMap<object, Map<string, Promise<void>>>();
 
 async function createMemoryTables(
@@ -266,6 +391,8 @@ async function createMemoryTables(
       if (code !== '42P07' && code !== 'ER_TABLE_EXISTS_ERROR') throw error;
     }
   }
+
+  await scopeExistingBanks(db, schema);
 
   const dialect = dialectOf(db);
   const allIndexes = /postgres|pg/i.test(dialect)

@@ -3,9 +3,11 @@ import { anyTermTsquery } from '../rag/lexical-query.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
 import { rowsOf } from '../stores/lucid-schema.js';
 import { isMySql, portableSql } from '../stores/sql-dialect.js';
-import { isPostgresDb, pgScopeClause, unitFilterClause } from './pg-sql.js';
+import { entityAsMentioned, normalizeEntityName } from './entity-names.js';
+import { isPostgresDb, pgScopeClause, placeholders, unitFilterClause } from './pg-sql.js';
 import { matchesScopeFilter } from './retrieval.js';
 import { ensureMemoryTables, MEMORY_UNIT_TSVECTOR, memoryTablesSql } from './schema.js';
+import { documentPartPrefix, sameScopeTags } from './scope-tags.js';
 import type {
   ForgetByTagInput,
   ForgetInput,
@@ -17,6 +19,7 @@ import type {
   MemoryCandidateQuery,
   MemoryDisposition,
   MemoryEntity,
+  MemoryEntityMention,
   MemoryEntityType,
   MemoryLink,
   MemoryMentalModel,
@@ -26,18 +29,10 @@ import type {
   MemorySuppression,
   MemoryUnit,
   MemoryUnitRef,
+  RecallScopeFilter,
   RetagInput,
   UpsertMemoryBankInput,
 } from './types.js';
-
-function normalizeEntityName(name: string): string {
-  return name
-    .normalize('NFD')
-    .replace(/\p{Diacritic}/gu, '')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function slugify(value: string): string {
   const slug = value
@@ -150,10 +145,21 @@ function rowToMentalModel(row: Record<string, unknown>): MemoryMentalModel {
     confidence: asNumber(row.confidence, 0.8),
     sourceUnitIds: parseJson<string[]>(row.source_unit_ids, []),
     embedding: parseJson<number[] | null>(row.embedding, null),
+    embeddingModel: asNullableString(row.embedding_model),
     autoRefresh: Number(row.auto_refresh) !== 0 && row.auto_refresh !== false,
+    scopeTags: parseJson<string[] | null>(row.scope_tags, null),
     lastRefreshedAt: asString(row.last_refreshed_at),
     updatedAt: asString(row.updated_at),
   };
+}
+
+function sameAudience(a: readonly string[] | null, b: readonly string[] | null): boolean {
+  return a === null || b === null ? a === b : sameScopeTags(a, b);
+}
+
+/** For `LIKE ? ESCAPE '!'`: a backslash means different things in MySQL and Postgres literals. */
+function likeEscaped(value: string): string {
+  return value.replace(/[%_!]/g, (c) => `!${c}`);
 }
 
 export interface LucidMemoryStoreOptions {
@@ -174,6 +180,11 @@ export class LucidMemoryStore implements MemoryStore {
   /** The raw runner (the built-in pgvector index shares it). */
   get db(): LucidRawRunner {
     return this.#db;
+  }
+
+  /** Whether this store creates its tables; the pgvector index follows it. */
+  get autoCreateTables(): boolean {
+    return this.#autoCreate;
   }
 
   /** The schema of the `agent_memory_*` tables, when one is set. */
@@ -266,10 +277,25 @@ export class LucidMemoryStore implements MemoryStore {
       updatedAt: now,
     };
 
+    // Two first writes to one bank at once: the second finds the row and keeps it.
     await this.#query(
-      `INSERT INTO ${this.#t.banks}
-       ("id", "tenant_id", "slug", "name", "kind", "mission", "disposition", "metadata", "created_at", "updated_at")
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      this.#insertIgnoreSql(
+        this.#t.banks,
+        [
+          'id',
+          'tenant_id',
+          'slug',
+          'name',
+          'kind',
+          'mission',
+          'disposition',
+          'metadata',
+          'created_at',
+          'updated_at',
+        ],
+        1,
+        ['id'],
+      ),
       [
         created.id,
         created.tenantId,
@@ -283,7 +309,14 @@ export class LucidMemoryStore implements MemoryStore {
         created.updatedAt,
       ],
     );
-    return created;
+    return (await this.getBank(input.id)) ?? created;
+  }
+
+  async claimBank(bankId: string, tenantId: string): Promise<void> {
+    await this.#query(
+      `UPDATE ${this.#t.banks} SET "tenant_id" = ? WHERE "id" = ? AND "tenant_id" IS NULL`,
+      [tenantId, bankId],
+    );
   }
 
   async getBank(bankId: string, tenantId?: string | null): Promise<MemoryBank | null> {
@@ -395,6 +428,7 @@ export class LucidMemoryStore implements MemoryStore {
     const bank = await this.getBank(bankId, tenantId);
     if (!bank) return false;
     await this.#query(`DELETE FROM ${this.#t.unitEntities} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.entityNames} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.links} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.units} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.entities} WHERE "bank_id" = ?`, [bankId]);
@@ -414,9 +448,7 @@ export class LucidMemoryStore implements MemoryStore {
     input: ForgetByTagInput,
     columns: string,
   ): Promise<Record<string, unknown>[]> {
-    // `!` as the LIKE escape: a backslash means different things in MySQL and Postgres literals.
-    const needle = JSON.stringify(input.tag).replace(/[%_!]/g, (c) => `!${c}`);
-    const bindings: unknown[] = [`%${needle}%`];
+    const bindings: unknown[] = [`%${likeEscaped(JSON.stringify(input.tag))}%`];
     let where = `"scope_tags" LIKE ? ESCAPE '!'`;
     if (input.bankId !== undefined) {
       where += ` AND "bank_id" = ?`;
@@ -468,6 +500,20 @@ export class LucidMemoryStore implements MemoryStore {
         [JSON.stringify(tags), row.bank_id, row.document_id, row.content_hash],
       );
     }
+    const models = await this.#rowsWithTag(
+      this.#t.mentalModels,
+      { tag: input.from, ...(input.bankId !== undefined ? { bankId: input.bankId } : {}) },
+      '"id", "scope_tags"',
+    );
+    for (const row of models) {
+      const tags = parseJson<string[]>(row.scope_tags, []).map((tag) =>
+        tag === input.from ? input.to : tag,
+      );
+      await this.#query(`UPDATE ${this.#t.mentalModels} SET "scope_tags" = ? WHERE "id" = ?`, [
+        JSON.stringify([...new Set(tags)]),
+        row.id,
+      ]);
+    }
     return out;
   }
 
@@ -481,6 +527,7 @@ export class LucidMemoryStore implements MemoryStore {
       this.#t.units,
       this.#t.entities,
       this.#t.unitEntities,
+      this.#t.entityNames,
       this.#t.links,
       this.#t.mentalModels,
       this.#t.ingests,
@@ -705,6 +752,7 @@ export class LucidMemoryStore implements MemoryStore {
   }
 
   async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
+    const exactTags = filter.exactScopeTags;
     const untaggedOnly =
       filter.scopeFilter !== undefined && !filter.scopeFilter.allowedTags?.length;
     const predicate = (alias: string): { sql: string; bindings: unknown[] } => {
@@ -722,8 +770,22 @@ export class LucidMemoryStore implements MemoryStore {
         bindings.push(filter.kind);
       }
       if (filter.documentId) {
-        parts.push(`${alias}"document_id" = ?`);
-        bindings.push(filter.documentId);
+        if (filter.documentParts) {
+          parts.push(`(${alias}"document_id" = ? OR ${alias}"document_id" LIKE ? ESCAPE '!')`);
+          bindings.push(
+            filter.documentId,
+            `${likeEscaped(documentPartPrefix(filter.documentId))}%`,
+          );
+        } else {
+          parts.push(`${alias}"document_id" = ?`);
+          bindings.push(filter.documentId);
+        }
+      }
+      if (exactTags?.length === 0) parts.push(`${alias}"scope_tags" = '[]'`);
+      // Narrows to rows holding every tag; the exact comparison runs on the parsed array.
+      for (const tag of exactTags ?? []) {
+        parts.push(`${alias}"scope_tags" LIKE ? ESCAPE '!'`);
+        bindings.push(`%${likeEscaped(JSON.stringify(tag))}%`);
       }
       if (filter.key !== undefined) {
         parts.push(`${alias}"key" = ?`);
@@ -748,7 +810,10 @@ export class LucidMemoryStore implements MemoryStore {
     // Allowed scope tags and the free-text query are matched in JS (portable JSON/case handling), so a
     // page cannot be cut before them. Without either, the database can return just the page and
     // the total in one statement instead of transferring every matching row.
-    const pushdown = (filter.scopeFilter === undefined || untaggedOnly) && normalizedQuery === '';
+    const pushdown =
+      (filter.scopeFilter === undefined || untaggedOnly) &&
+      !exactTags?.length &&
+      normalizedQuery === '';
     if (pushdown) {
       const counted = predicate('c.');
       const paged = predicate('u.');
@@ -775,6 +840,7 @@ export class LucidMemoryStore implements MemoryStore {
     );
     const filtered = rows.map(rowToUnit).filter((unit) => {
       if (!matchesScopeFilter(unit.scopeTags, filter.scopeFilter)) return false;
+      if (exactTags && !sameScopeTags(unit.scopeTags, exactTags)) return false;
       if (normalizedQuery) {
         const hay = `${unit.content} ${unit.context ?? ''}`.toLowerCase();
         if (!hay.includes(normalizedQuery)) return false;
@@ -828,8 +894,8 @@ export class LucidMemoryStore implements MemoryStore {
       bindings.push(input.sourceId);
     }
     if (input.documentId) {
-      predicates.push(`"document_id" = ?`);
-      bindings.push(input.documentId);
+      predicates.push(`"document_id" = ?`, `"document_id" LIKE ? ESCAPE '!'`);
+      bindings.push(input.documentId, `${likeEscaped(documentPartPrefix(input.documentId))}%`);
     }
     where += ` AND (${predicates.join(' OR ')})`;
 
@@ -921,13 +987,28 @@ export class LucidMemoryStore implements MemoryStore {
     return rows.map((row) => asString(row.id)).filter(Boolean);
   }
 
+  /**
+   * The scope filter in SQL, so units the caller cannot see do not use up a `LIMIT`. Exact on
+   * Postgres; elsewhere it may let a few more through, and recall checks every unit again.
+   */
+  #scopeClause(filter: RecallScopeFilter | undefined, bindings: unknown[]): string {
+    if (isPostgresDb(this.#db)) return pgScopeClause(filter, bindings);
+    if (!filter) return '';
+    const visible = filter.strictTagsOnly ? [] : [`"scope_tags" = '[]'`];
+    for (const tag of filter.allowedTags ?? []) {
+      visible.push(`"scope_tags" LIKE ? ESCAPE '!'`);
+      bindings.push(`%${likeEscaped(JSON.stringify(tag))}%`);
+    }
+    return visible.length > 0 ? ` AND (${visible.join(' OR ')})` : ' AND 1 = 0';
+  }
+
   /** Units in the time range (ISO strings compare in order) plus pinned units, newest first. */
   async temporalCandidateIds(
     input: MemoryCandidateQuery & { from?: string | undefined; to?: string | undefined },
   ): Promise<string[]> {
     const bindings: unknown[] = [];
     let where = unitFilterClause(input, bindings);
-    if (isPostgresDb(this.#db)) where += pgScopeClause(input.scopeFilter, bindings);
+    where += this.#scopeClause(input.scopeFilter, bindings);
     const range: string[] = [];
     if (input.from !== undefined) {
       range.push(`"occurred_at" >= ?`);
@@ -958,7 +1039,46 @@ export class LucidMemoryStore implements MemoryStore {
       seenAt: string;
     }>,
   ): Promise<MemoryEntity[]> {
-    const existingList = await this.listEntities(bankId);
+    // Only the entities that already go by one of these names, whoever's units use it.
+    const wanted = [
+      ...new Set(
+        entities
+          .flatMap((entry) => [entry.canonicalName, ...(entry.aliases ?? [])])
+          .map(normalizeEntityName)
+          .filter(Boolean),
+      ),
+    ];
+    const existingList: MemoryEntity[] = [];
+    const knownAs = new Map<string, string[]>();
+    for (const batch of chunked(wanted, 200)) {
+      const marks = placeholders(batch.length);
+      // The last branch: entities no unit names yet, or written before units recorded names.
+      const rows = await this.#query(
+        `SELECT * FROM ${this.#t.entities} WHERE "bank_id" = ? AND ("normalized_name" IN (${marks})
+           OR "id" IN (SELECT "entity_id" FROM ${this.#t.entityNames}
+                       WHERE "bank_id" = ? AND "normalized" IN (${marks}))
+           OR ("aliases" <> '[]' AND NOT EXISTS (
+                 SELECT 1 FROM ${this.#t.entityNames} n WHERE n."entity_id" = ${this.#t.entities}."id")))`,
+        [bankId, ...batch, bankId, ...batch],
+      );
+      for (const row of rows) {
+        const entity = rowToEntity(row);
+        if (existingList.some((known) => known.id === entity.id)) continue;
+        existingList.push(entity);
+        knownAs.set(entity.id, []);
+      }
+    }
+    // A name can outlive `aliases` (a prune rebuilds that list), so read the names themselves.
+    for (const batch of chunked([...knownAs.keys()], 200)) {
+      const rows = await this.#query(
+        `SELECT DISTINCT "entity_id", "normalized" FROM ${this.#t.entityNames}
+         WHERE "bank_id" = ? AND "entity_id" IN (${placeholders(batch.length)})`,
+        [bankId, ...batch],
+      );
+      for (const row of rows) {
+        knownAs.get(asString(row.entity_id))?.push(asString(row.normalized));
+      }
+    }
     const byNorm = new Map<string, MemoryEntity>();
     const persisted = new Set<MemoryEntity>();
     for (const existing of existingList) {
@@ -967,6 +1087,9 @@ export class LucidMemoryStore implements MemoryStore {
       for (const alias of existing.aliases) {
         const normAlias = normalizeEntityName(alias);
         if (normAlias) byNorm.set(normAlias, existing);
+      }
+      for (const name of knownAs.get(existing.id) ?? []) {
+        if (!byNorm.has(name)) byNorm.set(name, existing);
       }
     }
 
@@ -1122,7 +1245,12 @@ export class LucidMemoryStore implements MemoryStore {
 
   async linkUnitEntities(
     bankId: string,
-    entries: Array<{ unitId: string; entityId: string; role?: string }>,
+    entries: Array<{
+      unitId: string;
+      entityId: string;
+      role?: string;
+      names?: readonly string[];
+    }>,
   ): Promise<void> {
     if (entries.length === 0) return;
     const unique: Array<{ unitId: string; entityId: string; role: string }> = [];
@@ -1165,6 +1293,98 @@ export class LucidMemoryStore implements MemoryStore {
         values,
       );
     }
+    const names = new Map<string, unknown[]>();
+    const unnamed = entries.filter((entry) => !entry.names).map((entry) => entry.entityId);
+    const canonical = new Map(
+      unnamed.length > 0
+        ? (await this.getEntitiesByIds(bankId, [...new Set(unnamed)])).map((entity) => [
+            entity.id,
+            [entity.canonicalName],
+          ])
+        : [],
+    );
+    for (const entry of entries) {
+      (entry.names ?? canonical.get(entry.entityId) ?? []).forEach((name, index) => {
+        const normalized = normalizeEntityName(name);
+        const key = `${entry.unitId}\u0000${entry.entityId}\u0000${normalized}`;
+        if (!normalized || names.has(key)) return;
+        names.set(key, [
+          bankId,
+          entry.entityId,
+          entry.unitId,
+          normalized,
+          name.trim().slice(0, 255),
+          index === 0 ? 1 : 0,
+        ]);
+      });
+    }
+    for (const batch of chunked([...names.values()], 100)) {
+      await this.#query(
+        this.#insertIgnoreSql(
+          this.#t.entityNames,
+          ['bank_id', 'entity_id', 'unit_id', 'normalized', 'name', 'is_primary'],
+          batch.length,
+          ['unit_id', 'entity_id', 'normalized'],
+        ),
+        batch.flat(),
+      );
+    }
+  }
+
+  async entityMentions(input: {
+    bankId: string;
+    unitIds?: readonly string[];
+    normalized?: readonly string[];
+    tenantId?: string | null | undefined;
+    scopeFilter?: RecallScopeFilter | undefined;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<MemoryEntityMention[]> {
+    const out: MemoryEntityMention[] = [];
+    const read = async (where: string, bindings: unknown[], tail = '') => {
+      const rows = await this.#query(
+        `SELECT "entity_id", "unit_id", "name", "normalized", "is_primary"
+         FROM ${this.#t.entityNames} WHERE "bank_id" = ? AND ${where}${tail}`,
+        [input.bankId, ...bindings],
+      );
+      for (const row of rows) {
+        out.push({
+          entityId: asString(row.entity_id),
+          unitId: asString(row.unit_id),
+          name: asString(row.name),
+          normalized: asString(row.normalized),
+          primary: Number(row.is_primary) === 1,
+        });
+      }
+    };
+    for (const batch of chunked([...(input.unitIds ?? [])], 500)) {
+      await read(`"unit_id" IN (${placeholders(batch.length)})`, batch);
+    }
+    if (input.normalized?.length) {
+      const bindings: unknown[] = [...input.normalized];
+      let visible = unitFilterClause(input, bindings);
+      visible += this.#scopeClause(input.scopeFilter, bindings);
+      bindings.push(Math.max(1, input.limit ?? 200));
+      await read(
+        `"normalized" IN (${placeholders(input.normalized.length)})
+         AND "unit_id" IN (SELECT "id" FROM ${this.#t.units} WHERE ${visible})`,
+        bindings,
+        ' ORDER BY "entity_id", "unit_id" LIMIT ?',
+      );
+    }
+    return out;
+  }
+
+  async getEntitiesByIds(bankId: string, ids: readonly string[]): Promise<MemoryEntity[]> {
+    const out: MemoryEntity[] = [];
+    for (const batch of chunked([...ids], 500)) {
+      const rows = await this.#query(
+        `SELECT * FROM ${this.#t.entities} WHERE "bank_id" = ? AND "id" IN (${placeholders(batch.length)})`,
+        [bankId, ...batch],
+      );
+      out.push(...rows.map(rowToEntity));
+    }
+    return out.sort((a, b) => b.mentionCount - a.mentionCount);
   }
 
   async getUnitEntityNames(
@@ -1175,15 +1395,14 @@ export class LucidMemoryStore implements MemoryStore {
     if (unitIds.length === 0) return map;
     const placeholders = unitIds.map(() => '?').join(', ');
     const rows = await this.#query(
-      `SELECT ue."unit_id", e."canonical_name"
-       FROM ${this.#t.unitEntities} ue
-       INNER JOIN ${this.#t.entities} e ON e."id" = ue."entity_id"
-       WHERE ue."bank_id" = ? AND ue."unit_id" IN (${placeholders})`,
+      `SELECT "unit_id", "name" FROM ${this.#t.entityNames}
+       WHERE "bank_id" = ? AND "is_primary" = 1 AND "unit_id" IN (${placeholders})
+       ORDER BY "name"`,
       [bankId, ...unitIds],
     );
     for (const row of rows) {
       const unitId = asString(row.unit_id);
-      const name = asString(row.canonical_name);
+      const name = asString(row.name);
       if (!unitId || !name) continue;
       const list = map.get(unitId) ?? [];
       list.push(name);
@@ -1280,19 +1499,34 @@ export class LucidMemoryStore implements MemoryStore {
     return scores;
   }
 
+  /** The ids and audiences of the models with `key`. */
+  async #modelsByKey(
+    bankId: string,
+    key: string,
+  ): Promise<Array<{ id: string; scopeTags: string[] | null }>> {
+    const rows = await this.#query(
+      `SELECT "id", "scope_tags" FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "key" = ?`,
+      [bankId, key],
+    );
+    return rows.map((row) => ({
+      id: asString(row.id),
+      scopeTags: parseJson<string[] | null>(row.scope_tags, null),
+    }));
+  }
+
   async upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel> {
     const now = new Date().toISOString();
-    const existing = await this.#query(
-      `SELECT "id" FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "key" = ? LIMIT 1`,
-      [model.bankId, model.key],
+    const scopeTags = model.scopeTags === undefined ? [] : model.scopeTags;
+    const existing = (await this.#modelsByKey(model.bankId, model.key)).find((row) =>
+      sameAudience(row.scopeTags, scopeTags),
     );
-    const id = existing[0] ? asString(existing[0].id) : model.id;
+    const id = existing?.id ?? model.id;
 
-    if (existing.length > 0) {
+    if (existing) {
       await this.#query(
         `UPDATE ${this.#t.mentalModels}
          SET "tenant_id" = ?, "title" = ?, "content" = ?, "confidence" = ?, "source_unit_ids" = ?,
-             "embedding" = ?, "auto_refresh" = ?, "last_refreshed_at" = ?, "updated_at" = ?
+             "embedding" = ?, "embedding_model" = ?, "auto_refresh" = ?, "scope_tags" = ?, "last_refreshed_at" = ?, "updated_at" = ?
          WHERE "id" = ?`,
         [
           model.tenantId,
@@ -1301,7 +1535,9 @@ export class LucidMemoryStore implements MemoryStore {
           model.confidence,
           JSON.stringify(model.sourceUnitIds),
           model.embedding ? JSON.stringify(model.embedding) : null,
+          model.embeddingModel ?? null,
           model.autoRefresh ? 1 : 0,
+          scopeTags === null ? null : JSON.stringify(scopeTags),
           model.lastRefreshedAt,
           now,
           id,
@@ -1311,8 +1547,8 @@ export class LucidMemoryStore implements MemoryStore {
       await this.#query(
         `INSERT INTO ${this.#t.mentalModels}
          ("id", "bank_id", "tenant_id", "key", "title", "content", "confidence", "source_unit_ids",
-          "embedding", "auto_refresh", "last_refreshed_at", "updated_at")
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          "embedding", "embedding_model", "auto_refresh", "scope_tags", "last_refreshed_at", "updated_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           model.bankId,
@@ -1323,7 +1559,9 @@ export class LucidMemoryStore implements MemoryStore {
           model.confidence,
           JSON.stringify(model.sourceUnitIds),
           model.embedding ? JSON.stringify(model.embedding) : null,
+          model.embeddingModel ?? null,
           model.autoRefresh ? 1 : 0,
+          scopeTags === null ? null : JSON.stringify(scopeTags),
           model.lastRefreshedAt,
           now,
         ],
@@ -1332,10 +1570,42 @@ export class LucidMemoryStore implements MemoryStore {
     return {
       ...model,
       id,
+      scopeTags: scopeTags === null ? null : [...scopeTags],
       sourceUnitIds: [...model.sourceUnitIds],
       embedding: model.embedding ? [...model.embedding] : null,
+      embeddingModel: model.embeddingModel ?? null,
       updatedAt: now,
     };
+  }
+
+  async setMentalModelEmbeddings(
+    bankId: string,
+    items: ReadonlyArray<{
+      id: string;
+      updatedAt: string;
+      embedding: number[] | null;
+      model: string;
+    }>,
+  ): Promise<void> {
+    for (const batch of chunked([...items], 50)) {
+      const vectors = batch.map(() => 'WHEN ? THEN ?').join(' ');
+      const unchanged = batch.map(() => '("id" = ? AND "updated_at" = ?)').join(' OR ');
+      const [first] = batch;
+      await this.#query(
+        `UPDATE ${this.#t.mentalModels}
+         SET "embedding" = CASE "id" ${vectors} ELSE "embedding" END, "embedding_model" = ?
+         WHERE "bank_id" = ? AND (${unchanged})`,
+        [
+          ...batch.flatMap((item) => [
+            item.id,
+            item.embedding ? JSON.stringify(item.embedding) : null,
+          ]),
+          first!.model,
+          bankId,
+          ...batch.flatMap((item) => [item.id, item.updatedAt]),
+        ],
+      );
+    }
   }
 
   async listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]> {
@@ -1348,23 +1618,95 @@ export class LucidMemoryStore implements MemoryStore {
     return rows.map(rowToMentalModel);
   }
 
-  async deleteMentalModel(bankId: string, key: string): Promise<boolean> {
-    const existing = await this.#query(
-      `SELECT "id" FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "key" = ? LIMIT 1`,
-      [bankId, key],
+  async deleteMentalModel(
+    bankId: string,
+    key: string,
+    scopeTags?: readonly string[] | null,
+  ): Promise<boolean> {
+    const targets = (await this.#modelsByKey(bankId, key)).filter(
+      (row) => scopeTags === undefined || sameAudience(row.scopeTags, scopeTags),
     );
-    if (existing.length === 0) return false;
-    await this.#query(`DELETE FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "key" = ?`, [
-      bankId,
-      key,
-    ]);
+    if (targets.length === 0) return false;
+    await this.#query(
+      `DELETE FROM ${this.#t.mentalModels} WHERE "bank_id" = ? AND "id" IN (${placeholders(targets.length)})`,
+      [bankId, ...targets.map((row) => row.id)],
+    );
     return true;
+  }
+
+  async entityIdsOfUnits(bankId: string, unitIds: readonly string[]): Promise<string[]> {
+    const ids = new Set<string>();
+    for (const batch of chunked([...unitIds], 500)) {
+      const rows = await this.#query(
+        `SELECT DISTINCT "entity_id" FROM ${this.#t.unitEntities}
+         WHERE "bank_id" = ? AND "unit_id" IN (${placeholders(batch.length)})`,
+        [bankId, ...batch],
+      );
+      for (const row of rows) ids.add(asString(row.entity_id));
+    }
+    return [...ids];
+  }
+
+  /** The distinct names units use for an entity. */
+  async #mentionsOf(bankId: string, entityId: string): Promise<MemoryEntityMention[]> {
+    const rows = await this.#query(
+      `SELECT "normalized", MIN("name") AS "name", MAX("is_primary") AS "is_primary"
+       FROM ${this.#t.entityNames} WHERE "bank_id" = ? AND "entity_id" = ?
+       GROUP BY "normalized" ORDER BY "normalized"`,
+      [bankId, entityId],
+    );
+    return rows.map((row) => ({
+      entityId,
+      unitId: '',
+      name: asString(row.name),
+      normalized: asString(row.normalized),
+      primary: Number(row.is_primary) === 1,
+    }));
+  }
+
+  async pruneEntities(bankId: string, entityIds: readonly string[]): Promise<void> {
+    for (const batch of chunked([...entityIds], 500)) {
+      const rows = await this.#query(
+        `SELECT DISTINCT "entity_id" FROM ${this.#t.unitEntities}
+         WHERE "bank_id" = ? AND "entity_id" IN (${placeholders(batch.length)})`,
+        [bankId, ...batch],
+      );
+      const used = new Set(rows.map((row) => asString(row.entity_id)));
+      const orphans = batch.filter((id) => !used.has(id));
+      if (orphans.length > 0) {
+        await this.#query(
+          `DELETE FROM ${this.#t.entities} WHERE "bank_id" = ? AND "id" IN (${placeholders(orphans.length)})`,
+          [bankId, ...orphans],
+        );
+      }
+      for (const entity of await this.getEntitiesByIds(bankId, [...used])) {
+        const mentions = await this.#mentionsOf(bankId, entity.id);
+        // Written before units recorded their names: nothing says whose the aliases were.
+        const left = entityAsMentioned(entity, mentions) ?? { ...entity, aliases: [] };
+        await this.#query(
+          `UPDATE ${this.#t.entities}
+           SET "canonical_name" = ?, "normalized_name" = ?, "aliases" = ?, "summary" = NULL
+           WHERE "bank_id" = ? AND "id" = ?`,
+          [
+            left.canonicalName,
+            normalizeEntityName(left.canonicalName),
+            JSON.stringify(left.aliases),
+            bankId,
+            entity.id,
+          ],
+        );
+      }
+    }
   }
 
   async #deleteUnitRelations(bankId: string, unitIds: readonly string[]): Promise<void> {
     const placeholders = unitIds.map(() => '?').join(', ');
     await this.#query(
       `DELETE FROM ${this.#t.unitEntities} WHERE "bank_id" = ? AND "unit_id" IN (${placeholders})`,
+      [bankId, ...unitIds],
+    );
+    await this.#query(
+      `DELETE FROM ${this.#t.entityNames} WHERE "bank_id" = ? AND "unit_id" IN (${placeholders})`,
       [bankId, ...unitIds],
     );
     await this.#query(

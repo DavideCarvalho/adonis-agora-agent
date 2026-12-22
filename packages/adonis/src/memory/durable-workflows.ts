@@ -66,6 +66,7 @@ export class MemoryRetainWorkflow extends BaseWorkflow {
         outsideWorkflowCtx(() =>
           service.executeConsolidate({
             bankId: input.bankId,
+            scopeTags: input.scopeTags ?? [],
             ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
             ...(input.actorRef !== undefined ? { actorRef: input.actorRef } : {}),
           }),

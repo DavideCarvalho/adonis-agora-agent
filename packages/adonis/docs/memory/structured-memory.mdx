@@ -169,8 +169,8 @@ The first three are **units**: one or two sentences with a date, a source, a con
 A fact that stops being true is not deleted. It gets a `validUntil` and a `supersededBy`, and leaves recall. Three things supersede a unit:
 
 - `remember` with the same `key` and the same `scopeTags`;
-- `consolidate`, when units share a `key`: the most recent one stays;
-- `consolidate`, when the model reports that a newer unit contradicts an older one.
+- `consolidate`, when units with the same tags share a `key`: the most recent one stays;
+- `consolidate`, when the model reports that a newer unit contradicts an older one with the same tags.
 
 To read the history of a key:
 
@@ -184,10 +184,6 @@ export async function historyOf(memory: MemoryService, bankId: string, key: stri
 ```
 
 `recall` takes `includeSuperseded: true` too.
-
-<Callout type="warn" title="Consolidation ignores tags when it compares keys">
-`remember` treats the same `key` under different `scopeTags` as two facts. `consolidate` does not: it keeps only the most recent one in the bank. In a bank shared through tags, put the scope in the key (`diet:user:42`).
-</Callout>
 
 ## Writing: `remember` or `retain`
 
@@ -217,10 +213,10 @@ export async function retainMeeting(
 ```
 
 - With a dispatcher, `retain` returns `{ queued: true, runId }` before anything is extracted. Pass `async: false` to wait for the units.
-- Always set `source` for text that is not typed by hand. It defaults to `manual`, and [forgotten facts](/docs/agent/memory/forgetting#forgotten-facts-stay-forgotten) of a manual source can come back.
+- `source` defaults to `document` when there is a `documentId`, else to `manual`. Set it to trace a fact back to where it came from.
 - `idempotencyKey` skips a retain that already ran with that key, before the model call.
 - One call extracts at most `maxExtractFacts` facts (25). Split long documents, each part with its own `documentId`.
-- If a new version of a document yields no facts, the units of the previous version stay. Use `forget({ documentId })` to drop them.
+- If a new version of a document yields no facts, the units of the previous version are deleted.
 - If the model does not answer with valid JSON, each line of the text of 8 characters or more is stored as a `world` fact with confidence `0.75`.
 
 ### Letting the model write a fact
@@ -288,7 +284,7 @@ When nothing is found, it says so without calling the model.
 
 Consolidation supersedes contradicted facts, writes a short summary for each main entity, and creates or refreshes mental models. It runs after a background `retain` that created units. An inline one (`async: false`, or no dispatcher) needs `consolidate: true`. You can also call `memory.consolidate({ bankId })` yourself, for example nightly after a bulk load.
 
-One run looks at the 120 most recent units and sends the model at most 80 of them, with 40 entities. To write a mental model by hand and keep consolidation from changing it, save it with `autoRefresh: false`:
+It works on one group of tags at a time: units with exactly the same `scopeTags` are compared and summarized together, and never with others. A background run covers only the tags that were just retained. A run you start covers every group among the bank's 120 most recent units, with one model call each, or a single group with `scopeTags`. Each call sends at most 80 units and 40 entities. To write a mental model by hand and keep consolidation from changing it, save it with `autoRefresh: false`:
 
 ```ts
 import { randomUUID } from 'node:crypto'
@@ -311,9 +307,7 @@ export async function pinLaunchPlan(memory: MemoryService, projectId: string) {
 }
 ```
 
-<Callout type="warn" title="Mental models and entities belong to the whole bank">
-They carry no tags, even when they were built from tagged units. Read [Isolation](/docs/agent/memory/isolation#what-tags-do-not-cover) before you share a bank between people who should not see each other's facts.
-</Callout>
+A mental model carries the tags of the units it was built from, so it reaches the same readers. One you write is for the whole bank unless you give it `scopeTags`. Entity summaries have no tags, so only untagged units write them.
 
 ## Compared with Hindsight
 
@@ -327,9 +321,9 @@ Checked against [Hindsight's documentation](https://hindsight.ai/oss) in Decembe
 | --- | --- | --- |
 | Runs as | a server with SDKs in several languages | a service inside your AdonisJS app |
 | Observations | built and revised by consolidation, each with its evidence | extracted by `retain` like any other fact; consolidation does not create them |
-| Mental models | answers to questions you define, scoped by tags, with previous versions kept | created by consolidation or by you; bank-wide, only the current version |
+| Mental models | answers to questions you define, scoped by tags, with previous versions kept | created by consolidation or by you; scoped by tags, only the current version |
 | Contradictions | the observation is rewritten to tell the change; raw facts stay | the older unit is superseded and leaves recall |
-| Deleting a source | also deletes the observations derived from it | mental models and entities stay until you remove them |
+| Deleting a source | also deletes the observations derived from it | also deletes the consolidated mental models built from it, and the entities nothing else mentions |
 | `reflect` | an agentic loop with its own search tools | one recall and one model call |
 | Entity matching | fuzzy names plus co-occurrence | exact name or alias |
 | Reranking | a local cross-encoder by default | none, unless you pass a `reranker` |

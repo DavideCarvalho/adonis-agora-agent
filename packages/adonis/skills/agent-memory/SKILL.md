@@ -43,7 +43,7 @@ export default defineConfig({
   store: 'lucid',
   stores: { lucid: stores.lucid() },
   actorResolver: new AuthActorResolver(),
-  memoryEngine: structuredMemory({ store: 'lucid', embeddings: 'openai' }),
+  memoryEngine: structuredMemory({ embeddings: 'openai' }),
   defaultAgent: {
     structuredMemory: {
       resolveBank: ({ actor }) => ({
@@ -56,8 +56,8 @@ export default defineConfig({
 ```
 
 Tables are created at boot. On PostgreSQL the default index needs the pgvector extension, or boot
-fails; `vectorIndex: 'scan'` runs without it but only ranks the 500 most recent units. A vector has
-at most 2000 dimensions.
+fails; `vectorIndex: 'scan'` runs without it but only ranks the 500 most recent units. Keep vectors
+at 2000 dimensions or fewer, or searches run without an index.
 
 ## Core patterns
 
@@ -89,15 +89,16 @@ Source: `packages/adonis/docs/memory/structured-memory.mdx`.
 ### Pattern 2 — erase a person
 
 One bank per person: `purgeBank(bankId)` erases everything. In shared banks, `forgetByTag({ tag })`
-deletes the tagged units only: mental models and entities built from them stay, so delete the
-mental models that cite those units first.
+deletes the units, mental models and suppressions with the tag, and the entities nothing else
+mentions. Delete or stop retaining the source first, or its facts come back.
 
 Source: `packages/adonis/docs/memory/forgetting.mdx`.
 
 ### Pattern 3 — change the embedding model
 
-Deploy the new `embeddings`, then run `memory.reembed()` once. Until then old units are found by
-text, graph and time, not by meaning.
+Deploy the new `embeddings`, then run `memory.reembed()` once; it re-embeds units and mental models
+and returns `{ reembedded, mentalModels, model }`. Until then old units are found by text, graph and
+time and old mental models by text and time, not by meaning.
 
 Source: `packages/adonis/docs/memory/production.mdx`.
 
@@ -125,25 +126,17 @@ tags. Keep it for admin screens and jobs. `listUnits` has no tag filter unless y
 
 Source: `packages/adonis/src/memory/retrieval.ts` (`matchesScopeFilter`).
 
-### CRITICAL — trusting tags to protect mental models and entities
-
-Both are bank-wide. Consolidation summarizes tagged units into mental models that every reader of
-the bank can recall, unless the filter has `strictTagsOnly: true`. Use separate banks for private
-content.
-
-Source: `packages/adonis/docs/memory/isolation.mdx`.
-
 ### HIGH — writing without the tenant the agent reads with
 
 Turns recall with `resolveBank`'s `tenantId`, else `actor.tenantRef`, else `null`. A write without
-`tenantId` stores the unit under no tenant, so an agent with a tenant does not find it, and clears the bank's
-tenant until the next write that passes one.
+`tenantId` gets the bank's, which is none on a new bank, so an agent with a tenant does not find it.
 
 Source: `packages/adonis/src/memory/memory-service.ts`.
 
-### HIGH — leaving out `store` when the agent's store is not named `'lucid'`
+### MEDIUM — running production on process memory
 
-Memory then falls back to process memory without a warning. Set `store: 'lucid'`, and `connection`
-when the agent does not use the app's default Lucid connection.
+Memory follows the agent's Lucid store and connection, whatever the agent store is called; set
+`memoryEngine.connection` to override it. Without a Lucid store, and without
+`memoryEngine.store: 'lucid'`, memories are lost on restart (the app warns at boot).
 
 Source: `packages/adonis/providers/agent_provider.ts`.

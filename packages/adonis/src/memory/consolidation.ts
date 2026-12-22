@@ -1,19 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import { type EmbeddingProvider, embedCountingUsage } from '../spi/embedding-provider.js';
 import type { ModelProvider } from '../spi/model-provider.js';
+import { entityAsMentioned } from './entity-names.js';
 import { NOOP_SINK, parseJsonObject } from './extraction.js';
+import { normalizeScopeTags, sameScopeTags } from './scope-tags.js';
 import type {
   ConsolidateInput,
   ConsolidateResult,
+  MemoryBank,
+  MemoryEntity,
+  MemoryMentalModel,
   MemoryStore,
+  MemoryUnit,
   MemoryUsageEvent,
 } from './types.js';
+import type { MemoryVectorIndex } from './vector-index.js';
 
 export interface ConsolidateDeps {
   store: MemoryStore;
   modelProvider?: ModelProvider | undefined;
   modelId?: string | undefined;
   embedder?: (() => Promise<EmbeddingProvider | undefined>) | undefined;
+  /** Id of the model `embedder` uses, read after it resolves. */
+  embeddingModel?: (() => string | undefined) | undefined;
+  vectorIndex?: MemoryVectorIndex | undefined;
   onUsage?: ((event: MemoryUsageEvent) => void | Promise<void>) | undefined;
 }
 
@@ -51,39 +61,105 @@ function buildConsolidationPrompt(mission: string | null): string {
     .join('\n');
 }
 
+type Counts = Pick<
+  ConsolidateResult,
+  'entitiesUpdated' | 'supersededCount' | 'mentalModelsUpdated'
+>;
+
 /**
- * Runs background consolidation over one bank:
+ * Runs background consolidation over one bank, one group of units at a time: the units with exactly
+ * the same scope tags. What a group's facts say never reaches another audience — not as a mental
+ * model (it carries the group's tags), and not by superseding a fact others can still see.
+ *
+ * In each group:
  * - Resolves same-key unit updates deterministically (newer unit supersedes older unit with same `key`)
  * - Uses LLM synthesis (when `modelProvider` is configured) to detect semantic contradictions,
- *   update entity summaries, and refresh `mental_models` with traceable evidence ids + embeddings.
+ *   update entity summaries (untagged group only: summaries have no tags), and refresh
+ *   `mental_models` with traceable evidence ids + embeddings.
  */
 export async function consolidateBank(
   input: ConsolidateInput,
   deps: ConsolidateDeps,
 ): Promise<ConsolidateResult> {
-  const bank = await deps.store.getBank(input.bankId, input.tenantId);
-  if (!bank) {
-    return {
-      bankId: input.bankId,
-      queued: false,
-      entitiesUpdated: 0,
-      supersededCount: 0,
-      mentalModelsUpdated: 0,
-    };
-  }
+  const totals: Counts = { entitiesUpdated: 0, supersededCount: 0, mentalModelsUpdated: 0 };
+  // A bank can hold units of another tenant than its own; the units below are the caller's tenant's.
+  const bank = await deps.store.getBank(input.bankId);
+  if (!bank) return { bankId: input.bankId, queued: false, ...totals };
 
-  const [unitPage, entities, existingModels] = await Promise.all([
+  const only = input.scopeTags === undefined ? undefined : normalizeScopeTags(input.scopeTags);
+  const [unitPage, existingModels] = await Promise.all([
     deps.store.listUnits({
       bankId: input.bankId,
       ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
+      ...(only !== undefined ? { exactScopeTags: only } : {}),
       includeSuperseded: false,
       limit: 120,
     }),
-    deps.store.listEntities(input.bankId, input.tenantId),
     deps.store.listMentalModels(input.bankId, input.tenantId),
   ]);
 
-  const activeUnits = unitPage.items;
+  const groups: Array<{ scopeTags: string[]; units: MemoryUnit[] }> = [];
+  for (const unit of unitPage.items) {
+    // A custom store may not know `exactScopeTags`.
+    if (only !== undefined && !sameScopeTags(unit.scopeTags, only)) continue;
+    const group = groups.find((entry) => sameScopeTags(entry.scopeTags, unit.scopeTags));
+    if (group) group.units.push(unit);
+    else groups.push({ scopeTags: unit.scopeTags, units: [unit] });
+  }
+
+  for (const group of groups) {
+    const entities = await entitiesOfGroup(deps.store, input.bankId, group.units);
+    const counts = await consolidateGroup(
+      input,
+      bank,
+      {
+        ...group,
+        entities,
+        existingModels: existingModels.filter(
+          (model) => model.scopeTags != null && sameScopeTags(model.scopeTags, group.scopeTags),
+        ),
+      },
+      deps,
+    );
+    totals.entitiesUpdated += counts.entitiesUpdated;
+    totals.supersededCount += counts.supersededCount;
+    totals.mentalModelsUpdated += counts.mentalModelsUpdated;
+  }
+  return { bankId: input.bankId, queued: false, ...totals };
+}
+
+/** The entities these units mention, under the names these units use. */
+async function entitiesOfGroup(
+  store: MemoryStore,
+  bankId: string,
+  units: readonly MemoryUnit[],
+): Promise<MemoryEntity[]> {
+  const unitIds = units.map((unit) => unit.id);
+  if (store.entityMentions && store.getEntitiesByIds) {
+    const mentions = await store.entityMentions({ bankId, unitIds });
+    const ids = [...new Set(mentions.map((mention) => mention.entityId))];
+    return (await store.getEntitiesByIds(bankId, ids))
+      .map((entity) => entityAsMentioned(entity, mentions))
+      .filter((entity): entity is MemoryEntity => entity !== null);
+  }
+  const names = new Set([...(await store.getUnitEntityNames(bankId, unitIds)).values()].flat());
+  return (await store.listEntities(bankId))
+    .filter((entity) => names.has(entity.canonicalName))
+    .map((entity) => ({ ...entity, aliases: [] }));
+}
+
+async function consolidateGroup(
+  input: ConsolidateInput,
+  bank: MemoryBank,
+  group: {
+    scopeTags: string[];
+    units: MemoryUnit[];
+    entities: MemoryEntity[];
+    existingModels: MemoryMentalModel[];
+  },
+  deps: ConsolidateDeps,
+): Promise<Counts> {
+  const { units: activeUnits, entities, existingModels, scopeTags } = group;
   let supersededCount = 0;
   let entitiesUpdated = 0;
   let mentalModelsUpdated = 0;
@@ -105,6 +181,7 @@ export async function consolidateBank(
     if (!newest) continue;
     for (const older of sorted.slice(1)) {
       await deps.store.supersedeUnit(input.bankId, older.id, newest.id, newest.occurredAt);
+      await deps.vectorIndex?.markSuperseded?.(input.bankId, older.id);
       deterministicLinks.push({
         id: randomUUID(),
         bankId: input.bankId,
@@ -121,13 +198,7 @@ export async function consolidateBank(
 
   const remainingUnits = activeUnits.filter((unit) => !supersededIds.has(unit.id));
   if (!deps.modelProvider || remainingUnits.length === 0) {
-    return {
-      bankId: input.bankId,
-      queued: false,
-      entitiesUpdated,
-      supersededCount,
-      mentalModelsUpdated,
-    };
+    return { entitiesUpdated, supersededCount, mentalModelsUpdated };
   }
 
   const unitIdSet = new Set(remainingUnits.map((u) => u.id));
@@ -182,13 +253,7 @@ export async function consolidateBank(
 
   const parsed = parseJsonObject(turn.text);
   if (!parsed) {
-    return {
-      bankId: input.bankId,
-      queued: false,
-      entitiesUpdated,
-      supersededCount,
-      mentalModelsUpdated,
-    };
+    return { entitiesUpdated, supersededCount, mentalModelsUpdated };
   }
 
   // 1. Apply semantic supersessions
@@ -206,6 +271,7 @@ export async function consolidateBank(
     const newerUnit = unitById.get(newerId);
     const validUntil = newerUnit?.occurredAt ?? new Date().toISOString();
     await deps.store.supersedeUnit(input.bankId, olderId, newerId, validUntil);
+    await deps.vectorIndex?.markSuperseded?.(input.bankId, olderId);
     semanticLinks.push({
       id: randomUUID(),
       bankId: input.bankId,
@@ -220,7 +286,9 @@ export async function consolidateBank(
   if (semanticLinks.length > 0) await deps.store.insertLinks(semanticLinks);
 
   // 2. Apply entity summaries
-  const rawEntitySummaries = Array.isArray(parsed.entitySummaries) ? parsed.entitySummaries : [];
+  // A summary has no tags of its own, so only untagged facts may write one.
+  const rawEntitySummaries =
+    scopeTags.length === 0 && Array.isArray(parsed.entitySummaries) ? parsed.entitySummaries : [];
   for (const item of rawEntitySummaries) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
@@ -307,17 +375,13 @@ export async function consolidateBank(
       confidence: item.confidence,
       sourceUnitIds: item.sourceUnitIds,
       embedding: modelVectors[i] ?? null,
+      embeddingModel: modelVectors[i] ? (deps.embeddingModel?.() ?? null) : null,
       autoRefresh: true,
+      scopeTags,
       lastRefreshedAt: now,
     });
     mentalModelsUpdated++;
   }
 
-  return {
-    bankId: input.bankId,
-    queued: false,
-    entitiesUpdated,
-    supersededCount,
-    mentalModelsUpdated,
-  };
+  return { entitiesUpdated, supersededCount, mentalModelsUpdated };
 }

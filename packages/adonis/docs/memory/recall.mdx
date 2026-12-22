@@ -34,7 +34,7 @@ export async function launchMemories(memory: MemoryService) {
 | --- | --- | --- |
 | **Meaning** | paraphrases | cosine similarity between the query's vector and each memory's |
 | **Text** | names, codes, exact words | the query's words without stop words (English, Portuguese, Spanish). PostgreSQL uses a full-text index with no stemming, so "launches" does not match "launch" |
-| **Graph** | memories about someone or something named in the query | an entity's name or alias in the query, then the units that mention it, then links from those, up to 2 hops |
+| **Graph** | memories about someone or something named in the query | an entity's name or alias in the query, as whole words, then the units that mention it, then links from those, up to 2 hops |
 | **Time** | memories from a period | a `timeRange` you pass, or a period named in the query |
 
 The periods recognized in a query are an ISO date (`2026-05-04`) or month (`2026-05`), and these words in English and Portuguese: today, yesterday, last week, past week, last month, past month. They are generous windows counted back from now ("last week" is the last 10 days), not calendar weeks. Anything else ("in spring", "two years ago") is ignored, so pass `timeRange`:

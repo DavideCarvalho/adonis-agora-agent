@@ -110,6 +110,17 @@ export interface MemoryEntity {
   mentionCount: number;
 }
 
+/** A name one unit uses for an entity. Which units use a name decides who may see it. */
+export interface MemoryEntityMention {
+  entityId: string;
+  unitId: string;
+  name: string;
+  /** `name` as names are compared (see `normalizeEntityName`). */
+  normalized: string;
+  /** The name in the fact itself, not an alias given beside it. */
+  primary: boolean;
+}
+
 export interface MemoryLink {
   id: string;
   bankId: string;
@@ -131,7 +142,15 @@ export interface MemoryMentalModel {
   confidence: number;
   sourceUnitIds: string[];
   embedding: number[] | null;
+  /** The model that produced `embedding`; recall skips it when the engine now uses another. */
+  embeddingModel?: string | null;
   autoRefresh: boolean;
+  /**
+   * The tags of the units it was built from; recall applies the caller's `scopeFilter` to them, like
+   * a unit's. Omitted on a write = `[]`, bank-wide. `null` = built before models carried tags, from
+   * units of unknown tags: only `scopeFilter: 'all'` shows it, until consolidation rewrites it.
+   */
+  scopeTags?: string[] | null;
   lastRefreshedAt: string;
   updatedAt: string;
 }
@@ -177,6 +196,7 @@ export interface RetainInput {
   /** Optional idempotency key to skip duplicate extraction on retries. */
   idempotencyKey?: string | null;
   occurredAt?: string | Date;
+  /** Defaults to `{ type: 'document' }` with a `documentId`, else `{ type: 'manual' }`. */
   source?: RetainSource;
   /**
    * Hard isolation tags attached to every extracted unit (e.g. `["channel:privado"]`).
@@ -191,7 +211,8 @@ export interface RetainInput {
   async?: boolean;
   /** Optional debounce window (ms) when dispatched asynchronously by `documentId`. */
   debounceMs?: number;
-  /** Trigger background consolidation after extraction finishes (default `true`). */
+  /** Trigger background consolidation after extraction finishes (default `true` when queued,
+   * `false` when it runs inline). */
   consolidate?: boolean;
 }
 
@@ -200,7 +221,7 @@ export interface RetainInput {
  * explicitly ("lembra que sou alérgica a dipirona"), or memory imported from another system.
  *
  * Keyed: a new `remember` with the same `key` and the same `scopeTags` SUPERSEDES the previous
- * one (`validUntil` / `supersededBy`, Hindsight's contradiction handling) — recall only returns
+ * one (`validUntil` / `supersededBy`) — recall only returns
  * the newest, and `includeSuperseded` lists the history.
  */
 export interface RememberInput {
@@ -355,6 +376,11 @@ export interface ConsolidateInput {
   actorRef?: string | null;
   /** Optional explicit mental-model keys to refresh. */
   mentalModelKeys?: string[];
+  /**
+   * Only the units with exactly these tags (`[]` = the untagged ones). Omitted: every group of tags
+   * among the bank's most recent units, one model call each.
+   */
+  scopeTags?: string[];
   async?: boolean;
 }
 
@@ -372,6 +398,7 @@ export interface ForgetInput {
   tenantId?: string | null;
   unitId?: string;
   sourceId?: string;
+  /** A document, with every part of it. */
   documentId?: string;
   /**
    * When forgetting single units (`unitId`) that were extracted from a document (a conversation,
@@ -422,6 +449,10 @@ export interface ListUnitsFilter {
   tenantId?: string | null;
   kind?: MemoryNetwork;
   documentId?: string;
+  /** With `documentId`: also the units of its later parts (a long conversation is kept in parts). */
+  documentParts?: boolean;
+  /** Only units with exactly these tags, in any order (`[]` = untagged). */
+  exactScopeTags?: readonly string[];
   /** Only units with this exact `key` (keyed facts written by `MemoryService.remember`). */
   key?: string;
   /** Only units from this source id. */
@@ -545,7 +576,13 @@ export interface MemoryStore {
 
   linkUnitEntities(
     bankId: string,
-    entries: Array<{ unitId: string; entityId: string; role?: string }>,
+    entries: Array<{
+      unitId: string;
+      entityId: string;
+      role?: string;
+      /** The names the unit uses for the entity, the one in the fact first (default: its name). */
+      names?: readonly string[];
+    }>,
   ): Promise<void>;
   getUnitEntityNames(bankId: string, unitIds: readonly string[]): Promise<Map<string, string[]>>;
   getUnitIdsByEntityIds(bankId: string, entityIds: readonly string[]): Promise<string[]>;
@@ -557,20 +594,64 @@ export interface MemoryStore {
     maxHops?: number,
   ): Promise<Map<string, number>>;
 
+  /** One model per (`bankId`, `key`, set of `scopeTags`). */
   upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel>;
   listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]>;
-  deleteMentalModel(bankId: string, key: string): Promise<boolean>;
+  /** Replaces vectors, skipping a model rewritten since it was read. Needed to `reembed` them. */
+  setMentalModelEmbeddings?(
+    bankId: string,
+    items: ReadonlyArray<{
+      id: string;
+      updatedAt: string;
+      embedding: number[] | null;
+      model: string;
+    }>,
+  ): Promise<void>;
+  /** Deletes the models with `key`: every audience's, or only the one with exactly `scopeTags`. */
+  deleteMentalModel(
+    bankId: string,
+    key: string,
+    scopeTags?: readonly string[] | null,
+  ): Promise<boolean>;
+
+  /**
+   * The names units use for entities: those of `unitIds`, or the units a caller may see that use one
+   * of `normalized`. A store without it is matched on canonical names only, from `listEntities`.
+   */
+  entityMentions?(input: {
+    bankId: string;
+    unitIds?: readonly string[];
+    normalized?: readonly string[];
+    tenantId?: string | null | undefined;
+    scopeFilter?: RecallScopeFilter | undefined;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<MemoryEntityMention[]>;
+  getEntitiesByIds?(bankId: string, ids: readonly string[]): Promise<MemoryEntity[]>;
+  /** Gives a bank without a tenant to `tenantId`; one that has a tenant keeps it. */
+  claimBank?(bankId: string, tenantId: string): Promise<void>;
+  /** Entities these units mention. Needed, with `pruneEntities`, to forget names too. */
+  entityIdsOfUnits?(bankId: string, unitIds: readonly string[]): Promise<string[]>;
+  /**
+   * Of these entities, deletes those no unit mentions; the others keep only the names their
+   * remaining units use, and lose their summary.
+   */
+  pruneEntities?(bankId: string, entityIds: readonly string[]): Promise<void>;
 }
 
 /** Configuration for `structuredMemory(...)` / `config/agent.ts` (`memoryEngine`). */
 export interface MemoryEngineOptions {
-  /** Store adapter or `'lucid'` / `'memory'`. Default: `'lucid'` when Lucid is configured, else `'memory'`. */
+  /** Store adapter or `'lucid'` / `'memory'`. Default: `'lucid'` when the agent's store is a Lucid one, else `'memory'`. */
   store?: 'lucid' | 'memory' | MemoryStore;
-  /** Optional Lucid connection name when `store: 'lucid'` (defaults to the agent's connection). */
+  /** Lucid connection for the Lucid store (default: the agent store's, else the app's default). */
   connection?: string;
   /** Optional database schema for `agent_memory_*` tables (Postgres/MySQL). */
   schema?: string;
-  /** Auto-create `agent_memory_*` tables on first use (default `true`). */
+  /**
+   * Auto-create `agent_memory_*` tables on first use (default `true`). `false` also keeps the pgvector
+   * index from running any DDL: create both in a migration (`ensureMemoryTables`,
+   * `new PgvectorMemoryIndex(db).ensure()`).
+   */
   autoCreateTables?: boolean;
   /**
    * Who embeds memories (default `'auto'`): the engine owns embeddings, like Hindsight — local ONNX

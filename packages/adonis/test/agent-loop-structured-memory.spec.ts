@@ -6,7 +6,12 @@ import type {
   ModelTurnArgs,
   ModelTurnResult,
 } from '../src/index.js';
-import { DefaultRolesPolicy, runAgentLoop, ToolRegistry } from '../src/index.js';
+import {
+  DefaultRolesPolicy,
+  runAgentLoop,
+  SlidingWindowHistory,
+  ToolRegistry,
+} from '../src/index.js';
 import { InMemoryMemoryStore } from '../src/memory/in-memory-store.js';
 import { MemoryService } from '../src/memory/memory-service.js';
 import type { MemoryUnit } from '../src/memory/types.js';
@@ -84,6 +89,47 @@ async function turn(service: MemoryService, config: AgentStructuredMemoryConfig,
   return { model, result, threadId: thread.id };
 }
 
+/** `count` turns of one conversation; turn n says "user statement n". */
+async function conversation(service: MemoryService, count: number, extra: Partial<AgentLoopDeps>) {
+  const store = new InMemoryAgentStore();
+  const sink = new InMemoryTokenStreamSink();
+  const thread = await store.createThread({ actor: ACTOR, persona: 'default' });
+  for (let n = 0; n < count; n++) {
+    const runId = `run-${n}`;
+    const text = `assistant answer ${n}.`;
+    await runAgentLoop(
+      {
+        model: {
+          runTurn: async () => ({
+            text,
+            toolCalls: [],
+            usage: { inputTokens: 1, outputTokens: 1 },
+          }),
+        },
+        store,
+        registry: new ToolRegistry(),
+        rolesPolicy: new DefaultRolesPolicy(),
+        modelId: 'fake-1',
+        day: '2026-12-08',
+        systemPrompt: 'x',
+        structuredMemory: {
+          service,
+          config: { resolveBank: () => ({ bankId: 'long' }), autoRetain: 'after_turn' },
+        },
+        ...extra,
+      },
+      { threadId: thread.id, actor: ACTOR, userText: `user statement ${n}.` },
+      {
+        runId,
+        openSink: () => sink.open(runId),
+        awaitApproval: async () => ({ approved: true }),
+        step: (_name, fn) => fn(),
+      },
+    );
+  }
+  return thread.id;
+}
+
 async function seeded() {
   const store = new InMemoryMemoryStore();
   await store.upsertBank({ id: 'g1', name: 'Grupo' });
@@ -137,7 +183,7 @@ describe('agent loop with structured memory', () => {
 
   it('a recall that fails does not take the turn down', async () => {
     const { store, service } = await seeded();
-    store.listEntities = async () => {
+    store.entityMentions = async () => {
       throw new Error('database hiccup');
     };
     const { result, model } = await turn(service, scoped, 'quantos capítulos?');
@@ -188,5 +234,23 @@ describe('agent loop with structured memory', () => {
     const { store, service } = await seeded();
     await turn(service, { ...scoped, beforeRetain: () => null }, 'lembra que a banca é em março');
     expect((await store.listUnits({ bankId: 'g1', limit: 50 })).total).toBe(2);
+  });
+
+  it.each([
+    ['whole history', {}],
+    ['a bounded history window', { historyWindow: new SlidingWindowHistory({ maxMessages: 6 }) }],
+  ])('a long conversation keeps its oldest facts, once each (%s)', async (_name, extra) => {
+    const service = new MemoryService({ store: new InMemoryMemoryStore() });
+    const threadId = await conversation(service, 25, extra);
+    const { items } = await service.listUnits({ bankId: 'long', limit: 500 });
+    const statements = items.map((u) => u.content).filter((c) => c.includes('user statement'));
+    expect(new Set(statements).size).toBe(25);
+    expect(statements).toHaveLength(25);
+    expect(new Set(items.map((u) => u.documentId))).toEqual(
+      new Set([`thread:${threadId}`, `thread:${threadId}#part-2`, `thread:${threadId}#part-3`]),
+    );
+    expect(await service.forget({ bankId: 'long', documentId: `thread:${threadId}` })).toBe(
+      items.length,
+    );
   });
 });

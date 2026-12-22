@@ -425,6 +425,9 @@ function attachmentRefs(claimed: unknown): { mediaId: string }[] | string {
  * loads only when chosen. Agent lifecycle events are emitted structurally by core onto the
  * `agora:agent:*` diagnostics channel when `@adonis-agora/diagnostics` is installed — no bridge needed.
  */
+/** How long shutdown waits for in-process memory jobs. */
+const MEMORY_FLUSH_TIMEOUT_MS = 10_000;
+
 export default class AgentProvider {
   #store: AgentStore | null = null;
   #memoryService: MemoryService | null = null;
@@ -1228,7 +1231,29 @@ export default class AgentProvider {
     }).catch(() => undefined);
   }
 
+  /**
+   * Runs the memory jobs still waiting on an in-process timer, which die with the process. Bounded:
+   * a slow model must not hold a deploy.
+   */
+  async #flushMemory(): Promise<void> {
+    if (!this.#memoryService) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, MEMORY_FLUSH_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([this.#memoryService.flush(), timeout]);
+    } catch (error) {
+      console.warn(
+        `[@adonis-agora/agent] pending memory jobs were not flushed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async shutdown() {
+    await this.#flushMemory();
     await this.#pricingCheckRun;
     this.#pricingCheckRun = null;
     this.#pricingCheck = null;
@@ -1781,7 +1806,11 @@ export default class AgentProvider {
         autoCreateTables: opts.autoCreateTables,
       });
     } else {
-      const wantLucid = opts.store === 'lucid' || config.store === 'lucid';
+      // `null` = the agent's own store is Lucid on the app's default connection.
+      const agentConnection = this.#mainStoreLucidConnection(config);
+      const connection = opts.connection ?? agentConnection ?? undefined;
+      const wantLucid =
+        opts.store === 'lucid' || config.store === 'lucid' || agentConnection !== undefined;
       let resolvedDb: LucidRawRunner | null = null;
       if (wantLucid) {
         try {
@@ -1790,13 +1819,18 @@ export default class AgentProvider {
             rawQuery?: LucidRawRunner['rawQuery'];
           };
           resolvedDb =
-            opts.connection && typeof manager.connection === 'function'
-              ? manager.connection(opts.connection)
+            connection && typeof manager.connection === 'function'
+              ? manager.connection(connection)
               : (manager as unknown as LucidRawRunner);
         } catch (error) {
           if (opts.store === 'lucid') throw error;
           resolvedDb = null;
         }
+      }
+      if (resolvedDb === null && this.app.getEnvironment() !== 'test') {
+        console.warn(
+          "[@adonis-agora/agent] memoryEngine keeps memories in this process only (no Lucid store): they are lost on restart. Set memoryEngine.store: 'lucid', or 'memory' to keep it this way.",
+        );
       }
       memoryStore =
         resolvedDb !== null

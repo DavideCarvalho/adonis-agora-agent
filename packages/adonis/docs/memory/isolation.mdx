@@ -12,16 +12,16 @@ There are three boundaries. Use the strongest one that fits.
 | --- | --- | --- |
 | `bankId` | people, projects, teams | nothing is ever searched, linked or summarized across banks |
 | `tenantId` | organizations | a filter on every unit, entity and mental model, applied only when you pass it |
-| `scopeTags` | audiences inside one bank | a filter on units; tagged units are hidden unless the reader's `scopeFilter` allows them |
+| `scopeTags` | audiences inside one bank | a filter on units and mental models; tagged ones are hidden unless the reader's `scopeFilter` allows them |
 
 <Callout type="info" title="Prefer a bank per audience">
-If two people must not see each other's facts, give them different banks. Tags are for a shared bank where part of the content has a smaller audience, and they have [limits](#what-tags-do-not-cover).
+If two people must not see each other's facts, give them different banks. Tags are for a shared bank where part of the content has a smaller audience, and every read has to pass the right ones.
 </Callout>
 
 ## Tenants
 
 - `tenantId: 'acme'` sees only Acme's rows. `null` sees only rows without a tenant. **Leaving it out sees all of them.**
-- Pass it on writes too. A `remember` or `retain` without `tenantId` stores a unit the tenant's own calls cannot see. It also **clears the bank's tenant** until the next write that passes one, and meanwhile `consolidate` and `getBank` with the tenant do not find the bank.
+- A write without `tenantId` gets the bank's tenant. A write with one gives it to a bank that has none, and never moves a bank from one tenant to another.
 - Agent turns and memory tools always pass one: `resolveBank`'s `tenantId`, else the actor's `tenantRef`, else `null`.
 
 ## Scope tags
@@ -138,11 +138,11 @@ export const teamMemory: AgentStructuredMemoryConfig = {
 
 Take the ids from the `actor`, never from the message or anything the model wrote.
 
-## What tags do not cover
+## Mental models and entities
 
-Tags filter units. Two things in a bank have no tags:
+- **Mental models** follow the same rule as units. Consolidation never mixes audiences: it summarizes each group of tags on its own, and the result carries those tags.
+- **Entities** are shared by the bank, but their names are not: a reader only matches and sees the names and aliases used by units they can see. `listEntities` and `listMentalModels` are administrative reads and return everything.
 
-- **Mental models.** Consolidation reads every unit of the bank, tagged or not, and writes summaries that anyone reading the bank can recall. A private fact can reach other people this way. `strictTagsOnly: true` leaves mental models out of a recall, and so does leaving `'mental_model'` out of `kinds`.
-- **Entities.** `matchedEntities` in the result of a recall, the `memory__recall` tool and `listEntities` include names (and summaries) that came from tagged units.
-
-In a shared bank with private content, do one of these: use separate banks (the simplest), read with `strictTagsOnly: true` and tag the shared units too, or never consolidate that bank. For the last one, the agent must use `autoRetain: 'manual'`, because automatic retains consolidate; then call `retain` with `consolidate: false`.
+<Callout type="info" title="Upgrading from 1.4">
+Mental models used to be built from the whole bank, without tags. In a bank that has tagged units, the ones consolidation wrote are now hidden from every recall except `'all'`, until it writes them again. Hand-written ones (`autoRefresh: false`) and banks without tags are not affected.
+</Callout>

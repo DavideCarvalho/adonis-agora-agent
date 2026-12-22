@@ -108,7 +108,7 @@ describe('custom MemoryVectorIndex', () => {
     const service = new MemoryService({ store, embedder, vectorIndex: index });
 
     const result = await service.reembed();
-    expect(result).toEqual({ reembedded: 2, model: 'custom:fake-3d' });
+    expect(result).toEqual({ reembedded: 2, mentalModels: 0, model: 'custom:fake-3d' });
     expect(index.upserts.map((r) => [r.unitId, r.model])).toEqual([
       ['u1', 'custom:fake-3d'],
       ['u2', 'custom:fake-3d'],
