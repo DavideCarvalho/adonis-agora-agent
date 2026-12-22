@@ -714,6 +714,10 @@ export class MemoryService {
         : typeof input.occurredAt === 'string' && Number.isFinite(Date.parse(input.occurredAt))
           ? new Date(input.occurredAt).toISOString()
           : now;
+    // Store the vector (or its model stamp) on the inserted row itself instead of writing the
+    // unit and then updating its embedding in a second statement.
+    const hasVector = Array.isArray(embedding) && embedding.length > 0;
+    const model = hasVector ? (this.embeddingModel ?? null) : null;
     const [inserted] = await this.#store.insertUnits([
       {
         id: randomUUID(),
@@ -735,12 +739,24 @@ export class MemoryService {
         supersededBy: null,
         confidence: input.confidence ?? 1,
         pinned: input.pinned ?? previous?.pinned ?? false,
-        embedding: null,
-        embeddingModel: null,
+        embedding: this.#vectorIndex ? null : (embedding ?? null),
+        embeddingModel: model,
       },
     ]);
     if (!inserted) throw new Error('memory.remember: the store did not return the inserted unit');
-    await this.#storeVectors([inserted], [embedding]);
+    if (this.#vectorIndex && hasVector && model !== null && embedding) {
+      await this.#vectorIndex.upsert([
+        {
+          unitId: inserted.id,
+          bankId: inserted.bankId,
+          tenantId: inserted.tenantId,
+          kind: inserted.kind,
+          scopeTags: inserted.scopeTags,
+          model,
+          vector: embedding,
+        },
+      ]);
+    }
     if (previous) {
       await this.#store.supersedeUnit(bankId, previous.id, inserted.id, now);
     }

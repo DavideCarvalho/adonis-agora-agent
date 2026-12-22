@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { anyTermTsquery } from '../rag/lexical-query.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
 import { rowsOf } from '../stores/lucid-schema.js';
-import { isMySql, portableSql } from '../stores/sql-dialect.js';
+import { dialectOf, isMySql, portableSql } from '../stores/sql-dialect.js';
 import { isPostgresDb, pgScopeClause, unitFilterClause } from './pg-sql.js';
 import { matchesScopeFilter } from './retrieval.js';
 import { ensureMemoryTables, MEMORY_UNIT_TSVECTOR, memoryTablesSql } from './schema.js';
@@ -26,6 +26,7 @@ import type {
   MemorySuppression,
   MemoryUnit,
   MemoryUnitRef,
+  RecallScopeFilter,
   RetagInput,
   UpsertMemoryBankInput,
 } from './types.js';
@@ -55,6 +56,70 @@ function chunked<T>(items: readonly T[], size: number): T[][] {
     out.push(items.slice(index, index + size));
   }
   return out;
+}
+
+type ListSqlDialect = 'postgres' | 'sqlite' | 'mysql' | 'unknown';
+
+function listSqlDialect(db: unknown): ListSqlDialect {
+  const name = dialectOf(db).toLowerCase();
+  if (/mysql|maria/.test(name)) return 'mysql';
+  if (/postgres|pg|redshift/.test(name)) return 'postgres';
+  if (/sqlite|libsql/.test(name)) return 'sqlite';
+  return 'unknown';
+}
+
+/** A LIKE pattern matching `needle` literally (substring), escaped with `!`. */
+function containsPattern(needle: string): string {
+  return `%${needle.replace(/[!%_]/g, '!$&')}%`;
+}
+
+function scopeSql(
+  filter: RecallScopeFilter | undefined,
+  alias: string,
+  dialect: Exclude<ListSqlDialect, 'unknown'>,
+  bindings: unknown[],
+): string {
+  if (filter === undefined) return '';
+  const column = `${alias}"scope_tags"`;
+  const clauses: string[] = [];
+  if (filter.deniedTags && filter.deniedTags.length > 0) {
+    if (dialect === 'postgres') {
+      clauses.push(
+        `NOT jsonb_exists_any(${column}::jsonb, ARRAY(SELECT jsonb_array_elements_text(?::jsonb)))`,
+      );
+      bindings.push(JSON.stringify(filter.deniedTags));
+    } else if (dialect === 'sqlite') {
+      const marks = filter.deniedTags.map(() => '?').join(', ');
+      clauses.push(`NOT EXISTS (SELECT 1 FROM json_each(${column}) WHERE value IN (${marks}))`);
+      bindings.push(...filter.deniedTags);
+    } else {
+      clauses.push(`NOT JSON_OVERLAPS(CAST(${column} AS JSON), CAST(? AS JSON))`);
+      bindings.push(JSON.stringify(filter.deniedTags));
+    }
+  }
+  const visible: string[] = [];
+  if (filter.strictTagsOnly !== true) {
+    if (dialect === 'postgres') visible.push(`${column}::jsonb = '[]'::jsonb`);
+    else if (dialect === 'sqlite') visible.push(`json_array_length(${column}) = 0`);
+    else visible.push(`JSON_LENGTH(CAST(${column} AS JSON)) = 0`);
+  }
+  if (filter.allowedTags && filter.allowedTags.length > 0) {
+    if (dialect === 'postgres') {
+      visible.push(
+        `jsonb_exists_any(${column}::jsonb, ARRAY(SELECT jsonb_array_elements_text(?::jsonb)))`,
+      );
+      bindings.push(JSON.stringify(filter.allowedTags));
+    } else if (dialect === 'sqlite') {
+      const marks = filter.allowedTags.map(() => '?').join(', ');
+      visible.push(`EXISTS (SELECT 1 FROM json_each(${column}) WHERE value IN (${marks}))`);
+      bindings.push(...filter.allowedTags);
+    } else {
+      visible.push(`JSON_OVERLAPS(CAST(${column} AS JSON), CAST(? AS JSON))`);
+      bindings.push(JSON.stringify(filter.allowedTags));
+    }
+  }
+  clauses.push(visible.length > 0 ? `(${visible.join(' OR ')})` : 'FALSE');
+  return clauses.join(' AND ');
 }
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -216,6 +281,69 @@ export class LucidMemoryStore implements MemoryStore {
 
   async upsertBank(input: UpsertMemoryBankInput): Promise<MemoryBank> {
     const now = new Date().toISOString();
+    if (isPostgresDb(this.#db)) {
+      const created: MemoryBank = {
+        id: input.id,
+        tenantId: input.tenantId ?? null,
+        slug: input.slug ?? slugify(input.name ?? input.id),
+        name: input.name ?? input.id,
+        kind: input.kind ?? 'custom',
+        mission: input.mission ?? null,
+        disposition: input.disposition ?? null,
+        metadata: input.metadata ? { ...input.metadata } : {},
+        createdAt: now,
+        updatedAt: now,
+      };
+      const insertBindings: unknown[] = [
+        created.id,
+        created.tenantId,
+        created.slug,
+        created.name,
+        created.kind,
+        created.mission,
+        created.disposition ? JSON.stringify(created.disposition) : null,
+        JSON.stringify(created.metadata),
+        created.createdAt,
+        created.updatedAt,
+      ];
+      const updateBindings: unknown[] = [];
+      const assignment = (column: string, provided: boolean, value: unknown): string => {
+        if (!provided) return `"${column}" = t."${column}"`;
+        updateBindings.push(value);
+        return `"${column}" = ?`;
+      };
+      const assignments = [
+        assignment('tenant_id', input.tenantId !== undefined, input.tenantId),
+        assignment('slug', input.slug != null, input.slug),
+        assignment('name', input.name != null, input.name),
+        assignment('kind', input.kind != null, input.kind),
+        assignment('mission', input.mission !== undefined, input.mission),
+        assignment(
+          'disposition',
+          input.disposition !== undefined,
+          input.disposition !== undefined
+            ? input.disposition
+              ? JSON.stringify(input.disposition)
+              : null
+            : null,
+        ),
+        assignment(
+          'metadata',
+          input.metadata !== undefined,
+          input.metadata !== undefined ? JSON.stringify(input.metadata) : null,
+        ),
+        assignment('updated_at', true, now),
+      ];
+      const rows = await this.#query(
+        `INSERT INTO ${this.#t.banks} AS t
+         ("id", "tenant_id", "slug", "name", "kind", "mission", "disposition", "metadata", "created_at", "updated_at")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT ("id") DO UPDATE SET ${assignments.join(', ')}
+         RETURNING *`,
+        [...insertBindings, ...updateBindings],
+      );
+      if (rows[0]) return rowToBank(rows[0]);
+    }
     const existingRows = await this.#query(
       `SELECT * FROM ${this.#t.banks} WHERE "id" = ? LIMIT 1`,
       [input.id],
@@ -705,7 +833,12 @@ export class LucidMemoryStore implements MemoryStore {
   }
 
   async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
-    const predicate = (alias: string): { sql: string; bindings: unknown[] } => {
+    const dialect = listSqlDialect(this.#db);
+    const normalizedQuery = filter.query?.trim().toLowerCase() ?? '';
+    const predicate = (
+      alias: string,
+      withFilters: boolean,
+    ): { sql: string; bindings: unknown[] } => {
       const bindings: unknown[] = [filter.bankId];
       const parts = [`${alias}"bank_id" = ?`, `${alias}"deleted_at" IS NULL`];
       if (filter.tenantId !== undefined) {
@@ -732,20 +865,31 @@ export class LucidMemoryStore implements MemoryStore {
         bindings.push(filter.sourceId);
       }
       if (!filter.includeSuperseded) parts.push(`${alias}"valid_until" IS NULL`);
+      if (withFilters && dialect !== 'unknown') {
+        if (normalizedQuery) {
+          const hay =
+            dialect === 'mysql'
+              ? `LOWER(CONCAT(${alias}"content", ' ', COALESCE(${alias}"context", '')))`
+              : `LOWER(${alias}"content" || ' ' || COALESCE(${alias}"context", ''))`;
+          parts.push(`${hay} LIKE ? ESCAPE '!'`);
+          bindings.push(containsPattern(normalizedQuery));
+        }
+        if (filter.scopeFilter !== undefined) {
+          const scope = scopeSql(filter.scopeFilter, alias, dialect, bindings);
+          if (scope) parts.push(scope);
+        }
+      }
       return { sql: parts.join(' AND '), bindings };
     };
-    const own = predicate('');
+    const own = predicate('', false);
 
-    const normalizedQuery = filter.query?.trim().toLowerCase() ?? '';
     const offset = Math.max(0, filter.offset ?? 0);
     const limit = Math.max(1, filter.limit ?? 50);
-    // Scope tags and the free-text query are matched in JS (portable JSON/case handling), so a
-    // page cannot be cut before them. Without either, the database can return just the page and
-    // the total in one statement instead of transferring every matching row.
-    const pushdown = filter.scopeFilter === undefined && normalizedQuery === '';
-    if (pushdown) {
-      const counted = predicate('c.');
-      const paged = predicate('u.');
+    // Scope tags and the free-text query are pushed into SQL on the known dialects so only the
+    // requested page crosses the wire. Unknown/fake clients keep the portable JS filter path.
+    if (dialect !== 'unknown') {
+      const counted = predicate('c.', true);
+      const paged = predicate('u.', true);
       const rows = await this.#query(
         `SELECT u.*, (SELECT COUNT(*) FROM ${this.#t.units} AS c WHERE ${counted.sql}) AS "__total" ` +
           `FROM ${this.#t.units} AS u WHERE ${paged.sql} ` +
@@ -755,8 +899,8 @@ export class LucidMemoryStore implements MemoryStore {
       let total = rows.length > 0 ? Number(rows[0]?.__total ?? 0) : 0;
       if (rows.length === 0 && offset > 0) {
         const [countRow] = await this.#query(
-          `SELECT COUNT(*) AS n FROM ${this.#t.units} WHERE ${own.sql}`,
-          own.bindings,
+          `SELECT COUNT(*) AS n FROM ${this.#t.units} AS c WHERE ${counted.sql}`,
+          counted.bindings,
         );
         total = Number(countRow?.n ?? 0);
       }

@@ -333,4 +333,137 @@ describeEachBackend('memory schema upgrades and batched writes', (backend) => {
       await handle.close();
     }
   }, 120_000);
+
+  it('pushes query and scope filters into SQL on every dialect', async () => {
+    const handle = await openBackend(backend, { tables: false });
+    try {
+      const store = new LucidMemoryStore(asRunner(handle.store));
+      const rows = [
+        unit('q-0', {
+          content: 'Alpha apple',
+          scopeTags: ['team:a'],
+          occurredAt: '2026-12-01T10:00:00.000Z',
+        }),
+        unit('q-1', {
+          content: 'beta',
+          context: 'Alpha context',
+          scopeTags: ['team:b'],
+          occurredAt: '2026-12-01T10:01:00.000Z',
+        }),
+        unit('q-2', {
+          content: 'gamma',
+          scopeTags: [],
+          occurredAt: '2026-12-01T10:02:00.000Z',
+        }),
+        unit('q-3', {
+          content: 'alpha 100% done',
+          scopeTags: ['team:a', 'team:b'],
+          occurredAt: '2026-12-01T10:03:00.000Z',
+        }),
+        unit('q-4', {
+          content: 'alpha under_score',
+          scopeTags: ['team:c'],
+          occurredAt: '2026-12-01T10:04:00.000Z',
+        }),
+        unit('q-5', {
+          content: 'alpha',
+          scopeTags: ['team:a'],
+          occurredAt: '2026-12-01T10:05:00.000Z',
+        }),
+      ];
+      await store.insertUnits(rows);
+
+      const ids = (items: Array<{ id: string }>) => items.map((item) => item.id);
+      expect(ids((await store.listUnits({ bankId: 'bank-a', query: 'alpha' })).items)).toEqual([
+        'q-5',
+        'q-4',
+        'q-3',
+        'q-1',
+        'q-0',
+      ]);
+      expect(ids((await store.listUnits({ bankId: 'bank-a', query: '100%' })).items)).toEqual([
+        'q-3',
+      ]);
+      expect(
+        ids((await store.listUnits({ bankId: 'bank-a', query: 'under_score' })).items),
+      ).toEqual(['q-4']);
+
+      const page = await store.listUnits({
+        bankId: 'bank-a',
+        query: 'alpha',
+        limit: 2,
+        offset: 1,
+      });
+      expect(ids(page.items)).toEqual(['q-4', 'q-3']);
+      expect(page.total).toBe(5);
+      const beyond = await store.listUnits({
+        bankId: 'bank-a',
+        query: 'alpha',
+        limit: 2,
+        offset: 20,
+      });
+      expect(beyond).toEqual({ items: [], total: 5 });
+
+      expect(
+        ids(
+          (
+            await store.listUnits({
+              bankId: 'bank-a',
+              scopeFilter: { allowedTags: ['team:a'] },
+            })
+          ).items,
+        ),
+      ).toEqual(['q-5', 'q-3', 'q-2', 'q-0']);
+      expect(
+        ids(
+          (
+            await store.listUnits({
+              bankId: 'bank-a',
+              scopeFilter: { allowedTags: ['team:a'], strictTagsOnly: true },
+            })
+          ).items,
+        ),
+      ).toEqual(['q-5', 'q-3', 'q-0']);
+      expect(
+        ids(
+          (
+            await store.listUnits({
+              bankId: 'bank-a',
+              scopeFilter: { deniedTags: ['team:b'] },
+            })
+          ).items,
+        ),
+      ).toEqual(['q-2']);
+      expect(
+        ids(
+          (
+            await store.listUnits({
+              bankId: 'bank-a',
+              scopeFilter: { allowedTags: ['team:a'], deniedTags: ['team:b'] },
+            })
+          ).items,
+        ),
+      ).toEqual(['q-5', 'q-2', 'q-0']);
+      expect(
+        ids(
+          (
+            await store.listUnits({
+              bankId: 'bank-a',
+              scopeFilter: { strictTagsOnly: true },
+            })
+          ).items,
+        ),
+      ).toEqual([]);
+      const scoped = await store.listUnits({
+        bankId: 'bank-a',
+        query: 'alpha',
+        scopeFilter: { allowedTags: ['team:a'], strictTagsOnly: true },
+        limit: 1,
+      });
+      expect(ids(scoped.items)).toEqual(['q-5']);
+      expect(scoped.total).toBe(3);
+    } finally {
+      await handle.close();
+    }
+  }, 120_000);
 });

@@ -218,11 +218,11 @@ describe('LucidMemoryStore batched writes (statement counts)', () => {
 
     traffic.statements = 0;
     await memory.remember({ bankId: 'bank-a', key: 'k-1', content: 'first' });
-    expect(traffic.statements).toBe(5);
+    expect(traffic.statements).toBe(4);
 
     traffic.statements = 0;
     await memory.remember({ bankId: 'bank-a', key: 'k-1', content: 'second' });
-    expect(traffic.statements).toBe(6);
+    expect(traffic.statements).toBe(5);
 
     await store.insertUnits(
       Array.from({ length: 64 }, (_, index) => unit(`r-${index}`, { embeddingModel: null })),
