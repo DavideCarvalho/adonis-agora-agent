@@ -1538,6 +1538,18 @@ export class PoppyConversations {
     this.#bus.on(`working:${conversation.id}`, onChange);
     this.#bus.on(`delta:${conversation.id}`, onDelta);
     signal.addEventListener('abort', notify, { once: true });
+    // A store that can push conversation changes (Redis pub/sub) wakes this stream directly; the
+    // poll timer is only a safety net for a missed notification then, instead of a command per tick.
+    let unwatch: (() => Promise<void>) | undefined;
+    if (this.options.store.watchConversation) {
+      try {
+        unwatch = await this.options.store.watchConversation(conversation.id, onChange);
+      } catch {
+        unwatch = undefined;
+      }
+    }
+    const pollMs = this.options.pollMs ?? 1000;
+    const fallbackPollMs = unwatch === undefined ? pollMs : Math.max(pollMs, 30_000);
     let working: boolean | null = null;
     try {
       while (!signal.aborted && !this.#closed) {
@@ -1545,16 +1557,15 @@ export class PoppyConversations {
         while (pending.length > 0) yield pending.shift() as PoppyStreamItem;
         if (dirty) {
           dirty = false;
+          // One poll reads the conversation record and the events after `afterSeq` together.
+          const poll = await this.options.store.pollEvents(conversation.id, afterSeq, PAGE_SIZE);
+          const current = poll.conversation;
           // `working` when the stream opens (before any event), and each time it changes (§8.6).
-          // Read only until the first value is known; after that the read below sees any change.
-          if (working === null) {
-            const current = await this.options.store.getConversation(conversation.id);
-            if (current) {
-              working = current.working;
-              yield { kind: 'working', working };
-            }
+          if (working === null && current) {
+            working = current.working;
+            yield { kind: 'working', working };
           }
-          const page = await this.options.store.listEvents(conversation.id, afterSeq, PAGE_SIZE);
+          const page = poll.events;
           while (pending.length > 0) yield pending.shift() as PoppyStreamItem;
           for (const entry of page) {
             afterSeq = entry.seq;
@@ -1564,15 +1575,14 @@ export class PoppyConversations {
             dirty = true;
             continue;
           }
-          const after = await this.options.store.getConversation(conversation.id);
-          if (after && working !== null && after.working !== working) {
-            working = after.working;
+          if (current && working !== null && current.working !== working) {
+            working = current.working;
             yield { kind: 'working', working };
           }
-          if (!after || after.closed) return;
-          if (after.working && !this.#pumps.has(after.id)) {
+          if (!current || current.closed) return;
+          if (current.working && !this.#pumps.has(current.id)) {
             // A turn nobody here is writing (a replica that died): take it up.
-            this.#kick(after.id);
+            this.#kick(current.id);
           }
         }
         await new Promise<void>((resolve) => {
@@ -1581,13 +1591,14 @@ export class PoppyConversations {
             // Another replica appends without telling this one: look again now and then.
             dirty = true;
             resolve();
-          }, this.options.pollMs ?? 1000);
+          }, fallbackPollMs);
           timer.unref?.();
           if (pending.length > 0 || dirty || signal.aborted) resolve();
         });
         wake = null;
       }
     } finally {
+      await unwatch?.();
       this.#bus.off(`event:${conversation.id}`, onChange);
       this.#bus.off(`working:${conversation.id}`, onChange);
       this.#bus.off(`delta:${conversation.id}`, onDelta);

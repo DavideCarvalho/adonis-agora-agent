@@ -20,6 +20,15 @@ export interface PoppyRedisClient {
   set(key: string, value: string, ...args: (string | number)[]): Promise<unknown>;
   del(...keys: string[]): Promise<unknown>;
   incr(key: string): Promise<number>;
+  /** Optional push side of {@link PoppyStore.watchConversation}: publish a conversation change. */
+  publish?(channel: string, message: string): Promise<unknown>;
+  /** Optional: a second connection in subscriber mode (ioredis has it). */
+  duplicate?(): PoppyRedisClient;
+  on?(event: 'message', listener: (channel: string, message: string) => void): unknown;
+  off?(event: 'message', listener: (channel: string, message: string) => void): unknown;
+  subscribe?(channel: string): Promise<unknown>;
+  unsubscribe?(channel: string): Promise<unknown>;
+  quit?(): Promise<unknown>;
 }
 
 export interface RedisPoppyStoreOptions {
@@ -52,15 +61,59 @@ export function redisPoppyStore(
     lease: (id: string) => `${p}lease:${id}`,
   };
 
-  const getConversation = async (id: string): Promise<PoppyConversationRecord | null> => {
-    const raw = await redis.get(k.conversation(id));
-    return raw === null ? null : upgradePoppyRecord(JSON.parse(raw) as PoppyConversationRecord);
-  };
+  const parseConversation = (raw: string | null): PoppyConversationRecord | null =>
+    raw === null ? null : upgradePoppyRecord(JSON.parse(raw) as PoppyConversationRecord);
+
+  const getConversation = async (id: string): Promise<PoppyConversationRecord | null> =>
+    parseConversation(await redis.get(k.conversation(id)));
 
   const lastSeq = async (id: string): Promise<number> =>
     Number.parseInt((await redis.get(k.seq(id))) ?? '0', 10) || 0;
 
-  return {
+  const eventChannel = `${p}events`;
+  const canWatch =
+    typeof redis.duplicate === 'function' &&
+    typeof redis.on === 'function' &&
+    typeof redis.subscribe === 'function';
+
+  let subscriber: PoppyRedisClient | null = null;
+  let connecting: Promise<PoppyRedisClient> | null = null;
+  const handlers = new Map<string, Set<() => void>>();
+  const onMessage = (incoming: string, message: string) => {
+    if (incoming !== eventChannel) return;
+    for (const handler of handlers.get(message) ?? []) handler();
+  };
+  const getSubscriber = (): Promise<PoppyRedisClient> => {
+    if (subscriber !== null) return Promise.resolve(subscriber);
+    if (connecting !== null) return connecting;
+    const next = redis.duplicate!();
+    next.on?.('message', onMessage);
+    const pending = Promise.resolve(next)
+      .then(async (connected) => {
+        await connected.subscribe?.(eventChannel);
+        subscriber = connected;
+        connecting = null;
+        return connected;
+      })
+      .catch((error) => {
+        connecting = null;
+        throw error;
+      });
+    connecting = pending;
+    return pending;
+  };
+  const notifyChange = (id: string) => {
+    if (typeof redis.publish !== 'function') return;
+    void Promise.resolve(redis.publish(eventChannel, id)).catch(() => {});
+  };
+  const releaseSubscriber = async (connected: PoppyRedisClient) => {
+    if (handlers.size > 0) return;
+    await connected.unsubscribe?.(eventChannel).catch(() => {});
+    await connected.quit?.().catch(() => {});
+    if (subscriber === connected) subscriber = null;
+  };
+
+  const store: PoppyStore = {
     async createConversation(record) {
       await redis.set(k.conversation(record.id), JSON.stringify(upgradePoppyRecord(record)));
     },
@@ -72,6 +125,7 @@ export function redisPoppyStore(
         k.conversation(id),
         JSON.stringify({ ...current, ...patch, updatedAt: Date.now() }),
       );
+      notifyChange(id);
     },
 
     async appendEvent(conversationId, body: PoppyEventBody, opts: { key?: string } = {}) {
@@ -103,18 +157,29 @@ export function redisPoppyStore(
       if (opts.key !== undefined) {
         await redis.set(k.eventKey(conversationId, opts.key), String(seq));
       }
+      notifyChange(conversationId);
       return { event: stored, created: true };
     },
 
     async listEvents(conversationId, afterSeq, limit) {
-      const last = await lastSeq(conversationId);
-      // Nothing after `afterSeq`: the pruned floor cannot add a seq past `last`, so skip its read.
-      if (afterSeq >= last) return [];
-      const pruned = (await getConversation(conversationId))?.prunedSeq ?? 0;
+      return (await this.pollEvents(conversationId, afterSeq, limit)).events;
+    },
+
+    async pollEvents(conversationId, afterSeq, limit) {
+      // One MGET reads the conversation record and its last position together: an idle poll is a
+      // single Redis command instead of a GET for each.
+      const [seqRaw, conversationRaw] = await redis.mget(
+        k.seq(conversationId),
+        k.conversation(conversationId),
+      );
+      const conversation = parseConversation(conversationRaw ?? null);
+      const last = Number.parseInt(seqRaw ?? '0', 10) || 0;
+      if (afterSeq >= last) return { conversation, events: [] };
+      const pruned = conversation?.prunedSeq ?? 0;
       const seqs: number[] = [];
       for (let seq = Math.max(afterSeq, pruned) + 1; seq <= last && seqs.length < limit; seq++)
         seqs.push(seq);
-      if (seqs.length === 0) return [];
+      if (seqs.length === 0) return { conversation, events: [] };
       const raws = await redis.mget(...seqs.map((seq) => k.event(conversationId, seq)));
       const out: StoredPoppyEvent[] = [];
       raws.forEach((raw, index) => {
@@ -123,7 +188,10 @@ export function redisPoppyStore(
         out.push({ seq: seqs[index] as number, event: JSON.parse(raw) as PoppyEvent });
       });
       const firstGap = raws.indexOf(null);
-      return firstGap === -1 ? out : out.filter((entry) => entry.seq < (seqs[firstGap] ?? 0));
+      return {
+        conversation,
+        events: firstGap === -1 ? out : out.filter((entry) => entry.seq < (seqs[firstGap] ?? 0)),
+      };
     },
 
     async findEventSeq(conversationId, eventId) {
@@ -155,6 +223,7 @@ export function redisPoppyStore(
         JSON.stringify({ ...conversation, prunedSeq: upTo }),
       );
       if (doomed.length > 0) await redis.del(...doomed);
+      notifyChange(conversationId);
     },
 
     async claimMessage(owner, messageId, receipt: PoppyMessageReceipt): Promise<PoppyMessageClaim> {
@@ -184,4 +253,26 @@ export function redisPoppyStore(
       if ((await redis.get(key)) === holder) await redis.del(key);
     },
   };
+
+  if (canWatch) {
+    store.watchConversation = async (conversationId, onChange) => {
+      const connected = await getSubscriber();
+      let set = handlers.get(conversationId);
+      if (set === undefined) {
+        set = new Set();
+        handlers.set(conversationId, set);
+      }
+      set.add(onChange);
+      let released = false;
+      return async () => {
+        if (released) return;
+        released = true;
+        const current = handlers.get(conversationId);
+        current?.delete(onChange);
+        if (current !== undefined && current.size === 0) handlers.delete(conversationId);
+        await releaseSubscriber(connected);
+      };
+    };
+  }
+  return store;
 }

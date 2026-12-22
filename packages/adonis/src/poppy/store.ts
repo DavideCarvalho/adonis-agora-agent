@@ -164,6 +164,13 @@ export type PoppyMessageClaim =
  * @experimental Implements Personal Agent Protocol 1.0 (https://personalagentprotocol.org/docs/1.0/spec).
  * The surface may still change between minor releases of this package while it settles.
  */
+export interface PoppyPollResult {
+  /** The conversation record at the same point in time as `events` (null when it does not exist). */
+  conversation: PoppyConversationRecord | null;
+  /** Events after `afterSeq`, in order, at most `limit`. */
+  events: StoredPoppyEvent[];
+}
+
 export interface PoppyStore {
   createConversation(record: PoppyConversationRecord): Promise<void>;
   getConversation(id: string): Promise<PoppyConversationRecord | null>;
@@ -180,6 +187,18 @@ export interface PoppyStore {
   ): Promise<{ event: StoredPoppyEvent; created: boolean }>;
   /** Events after `afterSeq`, in order, at most `limit`. */
   listEvents(conversationId: string, afterSeq: number, limit: number): Promise<StoredPoppyEvent[]>;
+  /**
+   * One poll for the stream loop: the conversation's current record plus the events after
+   * `afterSeq`. A remote store can answer both from one round trip; implementations without a
+   * combined read use the two calls above.
+   */
+  pollEvents(conversationId: string, afterSeq: number, limit: number): Promise<PoppyPollResult>;
+  /**
+   * Optional push notification for changes to one conversation (new events, working/closed
+   * changes, pruning). Resolves to an unsubscribe function; when present the stream waits on it
+   * instead of polling every `pollMs`.
+   */
+  watchConversation?(conversationId: string, onChange: () => void): Promise<() => Promise<void>>;
   /** The position of an event, `null` when the conversation has no such event (any more). */
   findEventSeq(conversationId: string, eventId: string): Promise<number | null>;
   /** Drop the events created before `before` (epoch ms), keeping at least the last one. */
@@ -303,6 +322,14 @@ export class InMemoryPoppyStore implements PoppyStore {
       .filter((entry) => entry.seq > afterSeq)
       .slice(0, limit)
       .map((entry) => structuredClone({ seq: entry.seq, event: entry.event }));
+  }
+
+  async pollEvents(conversationId: string, afterSeq: number, limit: number) {
+    const found = this.#conversations.get(conversationId);
+    return {
+      conversation: found ? structuredClone(found) : null,
+      events: await this.listEvents(conversationId, afterSeq, limit),
+    };
   }
 
   async findEventSeq(conversationId: string, eventId: string): Promise<number | null> {
@@ -676,6 +703,14 @@ export class LucidPoppyStore implements PoppyStore {
       seq: toInt(row.seq),
       event: JSON.parse(String(row.event)) as PoppyEvent,
     }));
+  }
+
+  async pollEvents(conversationId: string, afterSeq: number, limit: number) {
+    const [conversation, events] = await Promise.all([
+      this.getConversation(conversationId),
+      this.listEvents(conversationId, afterSeq, limit),
+    ]);
+    return { conversation, events };
   }
 
   async findEventSeq(conversationId: string, eventId: string): Promise<number | null> {

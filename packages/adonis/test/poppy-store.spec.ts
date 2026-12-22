@@ -201,6 +201,18 @@ describe.each(backends)('PoppyStore contract (%s)', (_name, make) => {
     expect(await store.findEventSeq('cnv_2', b.event.event.id)).toBeNull();
   });
 
+  it('polls the conversation and its events together', async () => {
+    const store = await make();
+    expect(await store.pollEvents('cnv_nope', 0, 10)).toEqual({ conversation: null, events: [] });
+    await store.createConversation(record('cnv_1'));
+    const first = await store.appendEvent('cnv_1', { type: 'user_requested', reason: 'x' });
+    await store.updateConversation('cnv_1', { working: true });
+    const poll = await store.pollEvents('cnv_1', 0, 10);
+    expect(poll.conversation).toMatchObject({ id: 'cnv_1', working: true });
+    expect(poll.events.map((entry) => entry.seq)).toEqual([first.event.seq]);
+    expect(await store.pollEvents('cnv_1', first.event.seq, 10)).toMatchObject({ events: [] });
+  });
+
   it('concurrent appends get distinct positions', async () => {
     const store = await make();
     await store.createConversation(record('cnv_1'));
@@ -314,7 +326,7 @@ describe('LucidPoppyStore schema', () => {
 });
 
 describe('redisPoppyStore caught-up reads', () => {
-  it('answers listEvents with no events after afterSeq without reading the conversation', async () => {
+  it('answers a caught-up poll in one MGET, without a GET per key', async () => {
     const calls: Record<string, number> = {};
     const base = fakeRedis();
     const counting: PoppyRedisClient = {
@@ -322,6 +334,10 @@ describe('redisPoppyStore caught-up reads', () => {
       get: async (key) => {
         calls.get = (calls.get ?? 0) + 1;
         return base.get(key);
+      },
+      mget: async (...keys) => {
+        calls.mget = (calls.mget ?? 0) + 1;
+        return base.mget(...keys);
       },
     };
     const store = redisPoppyStore(counting);
@@ -331,7 +347,44 @@ describe('redisPoppyStore caught-up reads', () => {
       reason: 'x',
     });
     calls.get = 0;
+    calls.mget = 0;
     expect(await store.listEvents('cnv_1', appended.event.seq, 10)).toEqual([]);
-    expect(calls.get).toBe(1);
+    expect(calls.mget).toBe(1);
+    expect(calls.get ?? 0).toBe(0);
+    const poll = await store.pollEvents('cnv_1', appended.event.seq, 10);
+    expect(poll.events).toEqual([]);
+    expect(poll.conversation?.id).toBe('cnv_1');
+  });
+});
+
+describe('redisPoppyStore watchConversation', () => {
+  it('wakes watchers on appended events and stops after unsubscribe', async () => {
+    const base = fakeRedis();
+    const listeners: Array<(channel: string, message: string) => void> = [];
+    const makeClient = (): PoppyRedisClient => ({
+      ...base,
+      publish: async (channel, message) => {
+        for (const listener of listeners) listener(channel, message);
+        return listeners.length;
+      },
+      duplicate: () => makeClient(),
+      on: (event, listener) => {
+        if (event === 'message') listeners.push(listener);
+      },
+      subscribe: async () => 1,
+      unsubscribe: async () => 1,
+      quit: async () => 'OK',
+    });
+    const store = redisPoppyStore(makeClient());
+    expect(store.watchConversation).toBeTypeOf('function');
+    let changes = 0;
+    const unwatch = await store.watchConversation?.('cnv_1', () => {
+      changes += 1;
+    });
+    await store.appendEvent('cnv_1', { type: 'user_requested', reason: 'x' });
+    expect(changes).toBe(1);
+    await unwatch?.();
+    await store.appendEvent('cnv_1', { type: 'user_requested', reason: 'y' });
+    expect(changes).toBe(1);
   });
 });
