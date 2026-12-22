@@ -283,8 +283,9 @@ export const memorySources = {
           'agora:media:delete': ({ id }: { id?: unknown }) => {
             if (typeof id !== 'string') return;
             void apply(id, async () => {
-              // `memoryFiles.media()` gives the file the id of its media row.
-              const files = (await memory.store.listFiles?.({ ids: [id] })) ?? [];
+              // `memoryFiles.media()` calls a file by the id of its media row. The filter is for a
+              // store of the app's that does not know `refs`.
+              const files = (await memory.store.listFiles?.({ refs: [id] })) ?? [];
               return files
                 .filter((file) => file.ref === id)
                 .map((file) => ({

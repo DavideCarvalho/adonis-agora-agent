@@ -690,6 +690,8 @@ export interface MemoryStore {
   listFiles?(filter: {
     bankId?: string;
     ids?: readonly string[];
+    /** What the file store calls them. */
+    refs?: readonly string[];
     tag?: string;
   }): Promise<import('./files.js').MemoryFile[]>;
   deleteFile?(bankId: string, id: string): Promise<void>;

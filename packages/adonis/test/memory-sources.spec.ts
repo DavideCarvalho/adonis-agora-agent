@@ -8,6 +8,7 @@ import {
   InMemoryMemoryStore,
   LucidMemoryStore,
   type MemoryCmsEvent,
+  type MemoryFileStore,
   MemoryService,
   type MemoryServiceDeps,
   type MemorySource,
@@ -110,28 +111,32 @@ describe('memory sources', () => {
     expect(() => createMemoryService({ sources: [memorySources.media()] })).toThrow(/sources/);
   });
 
-  it('media: a file deleted from the library takes its facts, in its own bank only', async () => {
-    const files = memoryFiles.memory() as Exclude<
-      ReturnType<typeof memoryFiles.memory>,
-      (...args: never[]) => unknown
-    >;
-    // As memoryFiles.media() does: the ref is the id.
-    const memory = engine({ files: { ...files, put: async (file) => file.id } });
-    const started = await follow(memory, memorySources.media());
-    const file = {
-      name: 'a.txt',
-      contentType: 'text/plain',
-      bytes: new TextEncoder().encode('The launch is in May'),
-    };
-    await memory.retainFile({ bankId: 'one', id: 'm1', ...file });
-    await memory.retainFile({ bankId: 'two', id: 'm2', ...file });
-    publish('agora:media:delete', { id: 'm1', ownerType: 'x', ownerId: 'y' });
-    publish('agora:media:delete', { id: 'unrelated' });
-    publish('agora:media:delete', null);
-    await started.stop();
-    expect(await facts(memory, 'one')).toEqual([]);
-    expect(await facts(memory, 'two')).toEqual(['The launch is in May']);
-  });
+  it.each(['in-memory', 'lucid'])(
+    'media: a file deleted from the library takes its facts, in its own bank only (%s)',
+    async (kind) => {
+      const db = kind === 'lucid' ? await makeMemoryDb() : null;
+      const store = db ? new LucidMemoryStore(db as never) : new InMemoryMemoryStore();
+      const memory = engine({ store, files: memoryFiles.memory() as MemoryFileStore });
+      const started = await follow(memory, memorySources.media());
+      const file = {
+        id: 'same',
+        name: 'a.txt',
+        contentType: 'text/plain',
+        bytes: new TextEncoder().encode('The launch is in May'),
+      };
+      await memory.retainFile({ bankId: 'one', ...file });
+      await memory.retainFile({ bankId: 'two', ...file });
+      const [kept] = await store.listFiles({ bankId: 'one' });
+      publish('agora:media:delete', { id: kept!.ref, ownerType: 'x', ownerId: 'y' });
+      publish('agora:media:delete', { id: 'same' });
+      publish('agora:media:delete', null);
+      await started.stop();
+      expect(await facts(memory, 'one')).toEqual([]);
+      expect(await facts(memory, 'two')).toEqual(['The launch is in May']);
+      expect((await store.listFiles({})).map((row) => row.bankId)).toEqual(['two']);
+      await db?.manager.closeAll();
+    },
+  );
 
   it('cms: remembers what is published, forgets drafts and deletions, per tenant', async () => {
     const memory = engine();
