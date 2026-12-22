@@ -52,7 +52,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | `bankId` | The bank. An empty id means no memory. |
 | `tenantId?` | Defaults to the actor's `tenantRef`, else `null`. |
 | `scopeTags?` | Tags put on what the turn retains. |
-| `scopeFilter?` | What the turn may recall. Defaults to `{ allowedTags: scopeTags }`, or no filter without `scopeTags`. |
+| `scopeFilter?` | What the turn may recall. Defaults to `{ allowedTags: scopeTags }`, or untagged units only without `scopeTags`. |
 | `bank?` | `name`, `slug`, `kind`, `mission`, `disposition`, `metadata`, saved with the bank on each automatic retain. |
 
 ### Tools
@@ -89,7 +89,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | `listEntities(bankId, tenantId?)` | | `MemoryEntity[]` |
 | `listMentalModels(bankId, tenantId?)` | | `MemoryMentalModel[]` |
 
-`scopeFilter` is `{ allowedTags?, deniedTags?, strictTagsOnly? }`. See [Isolation](/docs/agent/memory/isolation#scope-tags). `formatRecallBlock(result)` turns a recall into the block that goes in the prompt.
+`scopeFilter` is `{ allowedTags?, deniedTags?, strictTagsOnly? }`. Without one, `recall` and `reflect` hide tagged units, and `'all'` shows them; `listUnits` shows everything. See [Isolation](/docs/agent/memory/isolation#scope-tags). `formatRecallBlock(result)` turns a recall into the block that goes in the prompt.
 
 ### Banks and mental models
 

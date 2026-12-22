@@ -113,6 +113,16 @@ describe('agent loop with structured memory', () => {
     expect(system).not.toContain('segredo');
   });
 
+  it('a resolveBank with no tags and no filter does not recall tagged units', async () => {
+    const { service } = await seeded();
+    const { model } = await turn(
+      service,
+      { resolveBank: () => ({ bankId: 'g1' }), autoRetain: 'manual' },
+      'quantos capítulos a tese terá?',
+    );
+    expect(model.systems[0]).not.toContain('capítulos');
+  });
+
   it('retains the turn under the write tags (document = the thread)', async () => {
     const { store, service } = await seeded();
     const { threadId } = await turn(service, scoped, 'lembra que a banca é em março');

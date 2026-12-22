@@ -213,7 +213,8 @@ export function createGovernanceMemoryHandlers(service: MemoryService | undefine
         ...(kinds && kinds.length > 0 ? { kinds } : {}),
         includeSuperseded: parseBool(body.includeSuperseded),
         ...(body.limit !== undefined ? { limit: parseLimit(body.limit, 14, 50) } : {}),
-        ...(allowedTags ? { scopeFilter: { allowedTags } } : {}),
+        // The console reads the whole bank unless the request narrows it to some tags.
+        scopeFilter: allowedTags ? { allowedTags } : 'all',
       });
       return { status: 200, body: result };
     },
