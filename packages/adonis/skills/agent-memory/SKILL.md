@@ -136,7 +136,8 @@ Source: `packages/adonis/docs/memory/isolation.mdx`.
 ### HIGH — writing without the tenant the agent reads with
 
 Turns recall with `resolveBank`'s `tenantId`, else `actor.tenantRef`, else `null`. A write without
-`tenantId` stores the unit under no tenant and clears the bank's tenant, so the agent finds nothing.
+`tenantId` stores the unit under no tenant, so an agent with a tenant does not find it, and clears the bank's
+tenant until the next write that passes one.
 
 Source: `packages/adonis/src/memory/memory-service.ts`.
 

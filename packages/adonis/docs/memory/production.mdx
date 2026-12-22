@@ -90,16 +90,16 @@ export function myVectorIndex(client: VectorClient): MemoryVectorIndex {
     name: 'my-index',
     upsert: (records) =>
       client.put(
-        records.map(({ unitId, vector, bankId, model, scopeTags }) => ({
+        records.map(({ unitId, vector, bankId, tenantId, kind, model, scopeTags }) => ({
           id: unitId,
           vector,
-          filter: { bankId, model, scopeTags: [...scopeTags] },
+          filter: { bankId, tenantId, kind, model, scopeTags: [...scopeTags] },
         }))
       ),
     remove: (bankId, ids) => client.drop({ bankId, ids }),
     removeBank: (bankId) => client.drop({ bankId }),
-    async search({ vector, topK, bankId, model, scopeFilter }) {
-      const filter = { bankId, model, allowedTags: scopeFilter?.allowedTags }
+    async search({ vector, topK, ...filter }) {
+      // filter: bankId, tenantId, kinds, model, scopeFilter, includeSuperseded
       const rows = await client.nearest(vector, topK, filter)
       return rows.map((row) => ({ unitId: row.id, score: row.score }))
     },
@@ -107,7 +107,7 @@ export function myVectorIndex(client: VectorClient): MemoryVectorIndex {
 }
 ```
 
-Filter by bank, model and tags inside your index. Otherwise the nearest results may all be ones the reader cannot see. Add the optional `retag` and `renameBank` if you use those methods.
+Your `nearest` should apply as much of `filter` as it can: bank, model, tenant (`undefined` is any, `null` is none), kinds, and [tags](/docs/agent/memory/isolation#scope-tags). Otherwise the nearest results may all be ones the reader cannot see. Add the optional `retag` and `renameBank` if you use those methods.
 
 ## Embeddings
 
@@ -147,7 +147,7 @@ export async function reembedAll(memory: MemoryService) {
 }
 ```
 
-Deploy the new setting, then run it once. It takes one bank with `bankId`, works in batches, and continues where it stopped if you run it again. Changing `dimensions` counts as another model. Only units are embedded again: a mental model keeps its old vector until consolidation rewrites it.
+Deploy the new setting, then run it once. It takes one bank with `bankId`, works in batches, and continues where it stopped if you run it again. Changing `dimensions` counts as another model. Only units are embedded again. Mental models do not record their model: each keeps its old vector until consolidation rewrites it, and that vector is still compared when it has the same number of dimensions.
 
 ## Background jobs
 

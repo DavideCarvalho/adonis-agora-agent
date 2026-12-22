@@ -21,7 +21,7 @@ If two people must not see each other's facts, give them different banks. Tags a
 ## Tenants
 
 - `tenantId: 'acme'` sees only Acme's rows. `null` sees only rows without a tenant. **Leaving it out sees all of them.**
-- Pass it on writes too. A `remember` or `retain` without `tenantId` stores the unit without a tenant **and clears the bank's tenant**, after which the tenant's own calls stop finding the bank.
+- Pass it on writes too. A `remember` or `retain` without `tenantId` stores a unit the tenant's own calls cannot see. It also **clears the bank's tenant** until the next write that passes one, and meanwhile `consolidate` and `getBank` with the tenant do not find the bank.
 - Agent turns and memory tools always pass one: `resolveBank`'s `tenantId`, else the actor's `tenantRef`, else `null`.
 
 ## Scope tags

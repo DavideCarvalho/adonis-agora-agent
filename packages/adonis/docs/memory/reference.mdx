@@ -43,7 +43,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | `autoRetain` | the engine's | See [when a conversation is retained](/docs/agent/memory/production#when-a-conversation-is-retained). |
 | `debounceMs` | the engine's | |
 | `beforeRetain(input)` | — | Gets `{ content, actor, threadId, agentName?, pageContext?, scope }`. Returns the text to retain, or `null` to skip. |
-| `tools` | `true` | `false`, or `{ roles?, ability? }` for the two memory tools. |
+| `tools` | `true` | `false`, or `{ roles?, ability? }` for the two memory tools, which the whole app [shares](#tools). |
 
 `resolveBank` returns:
 
@@ -59,7 +59,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 
 `memory__recall` takes `{ query, budget?, kinds?, limit? }`, with `limit` up to 30. `memory__reflect` takes `{ query, budget? }`. Both are `read` tools. The bank, tenant and tags come from `resolveBank`, so the model cannot choose them.
 
-- They are registered once for the app when any agent uses `structuredMemory`. An agent with a `tools` allow-list must include their names.
+- They are registered once for the app, unless every agent with `structuredMemory` sets `tools: false`. If one agent leaves them on, `tools: false` on another does not hide them there: use its `tools` allow-list. An agent with a `tools` allow-list must include their names.
 - An agent without `structuredMemory` and without an allow-list is offered them too, and gets an error result when it calls them.
 - `tools: { roles, ability }` applies to the shared tools: the first agent that sets it decides for all. With an ability-based authorizer such as [authz](/docs/agent/governance/authz-bouncer), set `ability`, or the calls are denied.
 
