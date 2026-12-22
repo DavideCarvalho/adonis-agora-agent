@@ -36,6 +36,13 @@ skills:
     summary: "Personas & PromptBuilders, named agents, delegatesTo ask_<target> synthesis
       and authorization, HITL approve/reject, per-agent actorResolver override limits."
 
+  - name: agent-memory
+    type: core
+    package: "@adonis-agora/agent"
+    path: packages/adonis/skills/agent-memory/SKILL.md
+    summary: "memoryEngine + structuredMemory.resolveBank, MemoryService remember/retain/recall,
+      scopeFilter and tenant pitfalls, bank-wide mental models, erasure, reembed."
+
   - name: agent-testing
     type: core
     package: "@adonis-agora/agent"

@@ -1,0 +1,348 @@
+---
+title: Structured memory
+description: Long-term memory for the agent — facts, experiences and beliefs in isolated banks, recalled before a turn and extracted after it. When to use it, a quickstart, and the concepts.
+icon: Brain
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+import { Steps, Step } from 'fumadocs-ui/components/steps';
+import { Cards, Card } from 'fumadocs-ui/components/card';
+
+Structured memory (`@adonis-agora/agent/memory`) keeps what the agent learns across conversations: small, dated facts in your own database, linked to the people and things they mention. Before a turn, the relevant ones go into the prompt. After it, new ones are extracted from the conversation.
+
+It is modeled on [Hindsight](https://github.com/hindsightai/hindsight) (MIT) — the banks, the kinds of memory, `retain` / `recall` / `reflect` and the four-way search are its ideas. This is an independent TypeScript implementation that runs inside your app, not a client for a Hindsight server. See [how it differs](#compared-with-hindsight).
+
+## When to use it
+
+| You want the agent to… | Use |
+| --- | --- |
+| answer from documents someone wrote (manuals, policies, articles) and cite them | [RAG](/docs/agent/retrieval/rag) |
+| carry a short list of preferences per person, written by the model with its built-in `remember` tool | the keyed memory: [`memory: { provider }`](/docs/agent/config-reference#skills--memory) |
+| know what happened and what was decided over months, who was involved, and what changed since | structured memory |
+
+The three can run together. The differences that matter:
+
+- **RAG** searches chunks of a source you can correct. A memory is a conclusion with a date, and a newer one can replace it.
+- **The keyed memory** (`MemoryProvider`) is an interface: you store the records, one line each, and the library puts them in the prompt. Structured memory brings its own tables, search, extraction and background jobs.
+
+If a dozen facts per user is all you need, the keyed memory is simpler and makes no extra model calls.
+
+## Quickstart
+
+This gives every person a private memory. You need PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension and an `OPENAI_API_KEY`. For other databases and embedders, see [Production](/docs/agent/memory/production).
+
+<Steps>
+<Step>
+
+### Configure the engine and an agent
+
+`memoryEngine` turns the engine on. `structuredMemory` on an agent says which bank a turn uses.
+
+```ts title="config/agent.ts"
+import { AuthActorResolver, defineConfig, stores } from '@adonis-agora/agent'
+import { aiSdkModel } from '@adonis-agora/agent/ai-sdk'
+import { structuredMemory } from '@adonis-agora/agent/memory'
+import { openai } from '@ai-sdk/openai'
+
+export default defineConfig({
+  model: () => aiSdkModel(openai('gpt-4o-mini')),
+  store: 'lucid',
+  stores: { lucid: stores.lucid() },
+  actorResolver: new AuthActorResolver(),
+
+  memoryEngine: structuredMemory({
+    store: 'lucid',
+    embeddings: 'openai',
+  }),
+
+  defaultAgent: {
+    systemPrompt: 'You are a helpful assistant.',
+    structuredMemory: {
+      resolveBank: ({ actor }) => ({
+        bankId: `user:${actor.id}`,
+        tenantId: actor.tenantRef ?? null,
+        bank: { kind: 'user', mission: 'Preferences, plans and decisions of one person.' },
+      }),
+    },
+  },
+})
+```
+
+The tables are created when the app boots. There is no migration to run.
+
+</Step>
+<Step>
+
+### Write and read a fact
+
+`MemoryService` comes from the container:
+
+```ts title="app/services/user_memory.ts"
+import { MemoryService } from '@adonis-agora/agent/memory'
+import { inject } from '@adonisjs/core'
+
+@inject()
+export default class UserMemory {
+  constructor(protected memory: MemoryService) {}
+
+  async save(user: { id: string; tenantId: string | null }) {
+    await this.memory.remember({
+      bankId: `user:${user.id}`,
+      tenantId: user.tenantId,
+      key: 'diet',
+      content: 'Ada is vegetarian',
+    })
+  }
+
+  async ask(user: { id: string; tenantId: string | null }, query: string) {
+    const { hits } = await this.memory.recall({
+      bankId: `user:${user.id}`,
+      tenantId: user.tenantId,
+      query,
+    })
+    return hits.map((hit) => hit.content) // ['Ada is vegetarian']
+  }
+}
+```
+
+<Callout type="warn" title="Use the tenant the agent uses">
+An agent turn recalls with the `tenantId` from `resolveBank`, else the actor's `tenantRef`, else `null`. A fact saved under another tenant is not found. The snippets above use the same value on both sides.
+</Callout>
+
+</Step>
+<Step>
+
+### Chat
+
+Send a message as that person ("suggest a dinner"). The turn now does three things on its own:
+
+1. **Recalls** up to 8 memories for the message and adds them to the system prompt in a `<structured_memory>` block.
+2. Offers the model two read tools, `memory__recall` and `memory__reflect`, to look further.
+3. **Retains** the conversation, 30 seconds after the last turn, extracting new facts in the background.
+
+If recall or retain fails, the turn goes on without it and a warning is logged.
+
+</Step>
+</Steps>
+
+## Concepts
+
+### Banks
+
+A bank is one isolated memory: a person, a project, a team. Every call names a `bankId`, and nothing is searched across banks. A bank is created on first write, or up front with `ensureBank`:
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function createProjectBank(memory: MemoryService, projectId: string) {
+  await memory.ensureBank({
+    id: `project:${projectId}`,
+    name: 'Website relaunch',
+    kind: 'project',
+    mission: 'Decisions, deadlines and owners. Ignore small talk.',
+    disposition: { skepticism: 4, literalism: 4 },
+  })
+}
+```
+
+- `mission` goes into the extraction, consolidation and reflection prompts. It is the main way to steer what is worth keeping.
+- `disposition` (`skepticism`, `literalism`, `empathy`, 1 to 5) only shapes `reflect`.
+- Bank ids are unique in the whole database, not per tenant. Put the tenant in the id if two tenants could pick the same one.
+
+### Kinds of memory
+
+| Kind | What it holds | Example | Written by |
+| --- | --- | --- | --- |
+| `world` | facts, preferences, constraints, decisions | "The launch is on May 4" | `retain`, `remember` |
+| `experience` | things that happened or were done | "Ada and Bo met the supplier on Monday" | `retain`, `remember` |
+| `observation` | patterns and cautious inferences | "Bo usually answers late on Fridays" | `retain`, `remember` |
+| `mental_model` | a summary synthesized from many of the above | "Launch plan: …" | `consolidate`, `upsertMentalModel` |
+
+The first three are **units**: one or two sentences with a date, a source, a confidence and optional tags. Mental models live beside them, one per `key`, with the ids of the units they came from.
+
+### Entities and links
+
+`retain` also extracts the people, projects, organizations and concepts a fact mentions, and links the facts of the same text that share one, or that cause, follow or support each other. A question that names Bo finds every fact that mentions Bo, then the facts linked to those, even when they never say "Bo". An entity is matched by its name or one of its aliases, ignoring case and accents. `remember` creates no entities or links.
+
+### Superseded facts and history
+
+A fact that stops being true is not deleted. It gets a `validUntil` and a `supersededBy`, and leaves recall. Three things supersede a unit:
+
+- `remember` with the same `key` and the same `scopeTags`;
+- `consolidate`, when units share a `key`: the most recent one stays;
+- `consolidate`, when the model reports that a newer unit contradicts an older one.
+
+To read the history of a key:
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function historyOf(memory: MemoryService, bankId: string, key: string) {
+  const { items } = await memory.listUnits({ bankId, key, includeSuperseded: true })
+  return items.map(({ content, validFrom, validUntil }) => ({ content, validFrom, validUntil }))
+}
+```
+
+`recall` takes `includeSuperseded: true` too.
+
+<Callout type="warn" title="Consolidation ignores tags when it compares keys">
+`remember` treats the same `key` under different `scopeTags` as two facts. `consolidate` does not: it keeps only the most recent one in the bank. In a bank shared through tags, put the scope in the key (`diet:user:42`).
+</Callout>
+
+## Writing: `remember` or `retain`
+
+| | `remember` | `retain` |
+| --- | --- | --- |
+| Input | one fact, already written | any text: a conversation, meeting notes |
+| Model call | none (only the embedding) | one to extract; background runs add one to consolidate |
+| Identity | `key` + `scopeTags`: a new value supersedes the old | `documentId`: a new version **replaces** the document's units |
+| Runs | inline | in the background when a [dispatcher](/docs/agent/memory/production#background-jobs) is configured (the default) |
+| Use it for | what someone states explicitly, imports, structured data | what has to be found inside text |
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function retainMeeting(
+  memory: MemoryService,
+  meeting: { id: string; projectId: string; transcript: string; heldAt: Date }
+) {
+  return memory.retain({
+    bankId: `project:${meeting.projectId}`,
+    documentId: `meeting:${meeting.id}`,
+    source: { type: 'meeting', id: meeting.id, label: 'Weekly meeting' },
+    occurredAt: meeting.heldAt,
+    content: meeting.transcript,
+  })
+}
+```
+
+- With a dispatcher, `retain` returns `{ queued: true, runId }` before anything is extracted. Pass `async: false` to wait for the units.
+- Always set `source` for text that is not typed by hand. It defaults to `manual`, and [forgotten facts](/docs/agent/memory/forgetting#forgotten-facts-stay-forgotten) of a manual source can come back.
+- `idempotencyKey` skips a retain that already ran with that key, before the model call.
+- One call extracts at most `maxExtractFacts` facts (25). Split long documents, each part with its own `documentId`.
+- If a new version of a document yields no facts, the units of the previous version stay. Use `forget({ documentId })` to drop them.
+- If the model does not answer with valid JSON, each line of the text of 8 characters or more is stored as a `world` fact with confidence `0.75`.
+
+### Letting the model write a fact
+
+The two memory tools only read. To let the agent save something on request, give it a tool:
+
+```ts title="app/agent_tools/save_memory.ts"
+import { ReadTool, type AiToolCtx } from '@adonis-agora/agent'
+import { MemoryService } from '@adonis-agora/agent/memory'
+import { inject } from '@adonisjs/core'
+import { z } from 'zod'
+
+const input = z.object({
+  key: z.string().describe('Stable subject of the fact, such as "diet"'),
+  content: z.string().describe('The fact, in one self-contained sentence'),
+})
+type Input = z.infer<typeof input>
+
+@inject()
+export default class SaveMemory extends ReadTool<Input, { saved: boolean }> {
+  static tool = {
+    name: 'saveMemory',
+    description: 'Save a fact the user asked you to remember.',
+    input,
+  }
+
+  constructor(protected memory: MemoryService) {
+    super()
+  }
+
+  async execute({ key, content }: Input, { actor }: AiToolCtx) {
+    const { unchanged } = await this.memory.remember({
+      bankId: `user:${actor.id}`,
+      tenantId: actor.tenantRef ?? null,
+      key,
+      content,
+      actorRef: actor.id,
+    })
+    return { saved: !unchanged }
+  }
+}
+```
+
+It is a `ReadTool` so that it runs without an approval. Make it an `ActionTool` if a person should confirm each fact.
+
+## Asking for an answer: `reflect`
+
+`recall` returns memories. `reflect` recalls and then makes one model call to answer from them, citing each as `[1]`, `[2]`:
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function projectStatus(memory: MemoryService, projectId: string) {
+  const { answer, citations } = await memory.reflect({
+    bankId: `project:${projectId}`,
+    query: 'What is at risk for the launch?',
+  })
+  return { answer, sources: citations.map((citation) => citation.content) }
+}
+```
+
+When nothing is found, it says so without calling the model.
+
+## Tidying up: `consolidate`
+
+Consolidation supersedes contradicted facts, writes a short summary for each main entity, and creates or refreshes mental models. It runs after a background `retain` that created units. An inline one (`async: false`, or no dispatcher) needs `consolidate: true`. You can also call `memory.consolidate({ bankId })` yourself, for example nightly after a bulk load.
+
+One run looks at the 120 most recent units and sends the model at most 80 of them, with 40 entities. To write a mental model by hand and keep consolidation from changing it, save it with `autoRefresh: false`:
+
+```ts
+import { randomUUID } from 'node:crypto'
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function pinLaunchPlan(memory: MemoryService, projectId: string) {
+  await memory.upsertMentalModel({
+    id: randomUUID(),
+    bankId: `project:${projectId}`,
+    tenantId: null,
+    key: 'launch-plan',
+    title: 'Launch plan',
+    content: 'Beta in April, public launch on May 4. Bo owns the supplier contract.',
+    confidence: 1,
+    sourceUnitIds: [],
+    embedding: null,
+    autoRefresh: false,
+    lastRefreshedAt: new Date().toISOString(),
+  })
+}
+```
+
+<Callout type="warn" title="Mental models and entities belong to the whole bank">
+They carry no tags, even when they were built from tagged units. Read [Isolation](/docs/agent/memory/isolation#what-tags-do-not-cover) before you share a bank between people who should not see each other's facts.
+</Callout>
+
+## Compared with Hindsight
+
+Checked against [Hindsight's documentation](https://hindsight.ai/oss) in December 2026.
+
+**The same ideas:** banks with a mission and a disposition; world facts, experiences, observations and mental models; semantic, keyword, graph and temporal search fused with reciprocal rank fusion (`k = 60`) and cut to a token budget; retaining the same document id replaces its memories; tags that can include or exclude untagged memories; and `reembed` after a model change.
+
+**What works differently here:**
+
+| | Hindsight | This library |
+| --- | --- | --- |
+| Runs as | a server with SDKs in several languages | a service inside your AdonisJS app |
+| Observations | built and revised by consolidation, each with its evidence | extracted by `retain` like any other fact; consolidation does not create them |
+| Mental models | answers to questions you define, scoped by tags, with previous versions kept | created by consolidation or by you; bank-wide, only the current version |
+| Contradictions | the observation is rewritten to tell the change; raw facts stay | the older unit is superseded and leaves recall |
+| Deleting a source | also deletes the observations derived from it | mental models and entities stay until you remove them |
+| `reflect` | an agentic loop with its own search tools | one recall and one model call |
+| Entity matching | fuzzy names plus co-occurrence | exact name or alias |
+| Reranking | a local cross-encoder by default | none, unless you pass a `reranker` |
+| Default recall budget | 4096 tokens | 1200 tokens |
+
+**What does not exist here:** directives, returning the source text (chunks) with a recall, pages and knowledge banks, webhooks, and decision models.
+
+## Next
+
+<Cards>
+  <Card title="Recall" href="/docs/agent/memory/recall" description="The four searches, how they are combined, and what changes without embeddings." />
+  <Card title="Isolation" href="/docs/agent/memory/isolation" description="Banks, tenants and scope tags — and the mistakes to avoid." />
+  <Card title="Production" href="/docs/agent/memory/production" description="Tables, pgvector, embeddings, background jobs, cost and bulk loads." />
+  <Card title="Forgetting & privacy" href="/docs/agent/memory/forgetting" description="Delete one fact, a document, or everything about a person." />
+  <Card title="Reference" href="/docs/agent/memory/reference" description="Every option and method." />
+</Cards>

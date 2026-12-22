@@ -1,0 +1,148 @@
+---
+title: Isolation
+description: Keep memories apart with banks, tenants and scope tags. How the tag filter decides, why a tagged memory can seem to disappear, and what tags do not protect.
+icon: ShieldCheck
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+There are three boundaries. Use the strongest one that fits.
+
+| Boundary | Separates | How strong |
+| --- | --- | --- |
+| `bankId` | people, projects, teams | nothing is ever searched, linked or summarized across banks |
+| `tenantId` | organizations | a filter on every unit, entity and mental model, applied only when you pass it |
+| `scopeTags` | audiences inside one bank | a filter on units, applied only when you pass a `scopeFilter` |
+
+<Callout type="info" title="Prefer a bank per audience">
+If two people must not see each other's facts, give them different banks. Tags are for a shared bank where part of the content has a smaller audience, and they have [limits](#what-tags-do-not-cover).
+</Callout>
+
+## Tenants
+
+- `tenantId: 'acme'` sees only Acme's rows. `null` sees only rows without a tenant. **Leaving it out sees all of them.**
+- Pass it on writes too. A `remember` or `retain` without `tenantId` stores a unit the tenant's own calls cannot see. It also **clears the bank's tenant** until the next write that passes one, and meanwhile `consolidate` and `getBank` with the tenant do not find the bank.
+- Agent turns and memory tools always pass one: `resolveBank`'s `tenantId`, else the actor's `tenantRef`, else `null`.
+
+## Scope tags
+
+Tag a unit when you write it, and pass the tags the reader may see:
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function tagsExample(memory: MemoryService) {
+  const bankId = 'team:design'
+
+  await memory.remember({ bankId, key: 'office', content: 'The office opens at nine' })
+  await memory.remember({
+    bankId,
+    key: 'salary:ada',
+    content: 'Ada asked for a salary review',
+    scopeTags: ['channel:managers'],
+  })
+
+  const managers = await memory.recall({
+    bankId,
+    query: 'office salary',
+    scopeFilter: { allowedTags: ['channel:managers'] },
+  })
+  const everyone = await memory.recall({
+    bankId,
+    query: 'office salary',
+    scopeFilter: { allowedTags: ['channel:general'] },
+  })
+
+  return { managers: managers.hits.length, everyone: everyone.hits.length } // 2 and 1
+}
+```
+
+Once there is a `scopeFilter`, the rule for each unit is:
+
+1. One of its tags is in `deniedTags`: hidden.
+2. It has no tags: visible, unless `strictTagsOnly: true`.
+3. It has tags: visible only if at least one is in `allowedTags`. **With no `allowedTags`, it is hidden.**
+
+| `scopeFilter` | Untagged units | Units tagged `channel:managers` |
+| --- | --- | --- |
+| `{ allowedTags: ['channel:managers'] }` | visible | visible |
+| `{ allowedTags: ['channel:managers'], strictTagsOnly: true }` | hidden | visible |
+| `{ allowedTags: ['channel:general'] }` | visible | hidden |
+| `{}` or `{ deniedTags: ['x'] }` | visible | hidden |
+| not passed | visible | **visible** |
+
+<Callout type="error" title="No scopeFilter means no filter">
+The filter hides what it does not recognize, but only if it is there. `recall({ bankId, query })` returns every unit in the bank, whatever its tags. In a bank that uses tags, always pass a `scopeFilter`, even an empty one.
+</Callout>
+
+## "I saved it and recall returns nothing"
+
+The usual cause is a tagged write and a filter without the tag:
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function tagMistake(memory: MemoryService) {
+  await memory.remember({
+    bankId: 'catalog',
+    key: 'book:1',
+    content: 'Dune was written by Frank Herbert',
+    scopeTags: ['public'],
+  })
+
+  const query = { bankId: 'catalog', query: 'who wrote Dune?' }
+
+  // ✗ A filter that never mentions the tag: nothing comes back
+  const wrong = await memory.recall({ ...query, scopeFilter: { strictTagsOnly: true } })
+
+  // ✓ Allow the tag
+  const right = await memory.recall({ ...query, scopeFilter: { allowedTags: ['public'] } })
+
+  return [wrong.hits.length, right.hits.length] // [0, 1]
+}
+```
+
+If the tags are right, check:
+
+- **The tenant.** The unit was saved without `tenantId` and the actor has a `tenantRef`, or the other way around.
+- **The bank id.** A wrong id is not an error. It returns no hits.
+- **The queue.** `retain` runs in the background. Look for the units with `listUnits`.
+- **The index.** The unit is outside the [500 most recent](/docs/agent/memory/recall#without-a-vector-index), or its vector is from [another embedding model](/docs/agent/memory/production#changing-the-embedding-model).
+
+`listUnits({ bankId })` without a filter shows what is stored, with its tags and tenant.
+
+## In an agent
+
+`resolveBank` returns the tags to write and the filter to read. Here each person writes private memories and reads those plus the team's shared ones:
+
+```ts title="config/agent.ts"
+import type { AgentStructuredMemoryConfig } from '@adonis-agora/agent'
+
+export const teamMemory: AgentStructuredMemoryConfig = {
+  resolveBank: ({ actor }) => {
+    if (!actor.tenantRef) return null // no organization, no memory in this turn
+
+    return {
+      bankId: `team:${actor.tenantRef}`,
+      tenantId: actor.tenantRef,
+      scopeTags: [`user:${actor.id}`],
+      scopeFilter: { allowedTags: [`user:${actor.id}`, 'shared'] },
+    }
+  },
+}
+```
+
+- Returning `null` skips recall and retain for the turn, and the tools answer that there is no memory bank.
+- With `scopeTags` and no `scopeFilter`, the turn reads its own tags plus untagged units.
+- With neither, the turn reads **the whole bank**. That is right for a bank per person and wrong for a shared one.
+
+Take the ids from the `actor`, never from the message or anything the model wrote.
+
+## What tags do not cover
+
+Tags filter units. Two things in a bank have no tags:
+
+- **Mental models.** Consolidation reads every unit of the bank, tagged or not, and writes summaries that anyone reading the bank can recall. A private fact can reach other people this way. `strictTagsOnly: true` leaves mental models out of a recall, and so does leaving `'mental_model'` out of `kinds`.
+- **Entities.** `matchedEntities` in the result of a recall, the `memory__recall` tool and `listEntities` include names (and summaries) that came from tagged units.
+
+In a shared bank with private content, do one of these: use separate banks (the simplest), read with `strictTagsOnly: true` and tag the shared units too, or never consolidate that bank. For the last one, the agent must use `autoRetain: 'manual'`, because automatic retains consolidate; then call `retain` with `consolidate: false`.

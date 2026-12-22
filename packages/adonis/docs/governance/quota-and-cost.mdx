@@ -52,7 +52,7 @@ Every model turn is recorded to the `agent_token_usage` table via `store.recordU
   `title` / `follow_ups`).
 - `cost_usd` is the turn's cost: the provider's **actual** cost when a gateway reports it, else the estimate from the pricing table, else null (see below).
 - `cost_source` says where `cost_usd` came from: `'provider'` or `'estimate'`. It is NULL on an unpriced row, and on rows from before the column existed, which only ever held a reported cost.
-- `feature` — what the spend was for. An agent turn writes `agent:<agent name>` (`agent` for a run that names no agent); a row you record names its own (`transcription`, `embeddings`…). NULL on a row from before the column, and every report reads that as `agent`.
+- `feature` — what the spend was for. An agent turn writes `agent:<agent name>` (`agent` for a run that names no agent); a row you record names its own (`transcription`, `embeddings`…). [Structured memory](/docs/agent/memory/production#cost) writes `memory_retain`, `memory_consolidate`, `memory_reflect` and `memory_embed`, which do not count toward quotas. NULL on a row from before the column, and every report reads that as `agent`.
 - `thread_id` / `run_id` — the conversation and the run, when there is one. Both are NULL on usage recorded outside a conversation.
 - `provider`, `tenant_ref`, and the units a row bills by when they are not tokens: `audio_seconds`, `characters`, `requests`. `metadata` is the caller's own JSON, never read by the library.
 

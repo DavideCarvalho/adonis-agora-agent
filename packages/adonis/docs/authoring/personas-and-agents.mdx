@@ -127,7 +127,7 @@ export default defineConfig({
 })
 ```
 
-A request targets an agent by name via the `agent` field on `POST /agent/chat`. Omit it and the turn runs as the **thread's** default agent — `PATCH /agent/threads/:id { defaultAgent: 'billing' }` sets it, `null` clears it (a name no agent is registered under is a `400`) — else as the configured default. The model provider and its catalog, the store, sink, and governance are shared across all agents; each definition sets only its own prompt, tools, personas, `defaultPersona`, `model` (an id of the catalog — see [A model per agent and per persona](/docs/agent/streaming-and-http#a-model-per-agent-and-per-persona)), `maxSteps`, `maxDelegationDepth`, `maxAgentAppearances`, and `actorResolver`.
+A request targets an agent by name via the `agent` field on `POST /agent/chat`. Omit it and the turn runs as the **thread's** default agent — `PATCH /agent/threads/:id { defaultAgent: 'billing' }` sets it, `null` clears it (a name no agent is registered under is a `400`) — else as the configured default. The model provider and its catalog, the store, sink, and governance are shared across all agents; each definition sets only its own prompt, tools, personas, `defaultPersona`, `model` (an id of the catalog — see [A model per agent and per persona](/docs/agent/streaming-and-http#a-model-per-agent-and-per-persona)), `maxSteps`, `maxDelegationDepth`, `maxAgentAppearances`, `actorResolver`, and [`structuredMemory`](/docs/agent/memory/structured-memory) (its long-term memory bank).
 
 ### Per-agent identity
 

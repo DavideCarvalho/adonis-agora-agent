@@ -1,0 +1,162 @@
+---
+title: Reference
+description: Every option, method, tool and HTTP route of structured memory.
+icon: Sliders
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+Everything here is exported from `@adonis-agora/agent/memory`, unless noted.
+
+## `memoryEngine`
+
+In `config/agent.ts`: `structuredMemory(options)`, or a function that returns it. All fields are optional.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `store` | `'lucid'` when the agent's `store` is `'lucid'`, else `'memory'` | `'lucid'`, `'memory'` (this process only), or a `MemoryStore`. |
+| `connection` | the app's default Lucid connection | Lucid connection for `store: 'lucid'`. |
+| `schema` | `config/agent.ts`'s `schema` | Database schema of the tables. |
+| `autoCreateTables` | `true` | Create tables on first use. [pgvector creates them anyway](/docs/agent/memory/production#where-it-is-stored). |
+| `embeddings` | `'auto'` | [Who embeds](/docs/agent/memory/production#embeddings). |
+| `vectorIndex` | `'auto'` | `'pgvector'`, `'scan'`, or a `MemoryVectorIndex`. `'auto'` is pgvector on PostgreSQL and scan elsewhere. |
+| `extractionModel` | the agent's default model | Catalog id used to extract and consolidate. |
+| `reflectionModel` | `extractionModel` | Catalog id used by `reflect`. |
+| `reranker` | none | A `Reranker` for `mid` and `high` recalls. |
+| `dispatcher` | `'auto'` | [Where background jobs run](/docs/agent/memory/production#background-jobs). |
+| `autoRetain` | `'debounced'` | Default for agents: `'debounced'`, `'after_turn'`, `'manual'`. |
+| `debounceMs` | `30000` | Wait after the last turn, for `'debounced'`. |
+| `maxExtractFacts` | `25` | Most facts taken from one `retain`. |
+| `defaultMaxTokens` | `1200` | Token budget of a recall that sets none. |
+| `modelProvider` | the agent's `model` | Another `ModelProvider` for memory. |
+| `lucidDb` | — | A Lucid database to use directly, for scripts and tests. |
+| `onUsage` | — | Called with every `MemoryUsageEvent`, besides the ledger. |
+
+## `structuredMemory` on an agent
+
+On `defaultAgent` or an entry of `agents`. An agent without it has no structured memory.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `resolveBank(ctx)` | required | From `{ actor, threadId, agentName?, pageContext? }`, returns the scope below, or `null` for no memory. May be async. |
+| `autoRecall` | `true` | `false`, or `{ budget?, limit?, maxTokens?, kinds? }`. Defaults to `budget: 'low'`, `limit: 8`. |
+| `autoRetain` | the engine's | See [when a conversation is retained](/docs/agent/memory/production#when-a-conversation-is-retained). |
+| `debounceMs` | the engine's | |
+| `beforeRetain(input)` | — | Gets `{ content, actor, threadId, agentName?, pageContext?, scope }`. Returns the text to retain, or `null` to skip. |
+| `tools` | `true` | `false`, or `{ roles?, ability? }` for the two memory tools, which the whole app [shares](#tools). |
+
+`resolveBank` returns:
+
+| Field | Meaning |
+| --- | --- |
+| `bankId` | The bank. An empty id means no memory. |
+| `tenantId?` | Defaults to the actor's `tenantRef`, else `null`. |
+| `scopeTags?` | Tags put on what the turn retains. |
+| `scopeFilter?` | What the turn may recall. Defaults to `{ allowedTags: scopeTags }`, or no filter without `scopeTags`. |
+| `bank?` | `name`, `slug`, `kind`, `mission`, `disposition`, `metadata`, saved with the bank on each automatic retain. |
+
+### Tools
+
+`memory__recall` takes `{ query, budget?, kinds?, limit? }`, with `limit` up to 30. `memory__reflect` takes `{ query, budget? }`. Both are `read` tools. The bank, tenant and tags come from `resolveBank`, so the model cannot choose them.
+
+- They are registered once for the app, unless every agent with `structuredMemory` sets `tools: false`. If one agent leaves them on, `tools: false` on another does not hide them there: use its `tools` allow-list. An agent with a `tools` allow-list must include their names.
+- An agent without `structuredMemory` and without an allow-list is offered them too, and gets an error result when it calls them.
+- `tools: { roles, ability }` applies to the shared tools: the first agent that sets it decides for all. With an ability-based authorizer such as [authz](/docs/agent/governance/authz-bouncer), set `ability`, or the calls are denied.
+
+## `MemoryService`
+
+`@inject()` it, or `await app.container.make(MemoryService)`. It is bound only when `memoryEngine` is set.
+
+### Writing
+
+| Method | Input | Returns |
+| --- | --- | --- |
+| `remember(input)` | `bankId`, `key`, `content`; `tenantId?`, `context?`, `kind?` (`'world'`), `scopeTags?`, `source?`, `documentId?`, `actorRef?`, `occurredAt?` (now), `pinned?`, `confidence?` (`1`), `bank?` | `{ unit, superseded, unchanged }` |
+| `retain(input)` | `bankId`, `content`; `tenantId?`, `documentId?`, `idempotencyKey?`, `occurredAt?`, `source?`, `scopeTags?`, `actorRef?`, `bank?`, `async?`, `debounceMs?`, `consolidate?` | `{ queued, runId?, skipped?, units, unitsCreated, entitiesTouched, linksCreated, … }` |
+| `consolidate(input)` | `bankId`; `tenantId?`, `actorRef?`, `mentalModelKeys?` (also refresh these, even with `autoRefresh: false`), `async?` (`true` queues it) | `{ queued, runId?, supersededCount, entitiesUpdated, mentalModelsUpdated, … }` |
+| `reembed(options?)` | `bankId?`, `batchSize?` (`64`) | `{ reembedded, model }` |
+| `executeRetain(input)`, `executeConsolidate(input)` | same as above | Run now, for a custom worker. |
+
+`source` is `{ type, id?, label? }`, with `type` one of `thread`, `meeting`, `document`, `manual`, `system`. With `documentId` and `debounceMs`, a queued retain replaces one that is still waiting.
+
+### Reading
+
+| Method | Input | Returns |
+| --- | --- | --- |
+| `recall(input)` | `bankId`, `query`; `tenantId?`, `budget?` (`'mid'`), `kinds?`, `scopeFilter?`, `timeRange?`, `includeSuperseded?`, `limit?`, `maxTokens?`, `actorRef?` | `{ hits, matchedEntities, inferredTimeRange, totalCandidates, truncatedByTokens, … }` |
+| `reflect(input)` | same, without `kinds`, `includeSuperseded` and `limit` | `{ answer, citations, recall, bankId }` |
+| `listUnits(filter)` | `bankId`; `tenantId?`, `kind?`, `key?`, `documentId?`, `sourceId?`, `includeSuperseded?`, `scopeFilter?`, `query?`, `limit?` (`50`), `offset?` | `{ items, total }`, newest first |
+| `listEntities(bankId, tenantId?)` | | `MemoryEntity[]` |
+| `listMentalModels(bankId, tenantId?)` | | `MemoryMentalModel[]` |
+
+`scopeFilter` is `{ allowedTags?, deniedTags?, strictTagsOnly? }`. See [Isolation](/docs/agent/memory/isolation#scope-tags). `formatRecallBlock(result)` turns a recall into the block that goes in the prompt.
+
+### Banks and mental models
+
+| Method | Notes |
+| --- | --- |
+| `ensureBank({ id, … })` | Creates or updates: `tenantId?`, `slug?`, `name?`, `kind?` (`group`, `project`, `user`, `agent`, `custom`), `mission?`, `disposition?`, `metadata?`. |
+| `getBank(id, tenantId?)`, `listBanks({ tenantId? })` | `listBanks` includes counts per kind. |
+| `renameBank(from, to)` | Throws if `to` exists. |
+| `purgeBank(id, tenantId?)` | Deletes the bank and all its contents. |
+| `upsertMentalModel(model)`, `deleteMentalModel(bankId, key)` | |
+
+### Forgetting
+
+| Method | Notes |
+| --- | --- |
+| `forget({ bankId, unitId?, documentId?, sourceId?, tenantId?, suppress? })` | Matches any selector. `suppress` defaults to `true`. |
+| `forgetByTag({ tag, bankId? })` | Also deletes suppressions with the tag. |
+| `retag({ from, to, bankId?, actorRef? })` | |
+
+### Others
+
+| Member | Notes |
+| --- | --- |
+| `createTools({ resolveScope, roles?, ability?, maxTokens? })` | The two tools bound to your own scope function, to register yourself. |
+| `asProvider({ resolveBank? })` | A `MemoryProvider` for the [keyed memory](/docs/agent/config-reference#skills--memory) API, storing each record as a unit tagged `scope:<scope>`. |
+| `flush()` | Runs the jobs waiting in the in-process dispatcher now. Useful in tests and scripts. |
+| `store`, `vectorIndex`, `embeddingModel` | What the engine is using. |
+
+An empty `bankId` (or `key`, `content` or `tag` where required) throws `MemoryScopeError`.
+
+## Without an app
+
+`createMemoryService(options)` builds a service for a test or script. It stores in memory by default. It cannot load embedders by name, so pass an `EmbeddingProvider`, or nothing to leave embeddings off:
+
+```ts title="tests/unit/memory.spec.ts"
+import { createMemoryService } from '@adonis-agora/agent/memory'
+
+export async function example() {
+  const memory = createMemoryService()
+
+  await memory.remember({ bankId: 'test', key: 'drink', content: 'Ada likes tea' })
+  await memory.remember({ bankId: 'test', key: 'drink', content: 'Ada switched to coffee' })
+
+  const { hits } = await memory.recall({ bankId: 'test', query: 'what does Ada drink?' })
+  return hits.map((hit) => hit.content) // ['Ada switched to coffee']
+}
+```
+
+Without a `modelProvider`, `retain` stores each line of text as a fact, and `reflect` returns the top memories instead of a written answer.
+
+## HTTP routes
+
+Under the agent's `path`, behind [`dashboard.authorize`](/docs/agent/governance/dashboard#access). They answer `501` when `memoryEngine` is not set.
+
+| Route | Does |
+| --- | --- |
+| `GET /agent/governance/memory/banks` | Banks with counts |
+| `POST /agent/governance/memory/banks` | Create or update a bank |
+| `DELETE /agent/governance/memory/banks/:bankId` | Purge a bank |
+| `GET …/banks/:bankId/units` | Units: `kind`, `includeSuperseded`, `q`, `limit` (max 200), `offset` |
+| `DELETE …/banks/:bankId/units/:unitId` | Forget a unit |
+| `GET …/banks/:bankId/entities` | Entities |
+| `GET …/banks/:bankId/mental-models` | Mental models |
+| `POST …/banks/:bankId/recall` | Recall: `{ query, budget?, kinds?, allowedTags?, includeSuperseded?, limit? }` |
+| `POST …/banks/:bankId/consolidate` | Consolidate: `{ async?, mentalModelKeys? }` |
+| `POST …/banks/:bankId/reembed` | Re-embed what is not on the current model |
+
+<Callout type="warn" title="The console sees every tag">
+These routes list and recall units whatever their tags. Give access only to people who may read all the memories.
+</Callout>
