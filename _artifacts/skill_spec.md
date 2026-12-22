@@ -13,9 +13,10 @@ SPA + browser client). The dashboard has a meaningful but small API surface, so 
 exactly one skill. Ecosystem peers (`@adonis-agora/durable`, `@adonis-agora/authz`,
 `@adonis-agora/telescope`, `ai`) are separate packages with their own repos; their seams
 are summarized inside the primary skills and the decision is recorded in
-`_artifacts/domain_map.yaml` → `secondary_packages` / `gaps`. **Decision: 5 skills for
-`@adonis-agora/agent`, 1 for `@adonis-agora/agent-dashboard` — 6 total**, within the 4–6
-budget; RAG/MCP/durable got no dedicated skills (recorded as gaps).
+`_artifacts/domain_map.yaml` → `secondary_packages` / `gaps`. **Decision: 6 skills for
+`@adonis-agora/agent`, 1 for `@adonis-agora/agent-dashboard` — 7 total**; `agent-memory` was
+added for structured memory (`agent-setup` was at its line limit), and RAG/MCP/durable got no
+dedicated skills (recorded as gaps).
 
 ## Skill set (flat; every skill type `core`; names prefixed with the library)
 
@@ -33,9 +34,11 @@ Core package — `packages/adonis/skills/`:
    synthesized `ask_<target>` tools and their authorization, HITL approve/reject flow.
 5. `agent-testing` — `FakeModelProvider`/`echoScript`, the in-memory doubles,
    `runAgentLoop` + hooks seam, `InlineAgentRunner`, asserting on `StreamFrame`s.
+6. `agent-memory` — `memoryEngine` + `structuredMemory.resolveBank`, `MemoryService`
+   `remember`/`retain`/`recall`, tag and tenant pitfalls, erasure, `reembed`.
 
 Dashboard package — `packages/dashboard/skills/`:
-6. `agent-console-client` — embedded vs standalone provider registration, the shared
+7. `agent-console-client` — embedded vs standalone provider registration, the shared
    `config('agent').dashboard` block, `decideDashboardMount` refusal reasons, and the
    framework-free `AgentClient` read/HITL/pricing API.
 

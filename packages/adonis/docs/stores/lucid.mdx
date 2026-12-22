@@ -9,6 +9,8 @@ import { Callout } from 'fumadocs-ui/components/callout';
 
 The `lucid` store persists an agent's durable state — threads, messages, tool calls, and the token-usage ledger — through [`@adonisjs/lucid`](https://lucid.adonisjs.com) on **Postgres, MySQL, or SQLite**. JSON payloads are stored as TEXT and timestamps as epoch-ms big integers, so the schema is dialect-portable. It ships **inside `@adonis-agora/agent`**; `@adonisjs/lucid` is an optional peer, imported lazily only when you select the `lucid` store.
 
+[Structured memory](/docs/agent/memory/production#where-it-is-stored) keeps its own `agent_memory_*` tables, which it creates itself.
+
 <Steps>
 <Step>
 

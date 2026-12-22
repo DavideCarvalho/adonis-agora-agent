@@ -198,6 +198,10 @@ A public deployment should set a `quota`: model spend is otherwise unbounded (pe
 
 `memory`: `{ provider: MemoryProvider, scopes?, maxMemories?, maxFactChars? }`. Facts about an actor and their organisation carried across turns and threads, with a `remember` tool. `GET <path>/memories` lists what is on file about the caller and `DELETE <path>/memories/:id` forgets one. **Omit → no memory block and no `remember` tool.** Both default `scopes` to the actor's own, their tenant's and the deployment's.
 
+### `memoryEngine`
+
+`MemoryEngineOptions | (() => MemoryEngineOptions | Promise<MemoryEngineOptions>)`. Structured long-term memory: facts, experiences and mental models in isolated banks, with hybrid recall and background extraction. Build it with `structuredMemory({ … })` from `@adonis-agora/agent/memory`, then opt each agent in with its own `structuredMemory: { resolveBank }`. Binds `MemoryService` in the container. Boot fails when `embeddings` (default `'auto'`) finds neither a local model nor `OPENAI_API_KEY`, or when PostgreSQL has no pgvector and `vectorIndex` is not `'scan'`. Read at boot only. **Omit → no structured memory.** Separate from `memory` above. See [Structured memory](/docs/agent/memory/structured-memory) and its [options](/docs/agent/memory/reference#memoryengine).
+
 ### `durable`
 
 `boolean`. Run each turn as a replay-safe durable workflow (over [`@adonis-agora/durable`](/docs/durable)) instead of in-process: LLM/tool steps become memoized checkpoints, HITL approval suspends on a signal (resuming across a restart), and delegation is a tracked child run. **Requires `@adonis-agora/durable` installed and configured** (`config/durable.ts`); if it can't be wired the provider logs a warning and falls back to the inline runner, so setting it is always safe. See [The durable runner](/docs/agent/durability/durable-runner).
@@ -212,7 +216,7 @@ A public deployment should set a `quota`: model spend is otherwise unbounded (pe
 
 ### `defaultAgent`
 
-`Omit<AgentDefinition, 'name'> & { name?: string }`. The implicit single agent's config — its base `systemPrompt`, `personas`, `defaultPersona`, tool allow-list (`tools`), `delegatesTo`, `model` (an id of the model catalog — see [A model per agent and per persona](/docs/agent/streaming-and-http#a-model-per-agent-and-per-persona)), `maxSteps`, and the question surfaces `ask` (offer the model the built-in `ask` tool) and `intake` (an authored question set asked before the work — see [Asking the user](/docs/agent/authoring/elicitation)). **Omit for a bare assistant** (`'You are a helpful assistant.'`). Its `name` defaults to `'default'`.
+`Omit<AgentDefinition, 'name'> & { name?: string }`. The implicit single agent's config — its base `systemPrompt`, `personas`, `defaultPersona`, tool allow-list (`tools`), `delegatesTo`, `model` (an id of the model catalog — see [A model per agent and per persona](/docs/agent/streaming-and-http#a-model-per-agent-and-per-persona)), `maxSteps`, `structuredMemory` (see [Structured memory](/docs/agent/memory/reference#structuredmemory-on-an-agent)), and the question surfaces `ask` (offer the model the built-in `ask` tool) and `intake` (an authored question set asked before the work — see [Asking the user](/docs/agent/authoring/elicitation)). **Omit for a bare assistant** (`'You are a helpful assistant.'`). Its `name` defaults to `'default'`.
 
 ### `tools`
 

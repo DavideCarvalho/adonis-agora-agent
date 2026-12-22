@@ -1,0 +1,107 @@
+---
+title: Forgetting & privacy
+description: Delete one fact, a document, everything about a person, or a whole bank — what is erased, what stays behind, and how to answer an LGPD or GDPR erasure request.
+icon: Eraser
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+Superseding keeps history. Forgetting deletes rows, with their vectors and links. It cannot be undone.
+
+| To delete | Call | Returns |
+| --- | --- | --- |
+| one fact | `forget({ bankId, unitId })` | how many units were deleted |
+| what a document produced | `forget({ bankId, documentId })` | same |
+| what a source produced | `forget({ bankId, sourceId })` | same |
+| every unit with a tag, in all banks | `forgetByTag({ tag })` | same |
+| a bank and everything in it | `purgeBank(bankId)` | whether it existed |
+
+`forget` with several selectors deletes what matches **any** of them. An automatically retained conversation has the document id `thread:<threadId>`.
+
+## Forgotten facts stay forgotten
+
+A conversation is retained again every time it grows, so a deleted fact would be extracted again on the next turn. To prevent that, `forget` records a **suppression** for each unit it deletes: a hash of the fact and its vector, never the text. Later retains of the same `documentId` skip facts with the same wording (ignoring case, accents and punctuation) or a very similar vector (cosine 0.9 or more).
+
+- It covers units that have a `documentId` and whose source type is not `manual`. `retain` uses `manual` when you give no `source`, so set one.
+- It applies to that document only. The same fact in another conversation is stored.
+- With `embeddings: false`, or after changing the embedding model, only the wording is compared.
+- `forget({ …, suppress: false })` deletes without recording one.
+
+## Erasing a person
+
+The simplest design is a bank per person, because one call then erases units, entities, mental models and suppressions together:
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export function erasePerson(memory: MemoryService, userId: string) {
+  return memory.purgeBank(`user:${userId}`)
+}
+```
+
+In shared banks, tag what belongs to a person (`user:42`) and use `forgetByTag`. It deletes the units with that tag in every bank, even those that also carry other tags, and the person's suppressions.
+
+<Callout type="error" title="forgetByTag does not erase summaries">
+Mental models built from the deleted units stay, and so do entity names and summaries. Delete the mental models yourself, **before** the units, while you can still tell which ones used them.
+</Callout>
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function eraseByTag(memory: MemoryService, tag: string) {
+  const scopeFilter = { allowedTags: [tag], strictTagsOnly: true }
+
+  for (const { bank } of await memory.listBanks()) {
+    const { items } = await memory.listUnits({
+      bankId: bank.id,
+      includeSuperseded: true,
+      scopeFilter,
+      limit: 100_000,
+    })
+    const ids = new Set(items.map((unit) => unit.id))
+
+    for (const model of await memory.listMentalModels(bank.id)) {
+      if (model.sourceUnitIds.some((id) => ids.has(id))) {
+        await memory.deleteMentalModel(bank.id, model.key)
+      }
+    }
+  }
+
+  return memory.forgetByTag({ tag })
+}
+```
+
+`sourceUnitIds` is what the model reported, so check the remaining mental models of a sensitive bank by hand. There is no method to delete a single entity: if the name itself must go, delete its row from `agent_memory_entity` or purge the bank.
+
+For a complete answer to an erasure request (LGPD, GDPR), also:
+
+1. **Delete the source first**, or stop retaining it. `forgetByTag` removes suppressions, so retaining the same conversation again brings the facts back.
+2. **Wait for pending jobs.** A retain still in the queue holds the text and writes it later.
+3. Handle what this library does not control: database backups, logs, and what your model provider keeps.
+
+## Keeping sensitive data out
+
+It is easier not to store something than to erase it. `beforeRetain` sees each transcript before extraction. Return a redacted version, or `null` to skip it:
+
+```ts title="config/agent.ts"
+import type { AgentStructuredMemoryConfig } from '@adonis-agora/agent'
+
+export const carefulMemory: AgentStructuredMemoryConfig = {
+  resolveBank: ({ actor }) => ({
+    bankId: `user:${actor.id}`,
+    tenantId: actor.tenantRef ?? null,
+    bank: { mission: 'Preferences and plans. Never keep health or payment data.' },
+  }),
+  beforeRetain: ({ content, actor }) => {
+    if (actor.roles?.includes('PATIENT')) return null
+    return content.replace(/\b\d(?:[ -]?\d){12,15}\b/g, '[card number]')
+  },
+}
+```
+
+The `mission` guides the model but guarantees nothing. `beforeRetain` is the one that does. If it throws, the turn is not retained.
+
+## Moving memories
+
+- `retag({ from, to, actorRef? })` replaces a tag on every unit (and suppression) that has it, in all banks or one. Use it when an account id changes. `actorRef: { from, to }` also changes who the units are attributed to.
+- `renameBank(from, to)` moves a whole bank to a new id. It throws if the new id exists. Update `resolveBank` in the same deploy.

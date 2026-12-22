@@ -199,8 +199,8 @@ Return `null` from `viewer` to hide the user row. `signOut` takes same-origin pa
 
 ## What is in it
 
-Ten pages in a sidebar grouped as **Monitor** (Overview, Reliability), **Activity** (Runs, Threads,
-Tool calls, Generative UI), **Governance** (Approvals, Quota) and **Config** (Tools, Pricing). Each
+Eleven pages in a sidebar grouped as **Monitor** (Overview, Reliability), **Activity** (Runs, Threads,
+Tool calls, Generative UI), **Governance** (Approvals, Quota, Memory) and **Config** (Tools, Pricing). Each
 page has its own hash (`#runs`, `#runs/<id>`, `#approvals`, …). The top bar holds the organization
 picker and, on Overview and Generative UI, the from/to day range. The theme toggle is in the sidebar
 footer. Below 768px the sidebar becomes a drawer and the pickers move to the top of the page.
@@ -216,10 +216,11 @@ footer. Below 768px the sidebar becomes a drawer and the pickers move to the top
 | **Reliability** | Run-outcome breakdown and reliability stats, time to first token and turn duration (p50/p95), failures by code. |
 | **Generative UI** | How often UI tool calls are accepted on the first try, per tool and model, their common errors, UI cost per turn and per day, and time to first frame. |
 | **Quota** | Today's spend for the calling actor — the one per-actor panel. |
+| **Memory** | [Structured memory](/docs/agent/memory/structured-memory): banks, units, entities, mental models and a recall sandbox — **and buttons to forget a unit, consolidate and re-embed.** Needs `memoryEngine`. |
 | **Pricing** | Current per-1M model rates with when each was last updated, **and an editor to upsert them.** |
 
 <Callout type="warn" title="It is not a read-only console">
-Two pages write. **Approvals** posts to `/agent/tool-call/approve` and `/agent/tool-call/reject`, which resumes or rejects a suspended run — a real, irreversible side effect on someone else's conversation. **Pricing** posts to `/agent/governance/pricing`, which changes what every subsequent turn costs and, because rollups are computed against current prices, what your spend reports say.
+Three pages write. **Approvals** posts to `/agent/tool-call/approve` and `/agent/tool-call/reject`, which resumes or rejects a suspended run — a real, irreversible side effect on someone else's conversation. **Pricing** posts to `/agent/governance/pricing`, which changes what every subsequent turn costs and, because rollups are computed against current prices, what your spend reports say. **Memory** deletes facts for good, and shows the facts of every bank whatever their tags.
 
 Gate it accordingly. `dashboard.authorize` is the switch, and "anyone authenticated" is not the right value for it.
 </Callout>

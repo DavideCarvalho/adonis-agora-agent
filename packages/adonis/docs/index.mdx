@@ -118,6 +118,7 @@ The response is an SSE stream: an `event: meta` frame with the run and thread id
 - **A shipped React layer** — `<AgentProvider>` + `useAgentChat()` from `@adonis-agora/agent/react`: history, resume, a message queue, approvals, attachments and threads, headless, with the session cookie and CSRF token already wired. A framework-free SSE client for everything else.
 - **An MCP server** — the same governed registry exposed to external assistants over Streamable HTTP, with OAuth or API-key auth.
 - **Retrieval** — memory, pgvector, and Qdrant backends behind one `Retriever` SPI, with tenant-scoped metadata filters.
+- **Structured memory** — facts and decisions remembered across conversations, in isolated banks, recalled before a turn and extracted after it. See [Structured memory](/docs/agent/memory/structured-memory).
 
 ## Where to go next
 
@@ -130,6 +131,7 @@ The response is an SSE stream: an `event: meta` frame with the run and thread id
   <Card title="Quota & cost" href="/docs/agent/governance/quota-and-cost" description="Pre-model quota checks, the usage ledger, and cost accounting." />
   <Card title="The durable runner" href="/docs/agent/durability/durable-runner" description="Run each turn as a replay-safe durable workflow — memoized steps, signal-based HITL, child delegation." />
   <Card title="RAG & retrieval" href="/docs/agent/retrieval/rag" description="Retriever/embedding/reranker SPIs, memory & pgvector stores, and always-on inject retrieval." />
+  <Card title="Structured memory" href="/docs/agent/memory/structured-memory" description="Long-term memory across conversations — banks, remember/retain, hybrid recall, isolation, and forgetting." />
   <Card title="Governance read-model" href="/docs/agent/governance/read-model" description="Spend, run lifecycle, tool stats, reliability, and the approvals inbox over /agent/governance/*." />
   <Card title="State store" href="/docs/agent/stores/lucid" description="The Lucid tables, the migration, and the in-memory store." />
   <Card title="Streaming & HTTP" href="/docs/agent/streaming-and-http" description="The routes, the SSE envelope, HITL, and re-attaching to a live run." />

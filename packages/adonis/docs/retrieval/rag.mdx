@@ -9,6 +9,8 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 
 Retrieval-augmented generation lets the agent answer from *your* documents instead of just the model's training data. `@adonis-agora/agent` ships a small RAG stack behind three seams — a **retriever**, an **embedding provider**, and an optional **reranker** — plus two bundled retrievers (in-memory and pgvector) and an always-on "inject" mode wired straight into the agent loop.
 
+To carry what the agent *learned* across conversations, rather than search documents, see [Structured memory](/docs/agent/memory/structured-memory).
+
 ## The seams
 
 Three provider-agnostic SPIs, all exported from the package root:

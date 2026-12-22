@@ -1,0 +1,279 @@
+---
+title: Production
+description: Run structured memory in production — tables and pgvector, choosing and changing the embedding model, background jobs, token cost, bulk loads, and measured numbers.
+icon: Server
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+A production setup, with the choices spelled out:
+
+```ts title="config/agent.ts"
+import { AuthActorResolver, defineConfig, stores } from '@adonis-agora/agent'
+import { aiSdkModels } from '@adonis-agora/agent/ai-sdk'
+import { structuredMemory } from '@adonis-agora/agent/memory'
+import { openai } from '@ai-sdk/openai'
+
+export default defineConfig({
+  model: () =>
+    aiSdkModels(
+      { 'gpt-4o': openai('gpt-4o'), 'gpt-4o-mini': openai('gpt-4o-mini') },
+      { default: 'gpt-4o' }
+    ),
+  store: 'lucid',
+  stores: { lucid: stores.lucid({ connection: 'pg' }) },
+  actorResolver: new AuthActorResolver(),
+
+  memoryEngine: structuredMemory({
+    store: 'lucid',
+    connection: 'pg',
+    embeddings: { provider: 'openai', model: 'text-embedding-3-small', dimensions: 512 },
+    vectorIndex: 'pgvector',
+    extractionModel: 'gpt-4o-mini',
+    reflectionModel: 'gpt-4o',
+    dispatcher: 'queue',
+  }),
+})
+```
+
+## Where it is stored
+
+<Callout type="warn" title="Set store and connection yourself">
+Without `store`, memory uses Lucid only if the agent's `store` is named exactly `'lucid'`. With any other name it falls back to **process memory**, silently, and is lost on restart. Without `connection`, it uses the app's default Lucid connection, even if the agent's store is on another one.
+</Callout>
+
+The engine creates its tables and indexes at boot or on first use. No migration is published. The database user therefore needs `CREATE` rights.
+
+| Table | Holds |
+| --- | --- |
+| `agent_memory_bank` | banks |
+| `agent_memory_unit` | facts, with tags, dates, validity and vector |
+| `agent_memory_entity`, `agent_memory_unit_entity` | entities and which units mention them |
+| `agent_memory_link` | links between units |
+| `agent_memory_mental_model` | mental models |
+| `agent_memory_ingest` | `idempotencyKey`s already processed |
+| `agent_memory_suppression` | [forgotten facts](/docs/agent/memory/forgetting#forgotten-facts-stay-forgotten) (hash and vector) |
+
+They go in the schema set by `memoryEngine.schema`, else by the [`schema`](/docs/agent/config-reference#schema) of `config/agent.ts`. SQLite refuses a schema.
+
+`autoCreateTables: false` stops the store from creating tables, but not pgvector: with that index, the extension, the tables and the vector column are still created at boot.
+
+After an upgrade that adds an index, the next boot builds it with a plain `CREATE INDEX`, which blocks writes to the table meanwhile. On a large PostgreSQL table, create it beforehand with `CREATE INDEX CONCURRENTLY` under the same name.
+
+## pgvector
+
+On PostgreSQL, `vectorIndex: 'auto'` means pgvector. At boot the engine runs `CREATE EXTENSION IF NOT EXISTS vector` and **fails to boot** if the extension is not available. Set `vectorIndex: 'scan'` to run without it.
+
+- Vectors live in the `embedding_vec` column of `agent_memory_unit`, with one HNSW index per vector width.
+- The bank, tenant, kind and tag filters run in the same SQL. With pgvector 0.8 or newer, the search keeps going until it has enough allowed rows (`hnsw.iterative_scan`).
+- **Use at most 2000 dimensions**, the most an HNSW index accepts. `text-embedding-3-large` has 3072 by default, so ask for fewer with `dimensions`. Otherwise the write fails after the fact is saved, leaving it without a vector.
+
+### Another vector database
+
+Implement `MemoryVectorIndex` and pass it as `vectorIndex`. The units stay in your database, and recall checks every id your index returns against the bank, tenant and tags again, so a loose index can lose results but not leak them.
+
+```ts
+import type { MemoryVectorIndex } from '@adonis-agora/agent/memory'
+
+interface VectorClient {
+  put(rows: { id: string; vector: number[]; filter: Record<string, unknown> }[]): Promise<void>
+  drop(filter: { bankId: string; ids?: readonly string[] }): Promise<void>
+  nearest(
+    vector: number[],
+    k: number,
+    filter: Record<string, unknown>
+  ): Promise<{ id: string; score: number }[]>
+}
+
+export function myVectorIndex(client: VectorClient): MemoryVectorIndex {
+  return {
+    name: 'my-index',
+    upsert: (records) =>
+      client.put(
+        records.map(({ unitId, vector, bankId, model, scopeTags }) => ({
+          id: unitId,
+          vector,
+          filter: { bankId, model, scopeTags: [...scopeTags] },
+        }))
+      ),
+    remove: (bankId, ids) => client.drop({ bankId, ids }),
+    removeBank: (bankId) => client.drop({ bankId }),
+    async search({ vector, topK, bankId, model, scopeFilter }) {
+      const filter = { bankId, model, allowedTags: scopeFilter?.allowedTags }
+      const rows = await client.nearest(vector, topK, filter)
+      return rows.map((row) => ({ unitId: row.id, score: row.score }))
+    },
+  }
+}
+```
+
+Filter by bank, model and tags inside your index. Otherwise the nearest results may all be ones the reader cannot see. Add the optional `retag` and `renameBank` if you use those methods.
+
+## Embeddings
+
+| `embeddings` | What runs | Needs |
+| --- | --- | --- |
+| `'auto'` (default) | the local model if it can run here, else OpenAI | one of the two, or **boot fails** |
+| `'local'` | `Xenova/multilingual-e5-small` in your process, 384 dimensions | `@huggingface/transformers`, and a glibc image (not Alpine) |
+| `'openai'` | `text-embedding-3-small` | `OPENAI_API_KEY` |
+| `'openrouter'` | `openai/text-embedding-3-small` | `OPENROUTER_API_KEY` |
+| `{ provider: 'tei', url }` | a Text Embeddings Inference server | its URL |
+| an `EmbeddingProvider`, or `{ provider: 'custom', embedder, model }` | your own code | a stable `model` name |
+| `false` | no search by meaning | — |
+
+Prefer naming one. With `'auto'`, installing or removing a package changes the model.
+
+The local model downloads on first use. In containers, keep it on a [Drive](https://docs.adonisjs.com/guides/digging-deeper/drive) disk so each deploy does not download it again:
+
+```ts title="config/agent.ts"
+import { structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  store: 'lucid',
+  embeddings: { provider: 'local', cache: { disk: 's3', prefix: 'agent-models' } },
+})
+```
+
+### Changing the embedding model
+
+Each vector is stored with the name of its model, and only vectors of the current model are compared. After a change, old units are still found by text, graph and time, but not by meaning, until you embed them again:
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function reembedAll(memory: MemoryService) {
+  const { reembedded, model } = await memory.reembed({ batchSize: 64 })
+  return `${reembedded} units now use ${model}`
+}
+```
+
+Deploy the new setting, then run it once. It takes one bank with `bankId`, works in batches, and continues where it stopped if you run it again. Changing `dimensions` counts as another model. Only units are embedded again: a mental model keeps its old vector until consolidation rewrites it.
+
+## Background jobs
+
+`retain` and `consolidate` call a language model, so they should not run inside a request.
+
+| `dispatcher` | Runs on | Survives a restart |
+| --- | --- | --- |
+| `'auto'` (default) | the first available: durable, queue, in-process | depends |
+| `'durable'` | [`@adonis-agora/durable`](/docs/durable) workflows | yes |
+| `'queue'` | [`@adonisjs/queue`](https://docs.adonisjs.com/guides/digging-deeper/queues) jobs, handled by `node ace queue:work` | yes |
+| `'in-process'` | timers in the web process | **no**: jobs still waiting at shutdown are dropped |
+| `'sync'` | the caller, inline | — |
+
+`'durable'` and `'queue'` fail at boot when their package is missing, so name the one you expect. Use `memoryDispatchers.queue()` to choose the queue and retries:
+
+```ts title="config/agent.ts"
+import { memoryDispatchers, structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  store: 'lucid',
+  embeddings: 'openai',
+  dispatcher: memoryDispatchers.queue({ queue: 'memory', maxRetries: 3 }),
+})
+```
+
+For BullMQ, SQS and others, implement `MemoryJobDispatcher` (`enqueueRetain`, `enqueueConsolidate`) and have your worker call `memory.executeRetain(input)` or `memory.executeConsolidate(input)`.
+
+### When a conversation is retained
+
+`autoRetain`, on the engine or on one agent:
+
+- `'debounced'` (default) waits `debounceMs` (30 seconds) after the last turn, so a quick exchange is extracted once. With `'durable'`, turns are only grouped within the same process.
+- `'after_turn'` retains after every turn. With `dispatcher: 'sync'`, both modes run before the turn ends, and the user waits.
+- `'manual'` never does. You call `retain`.
+
+<Callout type="warn" title="Long conversations lose their oldest facts">
+Automatic retain sends the last 22 messages plus the new answer, and each version replaces the facts of the previous one. When an early message leaves that window, facts found only there are deleted. For what must last, use `remember` (for example, from a [tool](/docs/agent/memory/structured-memory#letting-the-model-write-a-fact)), or set `autoRetain: 'manual'` and retain in parts, each with its own `documentId`.
+</Callout>
+
+## Cost
+
+| Operation | Language-model calls | Embedding calls |
+| --- | --- | --- |
+| Turn with auto-recall | 0 extra | 1 |
+| `recall` | 0 | 1 |
+| `remember` | 0 | 1 (none when the fact did not change) |
+| Background `retain` that finds facts | 2: extract, then consolidate | 1, plus 1 if mental models were written |
+| `reflect` | 1 | 1 |
+
+- Recalled memories also add up to `maxTokens` (1200) to the turn's prompt.
+- Consolidation is usually the largest call: up to 80 units, 40 entities and **every** mental model of the bank. Use a small `extractionModel`, which covers extraction and consolidation, and a longer `debounceMs`.
+- `extractionModel` and `reflectionModel` are ids of an `aiSdkModels` catalog. A single `aiSdkModel` rejects any id but its own. Left out, the agent's default model is used.
+
+Usage goes to the [ledger](/docs/agent/governance/quota-and-cost#the-usage-ledger) with `feature` set to `memory_retain`, `memory_consolidate`, `memory_reflect` or `memory_embed`. It is attributed to the `actorRef` and **does not count toward quotas**. Local embeddings record nothing. `onUsage` receives each event too.
+
+## Loading a lot of data
+
+`remember` makes one embedding request per fact. For thousands of facts, insert them in batches and embed them together:
+
+```ts
+import { randomUUID } from 'node:crypto'
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function loadCatalog(
+  memory: MemoryService,
+  products: { sku: string; summary: string }[]
+) {
+  const bankId = 'catalog'
+  const now = new Date().toISOString()
+  await memory.ensureBank({ id: bankId, kind: 'custom' })
+
+  await memory.store.insertUnits(
+    products.map(({ sku, summary }) => ({
+      id: randomUUID(),
+      bankId,
+      tenantId: null,
+      kind: 'world' as const,
+      key: `product:${sku}`,
+      content: summary,
+      context: null,
+      scopeTags: ['public'],
+      sourceType: 'document' as const,
+      sourceId: sku,
+      documentId: null,
+      actorRef: null,
+      occurredAt: now,
+      observedAt: now,
+      validFrom: now,
+      validUntil: null,
+      supersededBy: null,
+      confidence: 1,
+      pinned: false,
+      embedding: null,
+      embeddingModel: null,
+    }))
+  )
+
+  return memory.reembed({ bankId })
+}
+```
+
+`insertUnits` only inserts. It does not check for an existing `key`, so running this twice duplicates the facts. Use it for the first load and `remember` for updates.
+
+If you run `remember` in parallel instead:
+
+- Call `ensureBank` first. Parallel first writes to a new bank fail with a duplicate-key error.
+- Never write the same `key` twice at the same time. Both would stay current.
+- Record which rows are done, so a failed run can resume. Repeating an unchanged fact is cheap: it is not embedded again.
+
+## Measured numbers
+
+From the library's [1.x benchmark](https://github.com/DavideCarvalho/adonis-agora-agent/blob/master/bench/results-1x.md): PostgreSQL 17 in a container, 150,000 units in one bank, median of 5 rounds.
+
+| Operation | Median | Range |
+| --- | --- | --- |
+| `listUnits` by `key` | 1.7 ms | 0.9–3.7 |
+| `listUnits`, a page of 50 | 36 ms | 31–47 |
+| `remember` replacing a fact | 16 ms | 8–18 |
+
+Inserting 120 units takes 3 statements, and re-embedding 64 takes 3. These are database times: an embedding API call adds its own latency to `remember` and `recall`. The benchmark does not measure `recall`, so measure it with your own data.
+
+Two things make a large bank slower:
+
+- **Many entities.** Every recall reads all the entities and mental models of the bank to match names. Split a bank that grows without limit.
+- **`listUnits` with a `scopeFilter` or `query`** reads every matching row of the bank before it cuts the page. Scan-mode recalls with a `scopeFilter` do the same.
+
+## Watching it
+
+The [console](/docs/agent/governance/dashboard) has a Memory page: banks, units, entities, mental models, a recall sandbox with the score of each search, and buttons to forget a unit, consolidate and re-embed. The same data is at [`/agent/governance/memory/*`](/docs/agent/memory/reference#http-routes).
