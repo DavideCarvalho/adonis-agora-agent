@@ -24,8 +24,9 @@
  *    Redis commands per open stream.
  *  - memory: LucidMemoryStore/MemoryService on Postgres with a 150k-row agent_memory_unit table.
  *    Checks the runtime ensure path adds the (bank_id, key) index, runs EXPLAIN (ANALYZE, BUFFERS)
- *    on the listUnits key lookup, counts statements/rows for listUnits/remember and batched writes,
- *    and interleaves wall-clock rounds for listUnits and remember.
+ *    on the listUnits key lookup, counts statements/rows for listUnits (key, page, query, scope),
+ *    upsertBank, remember and batched writes, and interleaves wall-clock rounds for listUnits
+ *    (key, page, query, scope) and remember.
  */
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -682,7 +683,12 @@ async function seedMemoryDatabase(pg, dbUrl, ddl) {
          CASE WHEN g IN (1000, 50000, 100000) THEN '${MEMORY_KEY}' ELSE NULL END,
          repeat('seed memory content ', 30) || g::text,
          'context ' || g::text,
-         '[]',
+         CASE
+           WHEN g % 10 = 0 THEN '["team:a"]'
+           WHEN g % 20 = 1 THEN '["team:b"]'
+           WHEN g % 50 = 2 THEN '["team:a","team:b"]'
+           ELSE '[]'
+         END,
          'manual',
          NULL,
          NULL,
@@ -850,6 +856,9 @@ async function memoryBatchCounts(build, countedDb, traffic) {
   await measure('recordIngest', () =>
     store.recordIngest('bank-bench', 'ingest-bench', 'doc-bench'),
   );
+  await measure('upsertBankUpdate', () =>
+    store.upsertBank({ id: 'bank-bench', name: 'Bench', mission: 'updated' }),
+  );
 
   const reembedUnits = Array.from({ length: 64 }, (_, index) =>
     memoryUnit(`re-${String(index).padStart(2, '0')}`, { bankId: 'bank-reembed' }),
@@ -942,6 +951,32 @@ async function memorySuite(builds, adminBuild) {
       };
 
       resetTraffic(counted.traffic);
+      const queryPage = await countedStore.listUnits({
+        bankId: MEMORY_BANK,
+        query: 'seed memory content',
+        limit: 50,
+      });
+      const queryCounts = {
+        statements: counted.traffic.statements,
+        rows: counted.traffic.rows,
+        items: queryPage.items.length,
+        total: queryPage.total,
+      };
+
+      resetTraffic(counted.traffic);
+      const scopePage = await countedStore.listUnits({
+        bankId: MEMORY_BANK,
+        scopeFilter: { allowedTags: ['team:a'], strictTagsOnly: true },
+        limit: 50,
+      });
+      const scopeCounts = {
+        statements: counted.traffic.statements,
+        rows: counted.traffic.rows,
+        items: scopePage.items.length,
+        total: scopePage.total,
+      };
+
+      resetTraffic(counted.traffic);
       const firstRemember = await countedStore.insertUnits([
         memoryUnit('remember-count-1', { bankId: MEMORY_BANK, key: 'count-key' }),
       ]);
@@ -986,6 +1021,8 @@ async function memorySuite(builds, adminBuild) {
         },
         explain: plan,
         pageQuery: pageCounts,
+        queryPage: queryCounts,
+        scopePage: scopeCounts,
         rememberInsert,
         remember: { first: rememberFirst, supersede: rememberSupersede },
         batches,
@@ -1025,6 +1062,22 @@ async function memorySuite(builds, adminBuild) {
         await store.listUnits({ bankId: MEMORY_BANK, limit: 50 });
         const pageMs = Number(process.hrtime.bigint() - pageStart) / 1e6;
 
+        const queryStart = process.hrtime.bigint();
+        await store.listUnits({
+          bankId: MEMORY_BANK,
+          query: 'seed memory content',
+          limit: 50,
+        });
+        const queryMs = Number(process.hrtime.bigint() - queryStart) / 1e6;
+
+        const scopeStart = process.hrtime.bigint();
+        await store.listUnits({
+          bankId: MEMORY_BANK,
+          scopeFilter: { allowedTags: ['team:a'], strictTagsOnly: true },
+          limit: 50,
+        });
+        const scopeMs = Number(process.hrtime.bigint() - scopeStart) / 1e6;
+
         const rememberCalls = 2;
         const rememberStart = process.hrtime.bigint();
         for (let i = 0; i < rememberCalls; i += 1) {
@@ -1035,7 +1088,7 @@ async function memorySuite(builds, adminBuild) {
           });
         }
         const rememberMs = Number(process.hrtime.bigint() - rememberStart) / 1e6 / rememberCalls;
-        wall[entry.label].push({ keyMs, pageMs, rememberMs });
+        wall[entry.label].push({ keyMs, pageMs, queryMs, scopeMs, rememberMs });
       }
     }
     for (const entry of builds) {
@@ -1045,6 +1098,8 @@ async function memorySuite(builds, adminBuild) {
         rounds: samples.length,
         keyMs: pick('keyMs'),
         pageMs: pick('pageMs'),
+        queryMs: pick('queryMs'),
+        scopeMs: pick('scopeMs'),
         rememberMs: pick('rememberMs'),
       };
     }
@@ -1227,6 +1282,12 @@ for (const entry of builds) {
       `    listUnits(page) statements=${m.pageQuery.statements} rows=${m.pageQuery.rows} items=${m.pageQuery.items} total=${m.pageQuery.total}`,
     );
     console.log(
+      `    listUnits(query) statements=${m.queryPage.statements} rows=${m.queryPage.rows} items=${m.queryPage.items} total=${m.queryPage.total}`,
+    );
+    console.log(
+      `    listUnits(scope) statements=${m.scopePage.statements} rows=${m.scopePage.rows} items=${m.scopePage.items} total=${m.scopePage.total}`,
+    );
+    console.log(
       `    remember statements: first=${m.remember.first} supersede=${m.remember.supersede} (insertUnits1=${m.rememberInsert.statements})`,
     );
     console.log(`    batches: ${JSON.stringify(m.batches)}`);
@@ -1234,7 +1295,7 @@ for (const entry of builds) {
   if (data.memoryWall !== undefined) {
     const w = data.memoryWall;
     console.log(
-      `  memory wall (${w.rounds} interleaved rounds): listUnits(key) median=${fmt(w.keyMs.median, 3)} ms [${fmt(w.keyMs.min, 3)}–${fmt(w.keyMs.max, 3)}]; listUnits(page) median=${fmt(w.pageMs.median, 3)} ms [${fmt(w.pageMs.min, 3)}–${fmt(w.pageMs.max, 3)}]; remember median=${fmt(w.rememberMs.median, 3)} ms [${fmt(w.rememberMs.min, 3)}–${fmt(w.rememberMs.max, 3)}]`,
+      `  memory wall (${w.rounds} interleaved rounds): listUnits(key) median=${fmt(w.keyMs.median, 3)} ms [${fmt(w.keyMs.min, 3)}–${fmt(w.keyMs.max, 3)}]; listUnits(page) median=${fmt(w.pageMs.median, 3)} ms [${fmt(w.pageMs.min, 3)}–${fmt(w.pageMs.max, 3)}]; listUnits(query) median=${fmt(w.queryMs.median, 3)} ms [${fmt(w.queryMs.min, 3)}–${fmt(w.queryMs.max, 3)}]; listUnits(scope) median=${fmt(w.scopeMs.median, 3)} ms [${fmt(w.scopeMs.min, 3)}–${fmt(w.scopeMs.max, 3)}]; remember median=${fmt(w.rememberMs.median, 3)} ms [${fmt(w.rememberMs.min, 3)}–${fmt(w.rememberMs.max, 3)}]`,
     );
   }
 }
