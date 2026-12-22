@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { anyTermTsquery } from '../rag/lexical-query.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
 import { rowsOf } from '../stores/lucid-schema.js';
-import { portableSql } from '../stores/sql-dialect.js';
+import { isMySql, portableSql } from '../stores/sql-dialect.js';
 import { isPostgresDb, pgScopeClause, unitFilterClause } from './pg-sql.js';
 import { matchesScopeFilter } from './retrieval.js';
 import { ensureMemoryTables, MEMORY_UNIT_TSVECTOR, memoryTablesSql } from './schema.js';
@@ -47,6 +47,14 @@ function slugify(value: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return slug || 'bank';
+}
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    out.push(items.slice(index, index + size));
+  }
+  return out;
 }
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -489,29 +497,17 @@ export class LucidMemoryStore implements MemoryStore {
   }
 
   async recordSuppressions(rows: readonly Omit<MemorySuppression, 'createdAt'>[]): Promise<void> {
+    if (rows.length === 0) return;
     const now = new Date().toISOString();
+    // The primary key makes the insert idempotent: a concurrent forget of the same fact (or a
+    // duplicate in this batch) is ignored instead of requiring a SELECT per row.
+    const unique = new Map<string, Omit<MemorySuppression, 'createdAt'>>();
     for (const row of rows) {
-      const exists = () =>
-        this.#query(
-          `SELECT 1 AS "x" FROM ${this.#t.suppressions} WHERE "bank_id" = ? AND "document_id" = ? AND "content_hash" = ? LIMIT 1`,
-          [row.bankId, row.documentId, row.contentHash],
-        );
-      if ((await exists()).length > 0) continue;
-      try {
-        await this.#insertSuppression(row, now);
-      } catch (error) {
-        // A concurrent forget of the same fact won the insert: same row, nothing to do.
-        if ((await exists()).length === 0) throw error;
-      }
+      const key = `${row.bankId}\u0000${row.documentId}\u0000${row.contentHash}`;
+      if (!unique.has(key)) unique.set(key, row);
     }
-  }
-
-  async #insertSuppression(row: Omit<MemorySuppression, 'createdAt'>, now: string): Promise<void> {
-    await this.#query(
-      `INSERT INTO ${this.#t.suppressions}
-       ("bank_id", "document_id", "content_hash", "scope_tags", "embedding", "embedding_model", "created_at")
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [
+    for (const batch of chunked([...unique.values()], 100)) {
+      const values = batch.flatMap((row) => [
         row.bankId,
         row.documentId,
         row.contentHash,
@@ -519,8 +515,45 @@ export class LucidMemoryStore implements MemoryStore {
         row.embedding ? JSON.stringify(row.embedding) : null,
         row.embeddingModel,
         now,
-      ],
-    );
+      ]);
+      await this.#query(
+        this.#insertIgnoreSql(
+          this.#t.suppressions,
+          [
+            'bank_id',
+            'document_id',
+            'content_hash',
+            'scope_tags',
+            'embedding',
+            'embedding_model',
+            'created_at',
+          ],
+          batch.length,
+          ['bank_id', 'document_id', 'content_hash'],
+        ),
+        values,
+      );
+    }
+  }
+
+  /** `INSERT` that skips rows whose conflict key already exists, in this dialect's spelling. */
+  #insertIgnoreSql(
+    table: string,
+    columns: readonly string[],
+    rowCount: number,
+    conflictColumns: readonly string[],
+  ): string {
+    const columnSql = columns.map((column) => `"${column}"`).join(', ');
+    const rowSql = `(${columns.map(() => '?').join(', ')})`;
+    const valuesSql = Array.from({ length: rowCount }, () => rowSql).join(', ');
+    if (isMySql(this.#db)) {
+      return `INSERT IGNORE INTO ${table} (${columnSql}) VALUES ${valuesSql}`;
+    }
+    if (isPostgresDb(this.#db)) {
+      const conflict = conflictColumns.map((column) => `"${column}"`).join(', ');
+      return `INSERT INTO ${table} (${columnSql}) VALUES ${valuesSql} ON CONFLICT (${conflict}) DO NOTHING`;
+    }
+    return `INSERT OR IGNORE INTO ${table} (${columnSql}) VALUES ${valuesSql}`;
   }
 
   async listSuppressions(bankId: string, documentId: string): Promise<MemorySuppression[]> {
@@ -563,10 +596,13 @@ export class LucidMemoryStore implements MemoryStore {
     idempotencyKey: string,
     documentId: string | null,
   ): Promise<void> {
-    const exists = await this.hasIngested(bankId, idempotencyKey);
-    if (exists) return;
     await this.#query(
-      `INSERT INTO ${this.#t.ingests} ("bank_id", "idempotency_key", "document_id", "created_at") VALUES (?, ?, ?, ?)`,
+      this.#insertIgnoreSql(
+        this.#t.ingests,
+        ['bank_id', 'idempotency_key', 'document_id', 'created_at'],
+        1,
+        ['bank_id', 'idempotency_key'],
+      ),
       [bankId, idempotencyKey, documentId, new Date().toISOString()],
     );
   }
@@ -574,51 +610,76 @@ export class LucidMemoryStore implements MemoryStore {
   async insertUnits(
     units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
   ): Promise<MemoryUnit[]> {
+    if (units.length === 0) return [];
     const now = new Date().toISOString();
-    const out: MemoryUnit[] = [];
-    for (const unit of units) {
+    const out: MemoryUnit[] = units.map((unit) => ({
+      ...unit,
+      scopeTags: [...unit.scopeTags],
+      embedding: unit.embedding ? [...unit.embedding] : null,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+    }));
+    const columns = [
+      'id',
+      'bank_id',
+      'tenant_id',
+      'kind',
+      'key',
+      'content',
+      'context',
+      'scope_tags',
+      'source_type',
+      'source_id',
+      'document_id',
+      'actor_ref',
+      'occurred_at',
+      'observed_at',
+      'valid_from',
+      'valid_until',
+      'superseded_by',
+      'confidence',
+      'pinned',
+      'embedding',
+      'embedding_model',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+    ];
+    const columnSql = columns.map((column) => `"${column}"`).join(', ');
+    const rowSql = `(${columns.map(() => '?').join(', ')})`;
+    // 40 rows × 24 bindings stays under SQLite's 999-variable limit; one statement per chunk.
+    for (const batch of chunked(units, 40)) {
+      const values = batch.flatMap((unit) => [
+        unit.id,
+        unit.bankId,
+        unit.tenantId,
+        unit.kind,
+        unit.key,
+        unit.content,
+        unit.context,
+        JSON.stringify(unit.scopeTags),
+        unit.sourceType,
+        unit.sourceId,
+        unit.documentId,
+        unit.actorRef,
+        unit.occurredAt,
+        unit.observedAt,
+        unit.validFrom,
+        unit.validUntil,
+        unit.supersededBy,
+        unit.confidence,
+        unit.pinned ? 1 : 0,
+        unit.embedding ? JSON.stringify(unit.embedding) : null,
+        unit.embeddingModel,
+        now,
+        now,
+        null,
+      ]);
       await this.#query(
-        `INSERT INTO ${this.#t.units}
-         ("id", "bank_id", "tenant_id", "kind", "key", "content", "context", "scope_tags",
-          "source_type", "source_id", "document_id", "actor_ref", "occurred_at", "observed_at",
-          "valid_from", "valid_until", "superseded_by", "confidence", "pinned", "embedding",
-          "embedding_model", "created_at", "updated_at", "deleted_at")
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          unit.id,
-          unit.bankId,
-          unit.tenantId,
-          unit.kind,
-          unit.key,
-          unit.content,
-          unit.context,
-          JSON.stringify(unit.scopeTags),
-          unit.sourceType,
-          unit.sourceId,
-          unit.documentId,
-          unit.actorRef,
-          unit.occurredAt,
-          unit.observedAt,
-          unit.validFrom,
-          unit.validUntil,
-          unit.supersededBy,
-          unit.confidence,
-          unit.pinned ? 1 : 0,
-          unit.embedding ? JSON.stringify(unit.embedding) : null,
-          unit.embeddingModel,
-          now,
-          now,
-          null,
-        ],
+        `INSERT INTO ${this.#t.units} (${columnSql}) VALUES ${batch.map(() => rowSql).join(', ')}`,
+        values,
       );
-      out.push({
-        ...unit,
-        scopeTags: [...unit.scopeTags],
-        embedding: unit.embedding ? [...unit.embedding] : null,
-        createdAt: now,
-        updatedAt: now,
-        deletedAt: null,
-      });
     }
     return out;
   }
@@ -644,35 +705,68 @@ export class LucidMemoryStore implements MemoryStore {
   }
 
   async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
-    const bindings: unknown[] = [filter.bankId];
-    let where = `"bank_id" = ? AND "deleted_at" IS NULL`;
-    where += this.#tenantClause(filter.tenantId, bindings);
-    if (filter.kind) {
-      where += ` AND "kind" = ?`;
-      bindings.push(filter.kind);
-    }
-    if (filter.documentId) {
-      where += ` AND "document_id" = ?`;
-      bindings.push(filter.documentId);
-    }
-    if (filter.key !== undefined) {
-      where += ` AND "key" = ?`;
-      bindings.push(filter.key);
-    }
-    if (filter.sourceId !== undefined) {
-      where += ` AND "source_id" = ?`;
-      bindings.push(filter.sourceId);
-    }
-    if (!filter.includeSuperseded) {
-      where += ` AND "valid_until" IS NULL`;
+    const predicate = (alias: string): { sql: string; bindings: unknown[] } => {
+      const bindings: unknown[] = [filter.bankId];
+      const parts = [`${alias}"bank_id" = ?`, `${alias}"deleted_at" IS NULL`];
+      if (filter.tenantId !== undefined) {
+        if (filter.tenantId === null) parts.push(`${alias}"tenant_id" IS NULL`);
+        else {
+          parts.push(`${alias}"tenant_id" = ?`);
+          bindings.push(filter.tenantId);
+        }
+      }
+      if (filter.kind) {
+        parts.push(`${alias}"kind" = ?`);
+        bindings.push(filter.kind);
+      }
+      if (filter.documentId) {
+        parts.push(`${alias}"document_id" = ?`);
+        bindings.push(filter.documentId);
+      }
+      if (filter.key !== undefined) {
+        parts.push(`${alias}"key" = ?`);
+        bindings.push(filter.key);
+      }
+      if (filter.sourceId !== undefined) {
+        parts.push(`${alias}"source_id" = ?`);
+        bindings.push(filter.sourceId);
+      }
+      if (!filter.includeSuperseded) parts.push(`${alias}"valid_until" IS NULL`);
+      return { sql: parts.join(' AND '), bindings };
+    };
+    const own = predicate('');
+
+    const normalizedQuery = filter.query?.trim().toLowerCase() ?? '';
+    const offset = Math.max(0, filter.offset ?? 0);
+    const limit = Math.max(1, filter.limit ?? 50);
+    // Scope tags and the free-text query are matched in JS (portable JSON/case handling), so a
+    // page cannot be cut before them. Without either, the database can return just the page and
+    // the total in one statement instead of transferring every matching row.
+    const pushdown = filter.scopeFilter === undefined && normalizedQuery === '';
+    if (pushdown) {
+      const counted = predicate('c.');
+      const paged = predicate('u.');
+      const rows = await this.#query(
+        `SELECT u.*, (SELECT COUNT(*) FROM ${this.#t.units} AS c WHERE ${counted.sql}) AS "__total" ` +
+          `FROM ${this.#t.units} AS u WHERE ${paged.sql} ` +
+          `ORDER BY u."occurred_at" DESC LIMIT ? OFFSET ?`,
+        [...counted.bindings, ...paged.bindings, limit, offset],
+      );
+      let total = rows.length > 0 ? Number(rows[0]?.__total ?? 0) : 0;
+      if (rows.length === 0 && offset > 0) {
+        const [countRow] = await this.#query(
+          `SELECT COUNT(*) AS n FROM ${this.#t.units} WHERE ${own.sql}`,
+          own.bindings,
+        );
+        total = Number(countRow?.n ?? 0);
+      }
+      return { items: rows.map(rowToUnit), total };
     }
 
     const rows = await this.#query(
-      `SELECT * FROM ${this.#t.units} WHERE ${where} ORDER BY "occurred_at" DESC`,
-      bindings,
+      `SELECT * FROM ${this.#t.units} WHERE ${own.sql} ORDER BY "occurred_at" DESC`,
+      own.bindings,
     );
-
-    const normalizedQuery = filter.query?.trim().toLowerCase() ?? '';
     const filtered = rows.map(rowToUnit).filter((unit) => {
       if (!matchesScopeFilter(unit.scopeTags, filter.scopeFilter)) return false;
       if (normalizedQuery) {
@@ -682,8 +776,6 @@ export class LucidMemoryStore implements MemoryStore {
       return true;
     });
 
-    const offset = Math.max(0, filter.offset ?? 0);
-    const limit = Math.max(1, filter.limit ?? 50);
     return {
       items: filtered.slice(offset, offset + limit),
       total: filtered.length,
@@ -752,17 +844,34 @@ export class LucidMemoryStore implements MemoryStore {
     bankId: string,
     items: ReadonlyArray<{ id: string; embedding: number[] | null; model: string | null }>,
   ): Promise<void> {
+    if (items.length === 0) return;
+    const now = new Date().toISOString();
+    // Last write wins for a repeated id, like the per-row loop did.
+    const byId = new Map<
+      string,
+      { id: string; embedding: number[] | null; model: string | null }
+    >();
     for (const item of items) {
+      byId.delete(item.id);
+      byId.set(item.id, item);
+    }
+    for (const batch of chunked([...byId.values()], 100)) {
+      const embeddingCases = batch.map(() => 'WHEN ? THEN ?').join(' ');
+      const modelCases = batch.map(() => 'WHEN ? THEN ?').join(' ');
+      const bindings: unknown[] = [];
+      for (const item of batch) {
+        bindings.push(item.id, item.embedding ? JSON.stringify(item.embedding) : null);
+      }
+      for (const item of batch) bindings.push(item.id, item.model);
+      bindings.push(now, bankId, ...batch.map((item) => item.id));
+      const placeholders = batch.map(() => '?').join(', ');
       await this.#query(
-        `UPDATE ${this.#t.units} SET "embedding" = ?, "embedding_model" = ?, "updated_at" = ?
-         WHERE "bank_id" = ? AND "id" = ?`,
-        [
-          item.embedding ? JSON.stringify(item.embedding) : null,
-          item.model,
-          new Date().toISOString(),
-          bankId,
-          item.id,
-        ],
+        `UPDATE ${this.#t.units}
+         SET "embedding" = CASE "id" ${embeddingCases} ELSE "embedding" END,
+             "embedding_model" = CASE "id" ${modelCases} ELSE "embedding_model" END,
+             "updated_at" = ?
+         WHERE "bank_id" = ? AND "id" IN (${placeholders})`,
+        bindings,
       );
     }
   }
@@ -845,7 +954,9 @@ export class LucidMemoryStore implements MemoryStore {
   ): Promise<MemoryEntity[]> {
     const existingList = await this.listEntities(bankId);
     const byNorm = new Map<string, MemoryEntity>();
+    const persisted = new Set<MemoryEntity>();
     for (const existing of existingList) {
+      persisted.add(existing);
       byNorm.set(normalizeEntityName(existing.canonicalName), existing);
       for (const alias of existing.aliases) {
         const normAlias = normalizeEntityName(alias);
@@ -854,6 +965,8 @@ export class LucidMemoryStore implements MemoryStore {
     }
 
     const out: MemoryEntity[] = [];
+    const created: MemoryEntity[] = [];
+    const touched = new Set<MemoryEntity>();
     for (const entry of entities) {
       const canonical = entry.canonicalName.trim();
       const norm = normalizeEntityName(canonical);
@@ -889,21 +1002,7 @@ export class LucidMemoryStore implements MemoryStore {
         if (entry.seenAt > existing.lastSeenAt) existing.lastSeenAt = entry.seenAt;
         if (entry.seenAt < existing.firstSeenAt) existing.firstSeenAt = entry.seenAt;
         if (entry.summary && !existing.summary) existing.summary = entry.summary;
-
-        await this.#query(
-          `UPDATE ${this.#t.entities}
-           SET "aliases" = ?, "summary" = ?, "first_seen_at" = ?, "last_seen_at" = ?, "mention_count" = ?
-           WHERE "id" = ? AND "bank_id" = ?`,
-          [
-            JSON.stringify(existing.aliases),
-            existing.summary,
-            existing.firstSeenAt,
-            existing.lastSeenAt,
-            existing.mentionCount,
-            existing.id,
-            bankId,
-          ],
-        );
+        if (persisted.has(existing)) touched.add(existing);
         byNorm.set(norm, existing);
         out.push({ ...existing, aliases: [...existing.aliases] });
       } else {
@@ -914,7 +1013,7 @@ export class LucidMemoryStore implements MemoryStore {
               .filter((a) => a && normalizeEntityName(a) !== norm),
           ),
         ];
-        const created: MemoryEntity = {
+        const newEntity: MemoryEntity = {
           id: randomUUID(),
           bankId,
           tenantId,
@@ -926,31 +1025,74 @@ export class LucidMemoryStore implements MemoryStore {
           lastSeenAt: entry.seenAt,
           mentionCount: 1,
         };
-        await this.#query(
-          `INSERT INTO ${this.#t.entities}
-           ("id", "bank_id", "tenant_id", "canonical_name", "normalized_name", "entity_type", "aliases", "summary", "first_seen_at", "last_seen_at", "mention_count")
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            created.id,
-            created.bankId,
-            created.tenantId,
-            created.canonicalName,
-            norm,
-            created.entityType,
-            JSON.stringify(created.aliases),
-            created.summary,
-            created.firstSeenAt,
-            created.lastSeenAt,
-            created.mentionCount,
-          ],
-        );
-        byNorm.set(norm, created);
-        for (const alias of created.aliases) {
+        created.push(newEntity);
+        byNorm.set(norm, newEntity);
+        for (const alias of newEntity.aliases) {
           const normAlias = normalizeEntityName(alias);
-          if (normAlias) byNorm.set(normAlias, created);
+          if (normAlias) byNorm.set(normAlias, newEntity);
         }
-        out.push({ ...created, aliases: [...created.aliases] });
+        out.push({ ...newEntity, aliases: [...newEntity.aliases] });
       }
+    }
+
+    const entityColumns = [
+      'id',
+      'bank_id',
+      'tenant_id',
+      'canonical_name',
+      'normalized_name',
+      'entity_type',
+      'aliases',
+      'summary',
+      'first_seen_at',
+      'last_seen_at',
+      'mention_count',
+    ];
+    const entityColumnSql = entityColumns.map((column) => `"${column}"`).join(', ');
+    const entityRowSql = `(${entityColumns.map(() => '?').join(', ')})`;
+    for (const batch of chunked(created, 50)) {
+      const values = batch.flatMap((entity) => [
+        entity.id,
+        entity.bankId,
+        entity.tenantId,
+        entity.canonicalName,
+        normalizeEntityName(entity.canonicalName),
+        entity.entityType,
+        JSON.stringify(entity.aliases),
+        entity.summary,
+        entity.firstSeenAt,
+        entity.lastSeenAt,
+        entity.mentionCount,
+      ]);
+      await this.#query(
+        `INSERT INTO ${this.#t.entities} (${entityColumnSql}) VALUES ${batch.map(() => entityRowSql).join(', ')}`,
+        values,
+      );
+    }
+    for (const batch of chunked([...touched], 50)) {
+      const bindings: unknown[] = [];
+      const cases = (field: (entity: MemoryEntity) => unknown) => {
+        const when = batch.map(() => 'WHEN ? THEN ?').join(' ');
+        for (const entity of batch) bindings.push(entity.id, field(entity));
+        return when;
+      };
+      const aliasesCase = cases((entity) => JSON.stringify(entity.aliases));
+      const summaryCase = cases((entity) => entity.summary);
+      const firstCase = cases((entity) => entity.firstSeenAt);
+      const lastCase = cases((entity) => entity.lastSeenAt);
+      const mentionCase = cases((entity) => entity.mentionCount);
+      const placeholders = batch.map(() => '?').join(', ');
+      bindings.push(bankId, ...batch.map((entity) => entity.id));
+      await this.#query(
+        `UPDATE ${this.#t.entities}
+         SET "aliases" = CASE "id" ${aliasesCase} ELSE "aliases" END,
+             "summary" = CASE "id" ${summaryCase} ELSE "summary" END,
+             "first_seen_at" = CASE "id" ${firstCase} ELSE "first_seen_at" END,
+             "last_seen_at" = CASE "id" ${lastCase} ELSE "last_seen_at" END,
+             "mention_count" = CASE "id" ${mentionCase} ELSE "mention_count" END
+         WHERE "bank_id" = ? AND "id" IN (${placeholders})`,
+        bindings,
+      );
     }
     return out;
   }
@@ -976,15 +1118,45 @@ export class LucidMemoryStore implements MemoryStore {
     bankId: string,
     entries: Array<{ unitId: string; entityId: string; role?: string }>,
   ): Promise<void> {
+    if (entries.length === 0) return;
+    const unique: Array<{ unitId: string; entityId: string; role: string }> = [];
+    const seen = new Set<string>();
     for (const entry of entries) {
-      const existing = await this.#query(
-        `SELECT "unit_id" FROM ${this.#t.unitEntities} WHERE "unit_id" = ? AND "entity_id" = ? LIMIT 1`,
-        [entry.unitId, entry.entityId],
+      const key = `${entry.unitId}\u0000${entry.entityId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push({
+        unitId: entry.unitId,
+        entityId: entry.entityId,
+        role: entry.role ?? 'mentioned',
+      });
+    }
+    for (const batch of chunked(unique, 100)) {
+      const unitIds = [...new Set(batch.map((entry) => entry.unitId))];
+      const entityIds = [...new Set(batch.map((entry) => entry.entityId))];
+      const existingRows = await this.#query(
+        `SELECT "unit_id", "entity_id" FROM ${this.#t.unitEntities}
+         WHERE "bank_id" = ? AND "unit_id" IN (${unitIds.map(() => '?').join(', ')})
+           AND "entity_id" IN (${entityIds.map(() => '?').join(', ')})`,
+        [bankId, ...unitIds, ...entityIds],
       );
-      if (existing.length > 0) continue;
+      const existing = new Set(
+        existingRows.map((row) => `${asString(row.unit_id)}\u0000${asString(row.entity_id)}`),
+      );
+      const toInsert = batch.filter(
+        (entry) => !existing.has(`${entry.unitId}\u0000${entry.entityId}`),
+      );
+      if (toInsert.length === 0) continue;
+      const values = toInsert.flatMap((entry) => [
+        bankId,
+        entry.unitId,
+        entry.entityId,
+        entry.role,
+      ]);
       await this.#query(
-        `INSERT INTO ${this.#t.unitEntities} ("bank_id", "unit_id", "entity_id", "role") VALUES (?, ?, ?, ?)`,
-        [bankId, entry.unitId, entry.entityId, entry.role ?? 'mentioned'],
+        `INSERT INTO ${this.#t.unitEntities} ("bank_id", "unit_id", "entity_id", "role")
+         VALUES ${toInsert.map(() => '(?, ?, ?, ?)').join(', ')}`,
+        values,
       );
     }
   }
@@ -1029,13 +1201,22 @@ export class LucidMemoryStore implements MemoryStore {
 
   async insertLinks(links: Array<Omit<MemoryLink, 'createdAt'>>): Promise<void> {
     const now = new Date().toISOString();
-    for (const link of links) {
-      if (link.fromUnitId === link.toUnitId) continue;
+    const valid = links.filter((link) => link.fromUnitId !== link.toUnitId);
+    for (const batch of chunked(valid, 100)) {
+      const values = batch.flatMap((link) => [
+        link.id,
+        link.bankId,
+        link.fromUnitId,
+        link.toUnitId,
+        link.linkType,
+        link.weight,
+        now,
+      ]);
       await this.#query(
         `INSERT INTO ${this.#t.links}
          ("id", "bank_id", "from_unit_id", "to_unit_id", "link_type", "weight", "created_at")
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [link.id, link.bankId, link.fromUnitId, link.toUnitId, link.linkType, link.weight, now],
+         VALUES ${batch.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ')}`,
+        values,
       );
     }
   }
