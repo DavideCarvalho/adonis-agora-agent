@@ -96,8 +96,9 @@ Source: `packages/adonis/docs/memory/forgetting.mdx`.
 
 ### Pattern 3 — change the embedding model
 
-Deploy the new `embeddings`, then run `memory.reembed()` once. Until then old units are found by
-text, graph and time, not by meaning.
+Deploy the new `embeddings`, then run `memory.reembed()` once; it re-embeds units and mental models
+and returns `{ reembedded, mentalModels, model }`. Until then old units are found by text, graph and
+time and old mental models by text and time, not by meaning.
 
 Source: `packages/adonis/docs/memory/production.mdx`.
 
@@ -134,7 +135,8 @@ Source: `packages/adonis/src/memory/memory-service.ts`.
 
 ### MEDIUM — running production on process memory
 
-Memory follows the agent's Lucid store. Without one, and without `memoryEngine.store: 'lucid'`,
-memories are lost on restart (the app warns at boot).
+Memory follows the agent's Lucid store and connection, whatever the agent store is called; set
+`memoryEngine.connection` to override it. Without a Lucid store, and without
+`memoryEngine.store: 'lucid'`, memories are lost on restart (the app warns at boot).
 
 Source: `packages/adonis/providers/agent_provider.ts`.
