@@ -105,15 +105,35 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
   }
 
   async upsert(records: readonly MemoryVectorRecord[]): Promise<void> {
+    const valid = records.filter((record) => record.vector.length > 0);
+    if (valid.length === 0) return;
     await this.ensure();
-    for (const record of records) {
-      if (record.vector.length === 0) continue;
-      await this.#ensureWidth(record.vector.length);
-      await this.#db.rawQuery(
-        `UPDATE ${this.#units} SET "embedding_vec" = ?::vector, "embedding_model" = ?
-         WHERE "id" = ? AND "bank_id" = ?`,
-        [toVectorLiteral(record.vector), record.model, record.unitId, record.bankId],
-      );
+    for (const record of valid) await this.#ensureWidth(record.vector.length);
+    const byBank = new Map<string, MemoryVectorRecord[]>();
+    for (const record of valid) {
+      const list = byBank.get(record.bankId) ?? [];
+      list.push(record);
+      byBank.set(record.bankId, list);
+    }
+    for (const [bankId, list] of byBank) {
+      for (let start = 0; start < list.length; start += 50) {
+        const batch = list.slice(start, start + 50);
+        const vectorCases = batch.map(() => 'WHEN ? THEN ?::vector').join(' ');
+        const modelCases = batch.map(() => 'WHEN ? THEN ?').join(' ');
+        const bindings: unknown[] = [];
+        for (const record of batch) {
+          bindings.push(record.unitId, toVectorLiteral(record.vector));
+        }
+        for (const record of batch) bindings.push(record.unitId, record.model);
+        bindings.push(bankId, ...batch.map((record) => record.unitId));
+        await this.#db.rawQuery(
+          `UPDATE ${this.#units}
+           SET "embedding_vec" = CASE "id" ${vectorCases} ELSE "embedding_vec" END,
+               "embedding_model" = CASE "id" ${modelCases} ELSE "embedding_model" END
+           WHERE "bank_id" = ? AND "id" IN (${placeholders(batch.length)})`,
+          bindings,
+        );
+      }
     }
   }
 
@@ -163,15 +183,14 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
       const tx = trx as Partial<LucidRawRunner>;
       if (typeof tx.rawQuery !== 'function') return read(this.#db);
       const runner = tx as LucidRawRunner;
-      if (iterative) {
-        await runner.rawQuery(`SELECT set_config('hnsw.iterative_scan', ?, true)`, [
-          this.#iterativeScan as string,
-        ]);
-      }
-      if (this.#efSearch !== undefined) {
-        await runner.rawQuery(`SELECT set_config('hnsw.ef_search', ?, true)`, [
-          String(this.#efSearch),
-        ]);
+      const settings: Array<[string, string]> = [];
+      if (iterative) settings.push(['hnsw.iterative_scan', this.#iterativeScan as string]);
+      if (this.#efSearch !== undefined) settings.push(['hnsw.ef_search', String(this.#efSearch)]);
+      if (settings.length > 0) {
+        await runner.rawQuery(
+          `SELECT ${settings.map(() => 'set_config(?, ?, true)').join(', ')}`,
+          settings.flatMap(([name, value]) => [name, value]),
+        );
       }
       return read(runner);
     });

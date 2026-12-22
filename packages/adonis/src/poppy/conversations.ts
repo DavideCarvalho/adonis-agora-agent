@@ -1545,11 +1545,14 @@ export class PoppyConversations {
         while (pending.length > 0) yield pending.shift() as PoppyStreamItem;
         if (dirty) {
           dirty = false;
-          const current = await this.options.store.getConversation(conversation.id);
           // `working` when the stream opens (before any event), and each time it changes (§8.6).
-          if (working === null && current) {
-            working = current.working;
-            yield { kind: 'working', working };
+          // Read only until the first value is known; after that the read below sees any change.
+          if (working === null) {
+            const current = await this.options.store.getConversation(conversation.id);
+            if (current) {
+              working = current.working;
+              yield { kind: 'working', working };
+            }
           }
           const page = await this.options.store.listEvents(conversation.id, afterSeq, PAGE_SIZE);
           while (pending.length > 0) yield pending.shift() as PoppyStreamItem;

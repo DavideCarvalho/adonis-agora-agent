@@ -755,13 +755,14 @@ export class PgVectorStore implements VectorStore {
         return read(this.db);
       }
       const tx = runner as LucidRawRunner;
-      if (iterative) {
-        await tx.rawQuery(`SELECT set_config('hnsw.iterative_scan', ?, true)`, [
-          this.iterativeScan as string,
-        ]);
-      }
-      if (this.efSearch !== undefined) {
-        await tx.rawQuery(`SELECT set_config('hnsw.ef_search', ?, true)`, [String(this.efSearch)]);
+      const settings: Array<[string, string]> = [];
+      if (iterative) settings.push(['hnsw.iterative_scan', this.iterativeScan as string]);
+      if (this.efSearch !== undefined) settings.push(['hnsw.ef_search', String(this.efSearch)]);
+      if (settings.length > 0) {
+        await tx.rawQuery(
+          `SELECT ${settings.map(() => 'set_config(?, ?, true)').join(', ')}`,
+          settings.flatMap(([name, value]) => [name, value]),
+        );
       }
       return read(tx);
     });

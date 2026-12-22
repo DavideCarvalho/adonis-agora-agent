@@ -151,6 +151,68 @@ describe('LucidAgentStore reads that stay flat in the thread length', () => {
     expect(stats).toEqual([expect.objectContaining({ toolName: 'lookup', calls: 10 })]);
   });
 
+  it('appends a message in two statements: the row with its seq, then the thread touch', async () => {
+    const thread = await store.createThread({ actor, title: 'seq' });
+    const { store: view, traffic } = await counted();
+    for (let index = 0; index < 3; index++) {
+      await view.appendMessage({
+        threadId: thread.id,
+        role: 'user',
+        content: `m${index}`,
+      });
+    }
+    expect(traffic.statements).toBe(6);
+    expect((await store.getThread(thread.id))?.messages.map((message) => message.content)).toEqual([
+      'm0',
+      'm1',
+      'm2',
+    ]);
+  });
+
+  it('updates a tool call recorded by the same store in one statement', async () => {
+    const thread = await store.createThread({ actor, title: 'cache' });
+    const message = await store.appendMessage({
+      threadId: thread.id,
+      role: 'assistant',
+      content: 'calling',
+    });
+    const { store: view, traffic } = await counted();
+    await view.recordToolCall({
+      toolCallId: 'cache-call',
+      messageId: message.id,
+      toolName: 'lookup',
+      toolType: 'read',
+      input: {},
+      status: 'auto_executed',
+      runId: 'run-cache',
+    });
+    traffic.statements = 0;
+    await view.updateToolCall({
+      toolCallId: 'cache-call',
+      runId: 'run-cache',
+      status: 'executed',
+      output: { ok: true },
+    });
+    expect(traffic.statements).toBe(1);
+    expect(await store.toolCallOutcomes(['cache-call'])).toEqual([
+      expect.objectContaining({ id: 'cache-call', status: 'executed', output: { ok: true } }),
+    ]);
+  });
+
+  it('loads a turn thread and its assistant check in one statement, plus the window', async () => {
+    const thread = await store.createThread({ actor, title: 'turn' });
+    await store.appendMessage({ threadId: thread.id, role: 'user', content: 'question' });
+    const { store: view, traffic } = await counted();
+    const page = await view.loadThreadForTurn({ threadId: thread.id, messageLimit: 50 });
+    expect(page?.title).toBe('turn');
+    expect(page?.hasAssistantMessage).toBe(false);
+    expect(traffic.statements).toBe(2);
+    await store.appendMessage({ threadId: thread.id, role: 'assistant', content: 'answer' });
+    const answered = await view.loadThreadForTurn({ threadId: thread.id, messageLimit: 50 });
+    expect(answered?.hasAssistantMessage).toBe(true);
+    expect(traffic.statements).toBe(4);
+  });
+
   it('updates a tool call reading only its key', async () => {
     const thread = await seedThread(1);
     const message = await store.appendMessage({

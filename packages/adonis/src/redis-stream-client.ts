@@ -33,15 +33,31 @@ export interface RedisStreamClient {
   expire?(key: string, seconds: number): Promise<void>;
   /**
    * OPTIONAL: RPUSH `value` onto `key`, EXPIRE it after `ttlSeconds` (skipped when `0`) and PUBLISH
-   * `message` on `channel` — in that order, in ONE round trip (a MULTI or a pipeline). What the sink
-   * writes for every frame; a client without it gets the three commands one after another. The
-   * `@adonisjs/redis` adapter provides it.
+   * `message` on `channel` — in that order, in ONE round trip (a pipeline). What the sink writes for
+   * every frame; a client without it gets the commands one after another. The `@adonisjs/redis`
+   * adapter provides it. `message` is an opaque string for the client to publish as given: the sink
+   * puts the frame in it so live subscribers can skip a read, and a client that does not understand
+   * it still publishes it verbatim.
    */
   append?(
     key: string,
     value: string,
     ttlSeconds: number,
     channel: string,
+    message: string,
+  ): Promise<void>;
+  /**
+   * OPTIONAL: finish a run in ONE round trip — SET `stateKey` to `state` (expiring after
+   * `ttlSeconds` when above `0`), EXPIRE `chunksKey` after `ttlSeconds` (skipped when `0`) and
+   * PUBLISH `message` on `channel`. A client without it gets those commands one after another. The
+   * `@adonisjs/redis` adapter provides it.
+   */
+  finish?(
+    stateKey: string,
+    state: string,
+    chunksKey: string,
+    channel: string,
+    ttlSeconds: number,
     message: string,
   ): Promise<void>;
 }

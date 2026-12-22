@@ -10,6 +10,14 @@ export interface ActionProposalWorkerOptions {
   executor: ActionProposalExecutor;
   workerId: string;
   pollIntervalMs?: number;
+  /**
+   * Cap for the idle poll interval: when a tick finds no proposal and no outcome to deliver, the
+   * wait before the next tick doubles from `pollIntervalMs` up to this value, and drops back to
+   * `pollIntervalMs` as soon as there is work. Defaults to `pollIntervalMs * 5`, capped at 5 s (so
+   * a default 1 s poll backs off to at most 5 s, and a short test poll stays short). Never below
+   * `pollIntervalMs`.
+   */
+  maxIdlePollIntervalMs?: number;
   leaseMs?: number;
   maxConcurrency?: number;
   onError?(error: unknown): void;
@@ -24,32 +32,56 @@ export interface ActionProposalWorkerOptions {
 export class ActionProposalWorker {
   private readonly leaseMs: number;
   private readonly pollIntervalMs: number;
+  private readonly maxIdlePollIntervalMs: number;
   private readonly maxConcurrency: number;
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private readonly renewals = new Set<ReturnType<typeof setInterval>>();
-  private active: Promise<void> | undefined;
+  private active: Promise<boolean> | undefined;
   constructor(private readonly options: ActionProposalWorkerOptions) {
     this.leaseMs = options.leaseMs ?? 30000;
     this.pollIntervalMs = options.pollIntervalMs ?? 1000;
     this.maxConcurrency = options.maxConcurrency ?? 1;
+    const configuredMaxIdle = options.maxIdlePollIntervalMs;
     for (const value of [this.leaseMs, this.pollIntervalMs, this.maxConcurrency])
       if (!Number.isSafeInteger(value) || value <= 0)
         throw new RangeError('Worker configuration must be positive safe integers');
+    if (
+      configuredMaxIdle !== undefined &&
+      (!Number.isSafeInteger(configuredMaxIdle) || configuredMaxIdle <= 0)
+    )
+      throw new RangeError('Worker configuration must be positive safe integers');
     if (this.pollIntervalMs >= this.leaseMs / 3)
       throw new RangeError('Worker poll interval must be below one third of lease');
+    this.maxIdlePollIntervalMs = Math.max(
+      this.pollIntervalMs,
+      configuredMaxIdle ?? Math.min(5_000, this.pollIntervalMs * 5),
+    );
     if (!options.workerId) throw new TypeError('workerId is required');
   }
   start(): void {
     if (this.timer !== undefined || this.stopped) return;
+    // Delay before the next tick after an idle tick; doubles up to `maxIdlePollIntervalMs` and
+    // resets on any work. Bounded so an idle worker stops sending its 3 SELECTs every second.
+    let idleDelay = this.pollIntervalMs;
     const tick = async () => {
       if (this.stopped) return;
+      let worked = false;
       try {
-        await this.runOnce();
+        worked = await this.runAndReport();
       } catch (error) {
         this.options.onError?.(error);
       }
-      if (!this.stopped) this.timer = setTimeout(tick, this.pollIntervalMs);
+      if (!this.stopped) {
+        let wait = this.pollIntervalMs;
+        if (worked) {
+          idleDelay = this.pollIntervalMs;
+        } else {
+          wait = idleDelay;
+          idleDelay = Math.min(this.maxIdlePollIntervalMs, idleDelay * 2);
+        }
+        this.timer = setTimeout(tick, wait);
+      }
     };
     this.timer = setTimeout(tick, 0);
   }
@@ -61,15 +93,20 @@ export class ActionProposalWorker {
     await this.active;
   }
   runOnce(): Promise<void> {
+    return this.runAndReport().then(() => {});
+  }
+  /** One tick, reporting whether it claimed a proposal or delivered an outcome. */
+  private runAndReport(): Promise<boolean> {
     if (this.active) return this.active;
-    if (this.stopped) return Promise.resolve();
+    if (this.stopped) return Promise.resolve(false);
     const task = this.tick();
     this.active = task;
     return task.finally(() => {
       if (this.active === task) this.active = undefined;
     });
   }
-  private async tick(): Promise<void> {
+  private async tick(): Promise<boolean> {
+    let worked = false;
     await this.options.store.expireActionProposals({ limit: 100 });
     const work: Promise<void>[] = [];
     for (let index = 0; index < this.maxConcurrency && !this.stopped; index++) {
@@ -78,6 +115,7 @@ export class ActionProposalWorker {
         leaseMs: this.leaseMs,
       });
       if (!proposal) break;
+      worked = true;
       work.push(this.execute(proposal));
     }
     await Promise.all(work);
@@ -87,6 +125,7 @@ export class ActionProposalWorker {
         leaseMs: this.leaseMs,
       });
       if (!delivery) break;
+      worked = true;
       const admitted = await this.options.store.admitActionProposalOutcome(delivery.lease);
       if (admitted.status === 'applied') {
         try {
@@ -97,6 +136,7 @@ export class ActionProposalWorker {
         }
       }
     }
+    return worked;
   }
   private async execute(proposal: ActionProposal): Promise<void> {
     const lease = proposal.execution?.lease;

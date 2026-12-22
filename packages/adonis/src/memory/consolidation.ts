@@ -97,6 +97,7 @@ export async function consolidateBank(
     byKey.set(unit.key, list);
   }
   const supersededIds = new Set<string>();
+  const deterministicLinks: Parameters<MemoryStore['insertLinks']>[0] = [];
   for (const group of byKey.values()) {
     if (group.length < 2) continue;
     const sorted = [...group].sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
@@ -104,20 +105,19 @@ export async function consolidateBank(
     if (!newest) continue;
     for (const older of sorted.slice(1)) {
       await deps.store.supersedeUnit(input.bankId, older.id, newest.id, newest.occurredAt);
-      await deps.store.insertLinks([
-        {
-          id: randomUUID(),
-          bankId: input.bankId,
-          fromUnitId: newest.id,
-          toUnitId: older.id,
-          linkType: 'supersedes',
-          weight: 1.0,
-        },
-      ]);
+      deterministicLinks.push({
+        id: randomUUID(),
+        bankId: input.bankId,
+        fromUnitId: newest.id,
+        toUnitId: older.id,
+        linkType: 'supersedes',
+        weight: 1.0,
+      });
       supersededIds.add(older.id);
       supersededCount++;
     }
   }
+  if (deterministicLinks.length > 0) await deps.store.insertLinks(deterministicLinks);
 
   const remainingUnits = activeUnits.filter((unit) => !supersededIds.has(unit.id));
   if (!deps.modelProvider || remainingUnits.length === 0) {
@@ -193,6 +193,7 @@ export async function consolidateBank(
 
   // 1. Apply semantic supersessions
   const rawSupersedes = Array.isArray(parsed.supersedes) ? parsed.supersedes : [];
+  const semanticLinks: Parameters<MemoryStore['insertLinks']>[0] = [];
   for (const item of rawSupersedes) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
@@ -205,19 +206,18 @@ export async function consolidateBank(
     const newerUnit = unitById.get(newerId);
     const validUntil = newerUnit?.occurredAt ?? new Date().toISOString();
     await deps.store.supersedeUnit(input.bankId, olderId, newerId, validUntil);
-    await deps.store.insertLinks([
-      {
-        id: randomUUID(),
-        bankId: input.bankId,
-        fromUnitId: newerId,
-        toUnitId: olderId,
-        linkType: 'supersedes',
-        weight: 1.0,
-      },
-    ]);
+    semanticLinks.push({
+      id: randomUUID(),
+      bankId: input.bankId,
+      fromUnitId: newerId,
+      toUnitId: olderId,
+      linkType: 'supersedes',
+      weight: 1.0,
+    });
     supersededIds.add(olderId);
     supersededCount++;
   }
+  if (semanticLinks.length > 0) await deps.store.insertLinks(semanticLinks);
 
   // 2. Apply entity summaries
   const rawEntitySummaries = Array.isArray(parsed.entitySummaries) ? parsed.entitySummaries : [];

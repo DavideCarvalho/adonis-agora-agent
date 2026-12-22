@@ -198,17 +198,25 @@ describe('PgVectorStore iterative scan', () => {
     await store.search([1, 0, 0], { topK: 2 });
     await store.search([1, 0, 0], { topK: 2 });
 
-    expect(db.calls.map((call) => [call.tx, flat(call.sql).slice(0, 44)])).toEqual([
-      [false, 'SELECT extversion FROM pg_extension WHERE ex'],
-      [true, "SELECT set_config('hnsw.iterative_scan', ?, "],
-      [true, "SELECT set_config('hnsw.ef_search', ?, true)"],
-      [true, 'SELECT id AS id, text AS text, source AS sou'],
-      [true, "SELECT set_config('hnsw.iterative_scan', ?, "],
-      [true, "SELECT set_config('hnsw.ef_search', ?, true)"],
-      [true, 'SELECT id AS id, text AS text, source AS sou'],
+    expect(db.calls.map((call) => [call.tx, flat(call.sql).slice(0, 28)])).toEqual([
+      [false, 'SELECT extversion FROM pg_ex'],
+      [true, 'SELECT set_config(?, ?, true'],
+      [true, 'SELECT id AS id, text AS tex'],
+      [true, 'SELECT set_config(?, ?, true'],
+      [true, 'SELECT id AS id, text AS tex'],
     ]);
-    expect(db.calls[1]!.bindings).toEqual(['relaxed_order']);
-    expect(db.calls[2]!.bindings).toEqual(['80']);
+    expect(db.calls[1]!.bindings).toEqual([
+      'hnsw.iterative_scan',
+      'relaxed_order',
+      'hnsw.ef_search',
+      '80',
+    ]);
+    expect(db.calls[3]!.bindings).toEqual([
+      'hnsw.iterative_scan',
+      'relaxed_order',
+      'hnsw.ef_search',
+      '80',
+    ]);
   });
 
   it('skips it on pgvector < 0.8 and on a runner without transactions', async () => {

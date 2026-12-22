@@ -307,6 +307,76 @@ describe('RedisTokenStreamSink round trips', () => {
     await writer.end();
     expect((await followed).length).toBe(30);
     expect(reader.calls.get).toBe(1);
+    // Initial read and the final drain on `end` — not one LRANGE per live frame: the published
+    // payload carried each frame, chained by write id.
+    expect(reader.calls.lrange).toBe(2);
+  });
+
+  it('yields live frames from publish payloads without reading the list per frame', async () => {
+    const server = new FakeRedisServer();
+    const reader = countingClient(server);
+    const followed = collect(new RedisTokenStreamSink(reader.client).subscribe('run-payload'));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const writer = new RedisTokenStreamSink(server.client()).open('run-payload');
+    for (let index = 0; index < 20; index++) await writer.write(stepFrame(index));
+    await writer.end();
+    expect((await followed).length).toBe(20);
+    expect(reader.calls.lrange).toBe(2);
+  });
+
+  it('falls back to reading the list when an older writer publishes a plain chunk message', async () => {
+    const server = new FakeRedisServer();
+    const sink = new RedisTokenStreamSink(server.client());
+    const iterator = sink.subscribe('run-legacy-writer')[Symbol.asyncIterator]();
+    // Wait for the initial empty read, then simulate an old replica: plain JSON element, plain
+    // `chunk` publish (no frame payload), then `end`.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const list = server.lists.get('agent:stream:run-legacy-writer:chunks') ?? [];
+    list.push(JSON.stringify(text('old')));
+    server.lists.set('agent:stream:run-legacy-writer:chunks', list);
+    for (const handler of server.subs.get('agent:stream:run-legacy-writer') ?? []) handler('chunk');
+    expect(await settlesSoon(iterator.next())).toEqual({ done: false, value: text('old') });
+    list.push(JSON.stringify(text('!')));
+    server.values.set('agent:stream:run-legacy-writer:state', 'ended');
+    for (const handler of server.subs.get('agent:stream:run-legacy-writer') ?? []) handler('end');
+    expect(await settlesSoon(iterator.next())).toEqual({ done: false, value: text('!') });
+    expect(await settlesSoon(iterator.next())).toEqual({ done: true, value: undefined });
+  });
+
+  it('refreshes the chunks TTL on the first frame and at most once per half TTL', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const server = new FakeRedisServer();
+      const expirations: string[] = [];
+      const inner = server.client();
+      const client: RedisStreamClient = {
+        ...inner,
+        expire: async (key, seconds) => {
+          expirations.push(key);
+          await inner.expire?.(key, seconds);
+        },
+      };
+      const sink = new RedisTokenStreamSink(client, { ttlSeconds: 120 });
+      const writer = sink.open('run-ttl-cadence');
+      await writer.write(stepFrame(0));
+      await writer.write(stepFrame(1));
+      expect(expirations).toEqual(['agent:stream:run-ttl-cadence:chunks']);
+      // Half of 120 s is 60 s: past it, the next frame refreshes the TTL again.
+      vi.setSystemTime(1_000_000 + 61_000);
+      await writer.write(stepFrame(2));
+      expect(expirations).toEqual([
+        'agent:stream:run-ttl-cadence:chunks',
+        'agent:stream:run-ttl-cadence:chunks',
+      ]);
+      await writer.end();
+      expect(expirations.slice(-2)).toEqual([
+        'agent:stream:run-ttl-cadence:state',
+        'agent:stream:run-ttl-cadence:chunks',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -425,22 +495,39 @@ describe('RedisTokenStreamSink subscriber', () => {
 });
 
 describe('the @adonisjs/redis adapter of tokenSinks.redis()', () => {
-  it('writes each frame as one MULTI — push, TTL and publish in a single round trip', async () => {
+  it('writes each frame as one pipeline — push, TTL and publish in a single round trip', async () => {
     const sent: string[] = [];
+    const pipelines: string[][] = [];
     const lists = new Map<string, string[]>();
-    const multi = () => {
+    const pipeline = () => {
       const queued: (() => void)[] = [];
+      const commands: string[] = [];
       const chain = {
         rpush: (key: string, value: string) => {
+          commands.push('rpush');
           queued.push(() => {
             lists.set(key, [...(lists.get(key) ?? []), value]);
           });
           return chain;
         },
-        expire: () => chain,
-        publish: () => chain,
+        set: () => {
+          commands.push('set');
+          queued.push(() => {});
+          return chain;
+        },
+        expire: () => {
+          commands.push('expire');
+          queued.push(() => {});
+          return chain;
+        },
+        publish: () => {
+          commands.push('publish');
+          queued.push(() => {});
+          return chain;
+        },
         exec: async () => {
-          sent.push('multi');
+          sent.push('pipeline');
+          pipelines.push(commands);
           for (const run of queued) run();
           return queued.map(() => [null, 1] as [null, number]);
         },
@@ -466,7 +553,7 @@ describe('the @adonisjs/redis adapter of tokenSinks.redis()', () => {
         sent.push('expire');
         return 1;
       },
-      multi,
+      pipeline,
     };
     const app = {
       container: { make: async () => ({ connection: () => ({ ioConnection: io }) }) },
@@ -474,7 +561,65 @@ describe('the @adonisjs/redis adapter of tokenSinks.redis()', () => {
     const sink = await tokenSinks.redis()({ app } as never);
     const writer = await (sink as TokenStreamSink).open('run-io');
     for (let index = 0; index < 3; index++) await writer.write(stepFrame(index));
-    expect(sent).toEqual(['multi', 'multi', 'multi']);
+    await writer.end();
+    expect(sent).toEqual(['pipeline', 'pipeline', 'pipeline', 'pipeline']);
+    expect(pipelines[0]).toEqual(['rpush', 'expire', 'publish']);
+    expect(pipelines[1]).toEqual(['rpush', 'publish']);
+    expect(pipelines[3]).toEqual(['set', 'expire', 'publish']);
     expect(lists.get('agent:stream:run-io:chunks')).toHaveLength(3);
+  });
+
+  it('shares one duplicated subscriber connection across concurrent subscriptions', async () => {
+    let duplicates = 0;
+    let quits = 0;
+    const lists = new Map<string, string[]>();
+    const io = {
+      rpush: async () => 1,
+      lrange: async (key: string) => lists.get(key) ?? [],
+      set: async () => {},
+      get: async () => null,
+      publish: async () => 0,
+      del: async () => 0,
+      expire: async () => 1,
+      pipeline,
+      duplicate: () => {
+        duplicates += 1;
+        return {
+          on: () => {},
+          off: () => {},
+          subscribe: async () => {},
+          unsubscribe: async () => {},
+          quit: async () => {
+            quits += 1;
+          },
+        };
+      },
+    };
+    function pipeline() {
+      const chain = {
+        rpush: () => chain,
+        set: () => chain,
+        expire: () => chain,
+        publish: () => chain,
+        exec: async () => [[null, 1]] as [null, number][],
+      };
+      return chain;
+    }
+    lists.set('agent:stream:run-a:chunks', [JSON.stringify(text('a'))]);
+    const app = {
+      container: { make: async () => ({ connection: () => ({ ioConnection: io }) }) },
+    };
+    const sink = (await tokenSinks.redis()({ app } as never)) as TokenStreamSink;
+    const first = sink.subscribe('run-a')[Symbol.asyncIterator]();
+    expect((await first.next()).value).toEqual(text('a'));
+    const second = sink.subscribe('run-b')[Symbol.asyncIterator]();
+    const waiting = second.next();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(duplicates).toBe(1);
+    expect(quits).toBe(0);
+    expect(await settlesSoon(Promise.all([waiting, second.return?.(), first.return?.()]))).not.toBe(
+      'pending',
+    );
+    expect(quits).toBe(1);
   });
 });
