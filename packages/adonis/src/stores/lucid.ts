@@ -66,7 +66,7 @@ import {
   hasToolCallIdColumn,
   rowsOf,
 } from './lucid-schema.js';
-import { portableSql } from './sql-dialect.js';
+import { dialectOf, portableSql } from './sql-dialect.js';
 import { withStoreTransaction } from './sqlite-transactions.js';
 import { tenantPredicate } from './tenant-sql.js';
 
@@ -334,6 +334,10 @@ const TURN_MESSAGE_COLUMNS = [
   'created_at',
 ] as const;
 
+function isPostgresStore(db: unknown): boolean {
+  return /postgres|pg|redshift/i.test(dialectOf(db));
+}
+
 /**
  * A production-grade, persistent {@link AgentStore} backed by AdonisJS **Lucid** (Knex) over the five
  * agent tables (threads, messages, tool calls, token usage, model pricing). JSON payloads are stored
@@ -516,6 +520,37 @@ export class LucidAgentStore
 
   async loadThreadForTurn(query: ThreadTurnQuery): Promise<ThreadTurnPage | null> {
     await this.init();
+    if (isPostgresStore(this.db)) {
+      const columns = [...TURN_MESSAGE_COLUMNS, ...(this.sentAtColumns ? ['sent_at'] : [])];
+      const windowColumns = ['seq', ...columns];
+      const limit = query.messageLimit;
+      const limitSql = limit !== undefined ? ` LIMIT ${Math.max(0, Math.trunc(limit))}` : '';
+      const sql =
+        `WITH t AS (SELECT "title", ` +
+        `EXISTS (SELECT 1 FROM ${this.tablesSql.messages} m ` +
+        `WHERE m."thread_id" = t."id" AND m."role" = 'assistant') AS "has_assistant" ` +
+        `FROM ${this.tablesSql.threads} t WHERE t."id" = ? AND t."deleted_at" IS NULL LIMIT 1), ` +
+        `w AS (SELECT ${windowColumns.map((column) => `w0."${column}"`).join(', ')} ` +
+        `FROM ${this.tablesSql.messages} w0 WHERE w0."thread_id" = ? ` +
+        `ORDER BY w0."seq" DESC, w0."created_at" DESC, w0."id" DESC${limitSql}), ` +
+        `agg AS (SELECT COALESCE(json_agg(row_to_json(w) ORDER BY w."seq" ASC, w."created_at" ASC, w."id" ASC), '[]'::json) AS "messages" FROM w) ` +
+        `SELECT t."title" AS "title", t."has_assistant" AS "has_assistant", agg."messages" AS "messages" ` +
+        `FROM t CROSS JOIN agg`;
+      const rows = rowsOf(
+        await this.db.rawQuery(portableSql(this.db, sql), [query.threadId, query.threadId]),
+      );
+      const row = rows[0];
+      if (row === undefined) return null;
+      const rawMessages =
+        typeof row.messages === 'string' ? JSON.parse(row.messages) : row.messages;
+      return {
+        title: String(row.title),
+        hasAssistantMessage: row.has_assistant === true || Number(row.has_assistant) > 0,
+        messages: Array.isArray(rawMessages)
+          ? rawMessages.map((message) => rowToMessage(message as Record<string, unknown>))
+          : [],
+      };
+    }
     // The thread row and whether it has an assistant message in one statement: one read instead
     // of a SELECT for the thread, another for the assistant check, then the window below.
     const rows = rowsOf(
@@ -1030,24 +1065,45 @@ export class LucidAgentStore
     let next = 0;
     for (const column of columns) {
       if (column === 'seq') {
-        selectList.push('COALESCE(MAX("seq"), 0) + 1');
+        selectList.push('__SEQ__');
       } else {
         selectList.push('?');
         bindings.push(values[next]);
         next += 1;
       }
     }
-    bindings.push(input.threadId);
-    await this.db.rawQuery(
-      portableSql(
-        this.db,
-        `INSERT INTO ${this.tablesSql.messages} (${quoted}) ` +
-          `SELECT ${selectList.join(', ')} FROM ${this.tablesSql.messages} WHERE "thread_id" = ?`,
-      ),
-      bindings,
-    );
-    // Keep the thread's `updated_at` in step so list ordering reflects the latest activity.
-    await this.db.from(this.tables.threads).where('id', input.threadId).update({ updated_at: now });
+    if (isPostgresStore(this.db)) {
+      // One statement writes the message and advances the thread's `updated_at`.
+      const cteSelect = selectList.map((value) => (value === '__SEQ__' ? 'n."seq"' : value));
+      await this.db.rawQuery(
+        portableSql(
+          this.db,
+          `WITH n AS (SELECT COALESCE(MAX("seq"), 0) + 1 AS "seq" ` +
+            `FROM ${this.tablesSql.messages} WHERE "thread_id" = ?), ` +
+            `ins AS (INSERT INTO ${this.tablesSql.messages} (${quoted}) ` +
+            `SELECT ${cteSelect.join(', ')} FROM n RETURNING 1) ` +
+            `UPDATE ${this.tablesSql.threads} SET "updated_at" = ? WHERE "id" = ?`,
+        ),
+        [input.threadId, ...bindings, now, input.threadId],
+      );
+    } else {
+      const normalSelect = selectList.map((value) =>
+        value === '__SEQ__' ? 'COALESCE(MAX("seq"), 0) + 1' : value,
+      );
+      await this.db.rawQuery(
+        portableSql(
+          this.db,
+          `INSERT INTO ${this.tablesSql.messages} (${quoted}) ` +
+            `SELECT ${normalSelect.join(', ')} FROM ${this.tablesSql.messages} WHERE "thread_id" = ?`,
+        ),
+        [...bindings, input.threadId],
+      );
+      // Keep the thread's `updated_at` in step so list ordering reflects the latest activity.
+      await this.db
+        .from(this.tables.threads)
+        .where('id', input.threadId)
+        .update({ updated_at: now });
+    }
     return {
       id,
       role: input.role,
