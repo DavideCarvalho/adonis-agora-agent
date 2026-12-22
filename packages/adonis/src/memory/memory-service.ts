@@ -585,6 +585,32 @@ export class MemoryService {
     return deleted.length;
   }
 
+  /**
+   * Replaces what a document said. Entities only its old version mentioned go with it, and when the
+   * new one says nothing, so do the mental models built from the old (otherwise the consolidation
+   * that follows rewrites them).
+   */
+  async #replaceDocument(
+    bankId: string,
+    documentId: string,
+    units: Array<Omit<MemoryUnit, 'createdAt' | 'updatedAt' | 'deletedAt'>>,
+  ): Promise<{ units: MemoryUnit[]; entityIds: string[] }> {
+    const old = (
+      await this.#store.listUnits({ bankId, documentId, includeSuperseded: true, limit: 10_000 })
+    ).items;
+    const entityIds = await this.#entitiesOf(
+      bankId,
+      old.map((unit) => unit.id),
+    );
+    const replaced = await this.#store.replaceDocumentUnits(bankId, documentId, units);
+    await this.#dropVectors(bankId, replaced.removedIds);
+    if (units.length === 0 && old.length > 0) {
+      await this.#store.pruneEntities?.(bankId, entityIds);
+      await this.#dropModelsBuiltFrom(bankId, old);
+    }
+    return { units: replaced.units, entityIds };
+  }
+
   async #entitiesOf(bankId: string, unitIds: readonly string[]): Promise<string[]> {
     if (unitIds.length === 0 || !this.#store.pruneEntities) return [];
     return (await this.#store.entityIdsOfUnits?.(bankId, unitIds)) ?? [];
@@ -776,7 +802,9 @@ export class MemoryService {
   ): Promise<{ bank: MemoryBank; tenantId: string | null }> {
     let bank = await this.#store.upsertBank({ id: bankId, ...input.bank });
     if (input.tenantId != null && bank.tenantId === null) {
-      bank = await this.#store.upsertBank({ id: bankId, tenantId: input.tenantId });
+      if (this.#store.claimBank) await this.#store.claimBank(bankId, input.tenantId);
+      else await this.#store.upsertBank({ id: bankId, tenantId: input.tenantId });
+      bank = (await this.#store.getBank(bankId)) ?? bank;
     }
     return { bank, tenantId: input.tenantId !== undefined ? input.tenantId : bank.tenantId };
   }
@@ -996,8 +1024,7 @@ export class MemoryService {
     if (extracted.facts.length === 0) {
       // The new version of the document says nothing worth keeping: neither does the old one now.
       if (documentId) {
-        const { removedIds } = await this.#store.replaceDocumentUnits(bankId, documentId, []);
-        await this.#dropVectors(bankId, removedIds);
+        await this.#replaceDocument(bankId, documentId, []);
       }
       if (input.idempotencyKey) {
         await this.#store.recordIngest(bankId, input.idempotencyKey, documentId);
@@ -1109,10 +1136,11 @@ export class MemoryService {
       });
 
     let savedUnits: MemoryUnit[];
+    let oldEntityIds: string[] = [];
     if (documentId) {
-      const replaced = await this.#store.replaceDocumentUnits(bankId, documentId, unitPayloads);
-      await this.#dropVectors(bankId, replaced.removedIds);
+      const replaced = await this.#replaceDocument(bankId, documentId, unitPayloads);
       savedUnits = replaced.units;
+      oldEntityIds = replaced.entityIds;
     } else {
       savedUnits = await this.#store.insertUnits(unitPayloads);
     }
@@ -1123,7 +1151,7 @@ export class MemoryService {
       extracted.entities.length > 0
         ? await this.#store.upsertEntities(
             bankId,
-            bank.tenantId,
+            tenantId,
             extracted.entities.map((ent) => ({
               canonicalName: ent.name,
               entityType: ent.type,
@@ -1141,7 +1169,15 @@ export class MemoryService {
       }
     }
 
-    const unitEntityPairs: Array<{ unitId: string; entityId: string; role?: string }> = [];
+    const aliasesOf = new Map(
+      extracted.entities.map((entity) => [entity.name.toLowerCase(), entity.aliases]),
+    );
+    const unitEntityPairs: Array<{
+      unitId: string;
+      entityId: string;
+      role?: string;
+      names: string[];
+    }> = [];
     const unitsByEntity = new Map<string, string[]>();
 
     for (let i = 0; i < extracted.facts.length; i++) {
@@ -1151,7 +1187,12 @@ export class MemoryService {
       for (const entName of fact.entities) {
         const matched = entityByLower.get(entName.toLowerCase());
         if (!matched) continue;
-        unitEntityPairs.push({ unitId: unit.id, entityId: matched.id, role: 'mentioned' });
+        unitEntityPairs.push({
+          unitId: unit.id,
+          entityId: matched.id,
+          role: 'mentioned',
+          names: [entName, ...(aliasesOf.get(entName.toLowerCase()) ?? [])],
+        });
         const list = unitsByEntity.get(matched.id) ?? [];
         list.push(unit.id);
         unitsByEntity.set(matched.id, list);
@@ -1161,6 +1202,8 @@ export class MemoryService {
     if (unitEntityPairs.length > 0) {
       await this.#store.linkUnitEntities(bankId, unitEntityPairs);
     }
+    // After the new links, so an entity both versions mention is kept.
+    if (oldEntityIds.length > 0) await this.#store.pruneEntities?.(bankId, oldEntityIds);
 
     // Persist explicit extracted links + entity co-mention links
     const linksToInsert: Array<Omit<MemoryLink, 'createdAt'>> = [];

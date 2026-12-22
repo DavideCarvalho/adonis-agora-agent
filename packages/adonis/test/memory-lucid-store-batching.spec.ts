@@ -93,16 +93,24 @@ describe('LucidMemoryStore batched writes (statement counts)', () => {
     traffic.statements = 0;
     await store.linkUnitEntities(
       'bank-a',
-      entities.map((entity, index) => ({ unitId: `u-${index}`, entityId: entity.id })),
+      entities.map((entity, index) => ({
+        unitId: `u-${index}`,
+        entityId: entity.id,
+        names: [entity.canonicalName],
+      })),
     );
-    expect(traffic.statements).toBe(2);
+    expect(traffic.statements).toBe(3);
 
     traffic.statements = 0;
     await store.linkUnitEntities(
       'bank-a',
-      entities.map((entity, index) => ({ unitId: `u-${index}`, entityId: entity.id })),
+      entities.map((entity, index) => ({
+        unitId: `u-${index}`,
+        entityId: entity.id,
+        names: [entity.canonicalName],
+      })),
     );
-    expect(traffic.statements).toBe(1);
+    expect(traffic.statements).toBe(2);
   });
 
   it('stamps embeddings with one CASE update per chunk', async () => {
@@ -136,6 +144,7 @@ describe('LucidMemoryStore batched writes (statement counts)', () => {
     expect(traffic.statements).toBe(2);
 
     traffic.statements = 0;
+    // Also reads the names units use for the entities found.
     const updated = await store.upsertEntities(
       'bank-a',
       null,
@@ -146,7 +155,7 @@ describe('LucidMemoryStore batched writes (statement counts)', () => {
         seenAt: '2026-12-02T10:00:00.000Z',
       })),
     );
-    expect(traffic.statements).toBe(2);
+    expect(traffic.statements).toBe(3);
     expect(updated[0]?.mentionCount).toBe(2);
   });
 

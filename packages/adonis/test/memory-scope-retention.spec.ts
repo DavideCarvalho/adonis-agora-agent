@@ -138,6 +138,66 @@ describe.each([
     ]);
   });
 
+  it('a name only another audience uses is never shown, not even as an alias', async () => {
+    const reply = (facts: unknown[], entities: unknown[]) => ({
+      text: JSON.stringify({ facts, entities }),
+      toolCalls: [],
+      usage: { inputTokens: 1, outputTokens: 1 },
+    });
+    const prompts: string[] = [];
+    let next: ReturnType<typeof reply>;
+    const memory = new MemoryService({
+      store: await makeStore(),
+      modelProvider: {
+        runTurn: async ({ system, messages }) => {
+          if (!system.includes('consolidation engine')) return next;
+          prompts.push(String(messages[0]!.content));
+          return reply([], []);
+        },
+      },
+    });
+    const zoe = (name: string, aliases: string[], content: string) =>
+      reply([{ kind: 'world', content, entities: [name] }], [{ name, type: 'person', aliases }]);
+
+    // The private fact names the entity; the public one reaches it through the alias they share.
+    next = zoe('Zoe Patient', ['Zoe', 'Case 7'], 'Zoe is ill');
+    await memory.retain({ bankId: 'b', content: 'x', scopeTags: ada });
+    next = zoe('Zoe', [], 'Zoe opens the office');
+    const { units } = await memory.retain({ bankId: 'b', content: 'y' });
+    expect(await memory.listEntities('b')).toHaveLength(1);
+
+    const seen = async (query: string, allowedTags: string[]) => {
+      const result = await memory.recall({ bankId: 'b', query, scopeFilter: { allowedTags } });
+      return result.matchedEntities.map((e) => [e.canonicalName, ...e.aliases.toSorted()]);
+    };
+    expect(await seen('Zoe', ['user:bo'])).toEqual([['Zoe']]);
+    expect(await seen('Case 7', ['user:bo'])).toEqual([]);
+    expect(await seen('Case 7', ada)).toEqual([['Zoe Patient', 'Case 7', 'Zoe']]);
+    const hits = await memory.recall({ bankId: 'b', query: 'office' });
+    expect(hits.hits[0]?.entities).toEqual(['Zoe']);
+    await memory.consolidate({ bankId: 'b', scopeTags: [] });
+    expect(prompts[0]).toContain('Zoe');
+    expect(prompts[0]).not.toContain('Patient');
+
+    // Erasing the private fact erases the names only it used.
+    await memory.forgetByTag({ tag: 'user:ada' });
+    const [left] = await memory.listEntities('b');
+    expect([left?.canonicalName, left?.aliases]).toEqual(['Zoe', []]);
+    await memory.forget({ bankId: 'b', unitId: units[0]!.id });
+    expect(await memory.listEntities('b')).toEqual([]);
+  });
+
+  it('matches entity names as whole words', async () => {
+    const memory = new MemoryService({ store: await makeStore(), modelProvider: scriptedModel() });
+    await memory.retain({ bankId: 'b', content: 'Ana: prefere café\nGPT-4o: é o modelo atual' });
+    const named = async (query: string) =>
+      (await memory.recall({ bankId: 'b', query })).matchedEntities.map((e) => e.canonicalName);
+    expect(await named('o que houve na semana passada?')).toEqual([]);
+    expect(await named('o que a Ana prefere?')).toEqual(['Ana']);
+    expect(await named("ana's coffee, ÁNA/Bo")).toEqual(['Ana']);
+    expect(await named('ainda usamos o gpt-4o?')).toEqual(['GPT-4o']);
+  });
+
   it('consolidating the same key under other tags keeps both facts', async () => {
     const memory = new MemoryService({ store: await makeStore() });
     const fact = (who: string, occurredAt: string) =>
@@ -191,6 +251,27 @@ describe.each([
     await memory.retain({ bankId: 'b', documentId: 'd', content: 'Ada: likes tea' });
     await memory.retain({ bankId: 'b', documentId: 'd', content: 'nothing here' });
     expect((await memory.listUnits({ bankId: 'b' })).total).toBe(0);
+  });
+
+  it('an emptied document takes its mental models and entities with it', async () => {
+    const memory = new MemoryService({ store: await makeStore(), modelProvider: scriptedModel() });
+    const retain = (content: string) =>
+      memory.retain({ bankId: 'b', documentId: 'd', content, consolidate: true });
+    await retain('Ada: likes tea');
+    expect(await memory.listMentalModels('b')).toHaveLength(1);
+    await retain('Bo: likes milk');
+    expect((await memory.listEntities('b')).map((e) => e.canonicalName)).toEqual(['Bo']);
+    await retain('nothing here');
+    expect(await memory.listMentalModels('b')).toEqual([]);
+    expect(await memory.listEntities('b')).toEqual([]);
+  });
+
+  it('parallel first writes of two tenants leave the bank with one of them', async () => {
+    const store = await makeStore();
+    await store.upsertBank({ id: 'b' });
+    await store.claimBank!('b', 't1');
+    await store.claimBank!('b', 't2');
+    expect((await store.getBank('b'))?.tenantId).toBe('t1');
   });
 
   it('a document retained without a source stays forgotten', async () => {
@@ -340,6 +421,18 @@ it('upgrading a table scopes what was consolidated before models had tags', asyn
   await model('open', 'auto', true);
   await model('mixed', 'auto', true);
   await model('mixed', 'manual', false);
+  const [solo, shared] = await seed.upsertEntities('mixed', null, [
+    { canonicalName: 'Solo', entityType: 'person', aliases: ['S.'], seenAt: '2026-01-01' },
+    { canonicalName: 'Shared', entityType: 'person', aliases: ['Secret'], seenAt: '2026-01-01' },
+  ]);
+  const { unit: open } = await memory.remember({ bankId: 'mixed', key: 'o', content: 'Open' });
+  const [tagged] = (await memory.listUnits({ bankId: 'mixed', key: 'k' })).items;
+  await seed.linkUnitEntities('mixed', [
+    { unitId: tagged!.id, entityId: solo!.id },
+    { unitId: tagged!.id, entityId: shared!.id },
+    { unitId: open.id, entityId: shared!.id },
+  ]);
+  await db.rawQuery('DROP TABLE agent_memory_entity_name');
   await db.rawQuery('ALTER TABLE agent_memory_mental_model DROP COLUMN scope_tags');
 
   // Another runner object: provisioning is remembered per runner.
@@ -358,6 +451,13 @@ it('upgrading a table scopes what was consolidated before models had tags', asyn
     query: 'text',
   });
   expect(hits.hits.map((hit) => hit.sourceId)).toEqual(['manual']);
+  // A name kept where one audience uses the entity; where two do, nobody can say whose it was.
+  const names = (allowedTags: string[]) =>
+    new MemoryService({ store: upgraded })
+      .recall({ bankId: 'mixed', query: 'Solo S. Shared Secret', scopeFilter: { allowedTags } })
+      .then((result) => result.matchedEntities.map((entity) => entity.canonicalName));
+  expect(await names(ada)).toEqual(['Solo']);
+  expect(await names(['user:bo'])).toEqual([]);
 });
 
 it('units the caller cannot see do not use up the time search', async () => {

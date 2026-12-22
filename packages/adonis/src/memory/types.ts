@@ -110,6 +110,17 @@ export interface MemoryEntity {
   mentionCount: number;
 }
 
+/** A name one unit uses for an entity. Which units use a name decides who may see it. */
+export interface MemoryEntityMention {
+  entityId: string;
+  unitId: string;
+  name: string;
+  /** `name` as names are compared (see `normalizeEntityName`). */
+  normalized: string;
+  /** The name in the fact itself, not an alias given beside it. */
+  primary: boolean;
+}
+
 export interface MemoryLink {
   id: string;
   bankId: string;
@@ -565,7 +576,13 @@ export interface MemoryStore {
 
   linkUnitEntities(
     bankId: string,
-    entries: Array<{ unitId: string; entityId: string; role?: string }>,
+    entries: Array<{
+      unitId: string;
+      entityId: string;
+      role?: string;
+      /** The names the unit uses for the entity, the one in the fact first (default: its name). */
+      names?: readonly string[];
+    }>,
   ): Promise<void>;
   getUnitEntityNames(bankId: string, unitIds: readonly string[]): Promise<Map<string, string[]>>;
   getUnitIdsByEntityIds(bankId: string, entityIds: readonly string[]): Promise<string[]>;
@@ -597,9 +614,28 @@ export interface MemoryStore {
     scopeTags?: readonly string[] | null,
   ): Promise<boolean>;
 
+  /**
+   * The names units use for entities: those of `unitIds`, or the units a caller may see that use one
+   * of `normalized`. A store without it is matched on canonical names only, from `listEntities`.
+   */
+  entityMentions?(input: {
+    bankId: string;
+    unitIds?: readonly string[];
+    normalized?: readonly string[];
+    tenantId?: string | null | undefined;
+    scopeFilter?: RecallScopeFilter | undefined;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<MemoryEntityMention[]>;
+  getEntitiesByIds?(bankId: string, ids: readonly string[]): Promise<MemoryEntity[]>;
+  /** Gives a bank without a tenant to `tenantId`; one that has a tenant keeps it. */
+  claimBank?(bankId: string, tenantId: string): Promise<void>;
   /** Entities these units mention. Needed, with `pruneEntities`, to forget names too. */
   entityIdsOfUnits?(bankId: string, unitIds: readonly string[]): Promise<string[]>;
-  /** Of these entities, deletes those no unit mentions and clears the summary of the others. */
+  /**
+   * Of these entities, deletes those no unit mentions; the others keep only the names their
+   * remaining units use, and lose their summary.
+   */
   pruneEntities?(bankId: string, entityIds: readonly string[]): Promise<void>;
 }
 

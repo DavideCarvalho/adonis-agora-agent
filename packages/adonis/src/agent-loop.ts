@@ -4423,8 +4423,9 @@ async function runAgentTurn<TOutput = unknown>(
             if (msg.role === 'user') turnStart = lines.length;
             lines.push(`${msg.role === 'user' ? 'User' : 'Assistant'}: ${text}`);
           }
-          const answer = `Assistant: ${lastText.trim()}`;
-          if (lines.at(-1) !== answer) lines.push(answer);
+          // What this turn already stored of its answer is in `lastText`.
+          if (lines.length > 0) lines.length = turnStart + 1;
+          lines.push(`Assistant: ${lastText.trim()}`);
           const debounceMs =
             mode === 'debounced' ? (sm.config.debounceMs ?? sm.service.defaultDebounceMs) : 0;
           // Each stretch of the conversation is its own document, so only the one(s) this turn

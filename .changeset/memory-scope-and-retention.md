@@ -7,7 +7,7 @@ Structured memory: tags now cover everything derived from tagged facts, and fact
 **Privacy**
 
 - Consolidation works on one group of `scopeTags` at a time. Mental models carry the tags of their units and follow the reader's `scopeFilter`, and a fact no longer supersedes one with the same `key` and other tags. In banks that have tagged units, mental models consolidated by an earlier version are hidden, except from `scopeFilter: 'all'`, until consolidation writes them again. Adds the `agent_memory_mental_model.scope_tags` column (created at boot).
-- `matchedEntities` names only entities mentioned by a unit the reader can see, and tagged facts no longer write entity summaries.
+- Each unit records the names it uses for an entity (new table `agent_memory_entity_name`, created and filled at boot). A reader only sees, and matches, names and aliases used by units they can see; tagged facts no longer write entity summaries; and forgetting a fact erases the names only it used. Names match whole words, so "Ana" is no longer found in "semana". `hit.entities` has the names as each fact wrote them.
 - `forgetByTag` also deletes mental models with the tag. `forget` deletes the consolidated mental models built from the unit. Both delete the entities nothing else mentions.
 - A document retained without a `source` has the source type `document`, so facts forgotten from it stay forgotten.
 

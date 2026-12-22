@@ -141,7 +141,7 @@ Take the ids from the `actor`, never from the message or anything the model wrot
 ## Mental models and entities
 
 - **Mental models** follow the same rule as units. Consolidation never mixes audiences: it summarizes each group of tags on its own, and the result carries those tags.
-- **Entities** have no tags. A recall names one in `matchedEntities` only if the reader can see a unit that mentions it. `listEntities` and `listMentalModels` are administrative reads and return everything.
+- **Entities** are shared by the bank, but their names are not: a reader only matches and sees the names and aliases used by units they can see. `listEntities` and `listMentalModels` are administrative reads and return everything.
 
 <Callout type="info" title="Upgrading from 1.4">
 Mental models used to be built from the whole bank, without tags. In a bank that has tagged units, the ones consolidation wrote are now hidden from every recall except `'all'`, until it writes them again. Hand-written ones (`autoRefresh: false`) and banks without tags are not affected.

@@ -183,7 +183,7 @@ describe('agent loop with structured memory', () => {
 
   it('a recall that fails does not take the turn down', async () => {
     const { store, service } = await seeded();
-    store.listEntities = async () => {
+    store.entityMentions = async () => {
       throw new Error('database hiccup');
     };
     const { result, model } = await turn(service, scoped, 'quantos capítulos?');

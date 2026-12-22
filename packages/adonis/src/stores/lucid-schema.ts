@@ -642,7 +642,7 @@ async function makeNullable(
  * failure, a lock timeout, and a typo, leaving a schema that is still wrong and a migration that
  * reported success.
  */
-async function hasColumn(
+export async function hasColumn(
   db: LucidRawRunner,
   table: string,
   column: string,

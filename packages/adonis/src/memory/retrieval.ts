@@ -2,6 +2,7 @@ import { keywordTerms } from '../rag/lexical-query.js';
 import { cosineSimilarity } from '../rag/memory-vector-store.js';
 import { type EmbeddingProvider, embedCountingUsage } from '../spi/embedding-provider.js';
 import type { Reranker } from '../spi/reranker.js';
+import { entityAsMentioned, nameCandidates, normalizeEntityName } from './entity-names.js';
 import {
   type MemoryBudget,
   type MemoryEntity,
@@ -113,23 +114,17 @@ function normalizeForMatch(value: string): string {
     .toLowerCase();
 }
 
-/** Matches entities mentioned by canonical name or alias inside `query`. */
+/** The entities whose canonical name or alias is in `query`, as whole words. */
 export function matchQueryEntities(
   query: string,
   entities: readonly MemoryEntity[],
 ): MemoryEntity[] {
-  const normalizedQuery = normalizeForMatch(query);
-  if (!normalizedQuery.trim()) return [];
-  const matched: MemoryEntity[] = [];
-  for (const entity of entities) {
-    const names = [entity.canonicalName, ...entity.aliases]
-      .map(normalizeForMatch)
-      .filter((name) => name.length >= 2);
-    if (names.some((name) => normalizedQuery.includes(name))) {
-      matched.push(entity);
-    }
-  }
-  return matched;
+  const candidates = new Set(nameCandidates(query));
+  return entities.filter((entity) =>
+    [entity.canonicalName, ...entity.aliases].some((name) =>
+      candidates.has(normalizeEntityName(name)),
+    ),
+  );
 }
 
 /** BM25-style IDF-weighted lexical match over candidate texts using `keywordTerms`. */
@@ -207,6 +202,57 @@ export interface HybridRecallDeps {
   now?: () => Date;
 }
 
+/** Ids of the entities the query names, by a name some unit the caller can see uses. */
+async function entitiesNamed(
+  input: RecallInput,
+  store: MemoryStore,
+  bankId: string,
+  scopeFilter: RecallScopeFilter | undefined,
+): Promise<string[]> {
+  if (!store.entityMentions) {
+    return matchQueryEntities(input.query, await store.listEntities(bankId, input.tenantId)).map(
+      (entity) => entity.id,
+    );
+  }
+  const normalized = nameCandidates(input.query);
+  if (normalized.length === 0) return [];
+  const mentions = await store.entityMentions({
+    bankId,
+    tenantId: input.tenantId,
+    normalized,
+    scopeFilter,
+    includeSuperseded: input.includeSuperseded ?? false,
+  });
+  return [...new Set(mentions.map((mention) => mention.entityId))];
+}
+
+/** The matched entities under the names that `unitIds` (units the caller sees) use for them. */
+async function namedForReader(
+  store: MemoryStore,
+  bankId: string,
+  entityIds: readonly string[],
+  unitIds: readonly string[],
+  scopeFilter: RecallScopeFilter | undefined,
+): Promise<MemoryEntity[]> {
+  if (entityIds.length === 0) return [];
+  const entities = store.getEntitiesByIds
+    ? await store.getEntitiesByIds(bankId, entityIds)
+    : (await store.listEntities(bankId)).filter((entity) => entityIds.includes(entity.id));
+  if (scopeFilter === undefined) return entities;
+  if (store.entityMentions) {
+    const mentions = await store.entityMentions({ bankId, unitIds });
+    return entities
+      .map((entity) => entityAsMentioned(entity, mentions))
+      .filter((entity): entity is MemoryEntity => entity !== null)
+      .map((entity) => (scopeFilter.strictTagsOnly ? { ...entity, summary: null } : entity));
+  }
+  // This store cannot say which unit uses which name, so aliases stay out.
+  const names = new Set([...(await store.getUnitEntityNames(bankId, unitIds)).values()].flat());
+  return entities
+    .filter((entity) => names.has(entity.canonicalName))
+    .map((entity) => ({ ...entity, aliases: [], summary: null }));
+}
+
 /**
  * 4-way parallel hybrid recall (semantic + lexical + entity graph + temporal) fused with RRF,
  * optional cross-encoder reranking, and strict fail-closed bank + scope-tag isolation.
@@ -259,9 +305,9 @@ export async function hybridRecall(
   };
   const terms = keywordTerms(input.query, 24);
 
-  // Entities, mental models and the query embedding are needed by every path.
-  const [allEntities, allMentalModels, queryEmbedding] = await Promise.all([
-    deps.store.listEntities(bankId, input.tenantId),
+  // Entities named in the query, mental models and the query embedding are needed by every path.
+  const [named, allMentalModels, queryEmbedding] = await Promise.all([
+    entitiesNamed(input, deps.store, bankId, scopeFilter),
     wantMentalModels
       ? deps.store.listMentalModels(bankId, input.tenantId)
       : Promise.resolve([] as MemoryMentalModel[]),
@@ -286,14 +332,8 @@ export async function hybridRecall(
   ]);
 
   // Channel 3: Entity graph seeds + 1-2 hop traversal
-  const matchedEntities = matchQueryEntities(input.query, allEntities);
   const entityUnitIds =
-    matchedEntities.length > 0
-      ? await deps.store.getUnitIdsByEntityIds(
-          bankId,
-          matchedEntities.map((entity) => entity.id),
-        )
-      : [];
+    named.length > 0 ? await deps.store.getUnitIdsByEntityIds(bankId, named) : [];
 
   const graphWeights =
     entityUnitIds.length > 0
@@ -386,18 +426,14 @@ export async function hybridRecall(
       (model.scopeTags != null && matchesScopeFilter(model.scopeTags, scopeFilter)),
   );
 
-  // An entity exists because some unit mentions it: name it only to a caller who sees such a unit.
-  let visibleEntities = matchedEntities;
-  if (scopeFilter !== undefined && matchedEntities.length > 0) {
-    const mentions = new Set(entityUnitIds);
-    const visibleMentions = candidateUnits
-      .filter((unit) => mentions.has(unit.id))
-      .map((unit) => unit.id);
-    const names = new Set(
-      [...(await deps.store.getUnitEntityNames(bankId, visibleMentions)).values()].flat(),
-    );
-    visibleEntities = matchedEntities.filter((entity) => names.has(entity.canonicalName));
-  }
+  const mentions = new Set(entityUnitIds);
+  const matchedEntities = await namedForReader(
+    deps.store,
+    bankId,
+    named,
+    candidateUnits.filter((unit) => mentions.has(unit.id)).map((unit) => unit.id),
+    scopeFilter,
+  );
 
   // Build unified candidate list (units + mental models)
   type Candidate =
@@ -645,7 +681,7 @@ export async function hybridRecall(
     query: input.query,
     budget,
     inferredTimeRange: inferredTime,
-    matchedEntities: visibleEntities,
+    matchedEntities,
     hits,
     totalCandidates: candidates.length,
     truncatedByTokens,

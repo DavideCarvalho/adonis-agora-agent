@@ -46,7 +46,7 @@ The engine creates its tables and indexes at boot or on first use. No migration 
 | --- | --- |
 | `agent_memory_bank` | banks |
 | `agent_memory_unit` | facts, with tags, dates, validity and vector |
-| `agent_memory_entity`, `agent_memory_unit_entity` | entities and which units mention them |
+| `agent_memory_entity`, `agent_memory_unit_entity`, `agent_memory_entity_name` | entities, which units mention them, and by which name |
 | `agent_memory_link` | links between units |
 | `agent_memory_mental_model` | mental models |
 | `agent_memory_ingest` | `idempotencyKey`s already processed |
@@ -70,7 +70,7 @@ export default class extends BaseSchema {
 }
 ```
 
-Run both again after an upgrade that changes the tables: they only add what is missing. A vector width used for the first time also needs `ensure()` to get its index.
+Pass `{ schema }` to both when you use one. Run both again after an upgrade that changes the tables: they only add what is missing. A vector width used for the first time also needs `ensure()` to get its index.
 
 After an upgrade that adds an index, the next boot builds it with a plain `CREATE INDEX`, which blocks writes to the table meanwhile. On a large PostgreSQL table, create it beforehand with `CREATE INDEX CONCURRENTLY` under the same name.
 
