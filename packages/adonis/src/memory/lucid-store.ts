@@ -705,6 +705,8 @@ export class LucidMemoryStore implements MemoryStore {
   }
 
   async listUnits(filter: ListUnitsFilter): Promise<ListUnitsResult> {
+    const untaggedOnly =
+      filter.scopeFilter !== undefined && !filter.scopeFilter.allowedTags?.length;
     const predicate = (alias: string): { sql: string; bindings: unknown[] } => {
       const bindings: unknown[] = [filter.bankId];
       const parts = [`${alias}"bank_id" = ?`, `${alias}"deleted_at" IS NULL`];
@@ -732,6 +734,10 @@ export class LucidMemoryStore implements MemoryStore {
         bindings.push(filter.sourceId);
       }
       if (!filter.includeSuperseded) parts.push(`${alias}"valid_until" IS NULL`);
+      // No allowed tag: only untagged units can match, which every dialect can test.
+      if (untaggedOnly) {
+        parts.push(filter.scopeFilter?.strictTagsOnly ? '1 = 0' : `${alias}"scope_tags" = '[]'`);
+      }
       return { sql: parts.join(' AND '), bindings };
     };
     const own = predicate('');
@@ -739,10 +745,10 @@ export class LucidMemoryStore implements MemoryStore {
     const normalizedQuery = filter.query?.trim().toLowerCase() ?? '';
     const offset = Math.max(0, filter.offset ?? 0);
     const limit = Math.max(1, filter.limit ?? 50);
-    // Scope tags and the free-text query are matched in JS (portable JSON/case handling), so a
+    // Allowed scope tags and the free-text query are matched in JS (portable JSON/case handling), so a
     // page cannot be cut before them. Without either, the database can return just the page and
     // the total in one statement instead of transferring every matching row.
-    const pushdown = filter.scopeFilter === undefined && normalizedQuery === '';
+    const pushdown = (filter.scopeFilter === undefined || untaggedOnly) && normalizedQuery === '';
     if (pushdown) {
       const counted = predicate('c.');
       const paged = predicate('u.');

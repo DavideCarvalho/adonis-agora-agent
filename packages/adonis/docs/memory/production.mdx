@@ -272,7 +272,7 @@ Inserting 120 units takes 3 statements, and re-embedding 64 takes 3. These are d
 Two things make a large bank slower:
 
 - **Many entities.** Every recall reads all the entities and mental models of the bank to match names. Split a bank that grows without limit.
-- **`listUnits` with a `scopeFilter` or `query`** reads every matching row of the bank before it cuts the page. Scan-mode recalls with a `scopeFilter` do the same.
+- **`listUnits` with `allowedTags` or a `query`** reads every matching row of the bank before it cuts the page. Scan-mode recalls with `allowedTags` do the same.
 
 ## Watching it
 

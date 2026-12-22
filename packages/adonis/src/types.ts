@@ -552,8 +552,11 @@ export interface StructuredMemoryScope {
   tenantId?: string | null;
   /** Tags stamped on what this turn retains. */
   scopeTags?: string[];
-  /** What this turn may recall (defaults to `{ allowedTags: scopeTags }`). */
-  scopeFilter?: import('./memory/types.js').RecallScopeFilter;
+  /**
+   * What this turn may recall. Defaults to `{ allowedTags: scopeTags }`; without `scopeTags` either,
+   * only untagged units. `'all'` reads the whole bank whatever the tags.
+   */
+  scopeFilter?: import('./memory/types.js').RecallScope;
   /**
    * Bank metadata used when auto-retain creates the bank — notably `mission`, which steers the
    * extraction model ("never keep patient data", "focus on the group's decisions").

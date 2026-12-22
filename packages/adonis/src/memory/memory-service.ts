@@ -41,7 +41,7 @@ import {
   type RecallableNetwork,
   type RecallInput,
   type RecallResult,
-  type RecallScopeFilter,
+  type RecallScope,
   type ReflectCitation,
   type ReflectInput,
   type ReflectResult,
@@ -82,7 +82,7 @@ export interface MemoryServiceDeps {
 export interface MemoryToolScope {
   bankId: string;
   tenantId?: string | null | undefined;
-  scopeFilter?: RecallScopeFilter | undefined;
+  scopeFilter?: RecallScope | undefined;
 }
 
 export interface CreateMemoryToolsOptions {

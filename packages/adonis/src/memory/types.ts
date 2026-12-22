@@ -257,6 +257,12 @@ export interface RecallScopeFilter {
   strictTagsOnly?: boolean;
 }
 
+/**
+ * What a recall may see. Omitted: only untagged (bank-wide) units, the same as `{}`. `'all'`: every
+ * unit whatever its tags — for a reader allowed to see the whole bank (an admin screen, a job).
+ */
+export type RecallScope = RecallScopeFilter | 'all';
+
 export interface RecallTimeRange {
   from?: string | Date;
   to?: string | Date;
@@ -268,7 +274,8 @@ export interface RecallInput {
   query: string;
   budget?: MemoryBudget;
   kinds?: readonly RecallableNetwork[];
-  scopeFilter?: RecallScopeFilter;
+  /** Fail-closed: omitted, tagged units are hidden. See {@link RecallScope}. */
+  scopeFilter?: RecallScope;
   timeRange?: RecallTimeRange;
   includeSuperseded?: boolean;
   limit?: number;
@@ -318,7 +325,8 @@ export interface ReflectInput {
   tenantId?: string | null;
   query: string;
   budget?: MemoryBudget;
-  scopeFilter?: RecallScopeFilter;
+  /** Fail-closed: omitted, tagged units are hidden. See {@link RecallScope}. */
+  scopeFilter?: RecallScope;
   timeRange?: RecallTimeRange;
   maxTokens?: number;
   actorRef?: string | null;
@@ -419,6 +427,7 @@ export interface ListUnitsFilter {
   /** Only units from this source id. */
   sourceId?: string;
   includeSuperseded?: boolean;
+  /** Omitted: no tag filter (an administrative read), unlike `recall`. */
   scopeFilter?: RecallScopeFilter;
   query?: string;
   limit?: number;

@@ -103,13 +103,13 @@ Source: `packages/adonis/docs/memory/production.mdx`.
 
 ## Common mistakes
 
-### CRITICAL — recalling a tagged bank without a `scopeFilter`
+### HIGH — recalling tagged units without allowing their tags
 
 ```ts no-check
 import type { MemoryService } from '@adonis-agora/agent/memory'
 
 export async function readTeam(memory: MemoryService, userId: string) {
-  // Wrong: no filter returns EVERY unit in the bank, tagged or not.
+  // Wrong: without a scopeFilter, tagged units are hidden.
   await memory.recall({ bankId: 'team', query: 'salary' })
   // Correct: the reader's tags, plus untagged units.
   return memory.recall({
@@ -120,8 +120,8 @@ export async function readTeam(memory: MemoryService, userId: string) {
 }
 ```
 
-The filter hides unknown tags only when it is passed; `{}` hides every tagged unit. In
-`resolveBank`, returning neither `scopeTags` nor `scopeFilter` also reads the whole bank.
+Do not "fix" an empty recall with `scopeFilter: 'all'`: it shows every unit in the bank whatever its
+tags. Keep it for admin screens and jobs. `listUnits` has no tag filter unless you pass one.
 
 Source: `packages/adonis/src/memory/retrieval.ts` (`matchesScopeFilter`).
 

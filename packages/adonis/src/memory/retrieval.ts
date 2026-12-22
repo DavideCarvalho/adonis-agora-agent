@@ -31,7 +31,10 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-/** Hard scope-tag gate applied BEFORE ranking so cross-channel/tenant data never leaks. */
+/**
+ * Hard scope-tag gate applied BEFORE ranking so cross-channel/tenant data never leaks. No `filter` =
+ * no restriction: `hybridRecall` only gets there from an explicit `scopeFilter: 'all'`.
+ */
 export function matchesScopeFilter(
   unitScopeTags: readonly string[],
   filter?: RecallScopeFilter,
@@ -242,12 +245,16 @@ export async function hybridRecall(
     requestedKinds.has(kind),
   ) as MemoryNetwork[];
   const includeSuperseded = input.includeSuperseded ?? false;
+  // Fail-closed: a caller that names no scope sees untagged units only. Stores and vector indexes
+  // read `undefined` as "no filter", so only an explicit 'all' reaches them that way.
+  const scopeFilter: RecallScopeFilter | undefined =
+    input.scopeFilter === 'all' ? undefined : (input.scopeFilter ?? {});
   const candidateQuery = {
     bankId,
     ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
     kinds: unitKinds,
     includeSuperseded,
-    ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+    ...(scopeFilter !== undefined ? { scopeFilter } : {}),
     limit: CANDIDATES_PER_LEG,
   };
   const terms = keywordTerms(input.query, 24);
@@ -341,7 +348,7 @@ export async function hybridRecall(
         bankId,
         ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
         includeSuperseded,
-        ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+        ...(scopeFilter !== undefined ? { scopeFilter } : {}),
         limit: SCAN_WINDOW,
       });
       const seen = new Set(loadedUnits.map((unit) => unit.id));
@@ -353,7 +360,7 @@ export async function hybridRecall(
         bankId,
         ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
         includeSuperseded,
-        ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
+        ...(scopeFilter !== undefined ? { scopeFilter } : {}),
         limit: SCAN_WINDOW,
       })
     ).items;
@@ -368,11 +375,11 @@ export async function hybridRecall(
       (input.tenantId === undefined || unit.tenantId === input.tenantId) &&
       requestedKinds.has(unit.kind) &&
       (includeSuperseded || unit.validUntil === null) &&
-      matchesScopeFilter(unit.scopeTags, input.scopeFilter),
+      matchesScopeFilter(unit.scopeTags, scopeFilter),
   );
 
   // If caller asked for strict tag isolation, mental models (bank-wide) are excluded.
-  const candidateModels = input.scopeFilter?.strictTagsOnly ? [] : allMentalModels;
+  const candidateModels = scopeFilter?.strictTagsOnly ? [] : allMentalModels;
 
   // Build unified candidate list (units + mental models)
   type Candidate =

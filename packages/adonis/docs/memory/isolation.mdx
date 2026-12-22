@@ -12,7 +12,7 @@ There are three boundaries. Use the strongest one that fits.
 | --- | --- | --- |
 | `bankId` | people, projects, teams | nothing is ever searched, linked or summarized across banks |
 | `tenantId` | organizations | a filter on every unit, entity and mental model, applied only when you pass it |
-| `scopeTags` | audiences inside one bank | a filter on units, applied only when you pass a `scopeFilter` |
+| `scopeTags` | audiences inside one bank | a filter on units; tagged units are hidden unless the reader's `scopeFilter` allows them |
 
 <Callout type="info" title="Prefer a bank per audience">
 If two people must not see each other's facts, give them different banks. Tags are for a shared bank where part of the content has a smaller audience, and they have [limits](#what-tags-do-not-cover).
@@ -57,7 +57,7 @@ export async function tagsExample(memory: MemoryService) {
 }
 ```
 
-Once there is a `scopeFilter`, the rule for each unit is:
+The rule for each unit is:
 
 1. One of its tags is in `deniedTags`: hidden.
 2. It has no tags: visible, unless `strictTagsOnly: true`.
@@ -68,16 +68,16 @@ Once there is a `scopeFilter`, the rule for each unit is:
 | `{ allowedTags: ['channel:managers'] }` | visible | visible |
 | `{ allowedTags: ['channel:managers'], strictTagsOnly: true }` | hidden | visible |
 | `{ allowedTags: ['channel:general'] }` | visible | hidden |
-| `{}` or `{ deniedTags: ['x'] }` | visible | hidden |
-| not passed | visible | **visible** |
+| not passed, `{}` or `{ deniedTags: ['x'] }` | visible | hidden |
+| `'all'` | visible | visible |
 
-<Callout type="error" title="No scopeFilter means no filter">
-The filter hides what it does not recognize, but only if it is there. `recall({ bankId, query })` returns every unit in the bank, whatever its tags. In a bank that uses tags, always pass a `scopeFilter`, even an empty one.
+<Callout type="info" title="'all' turns the filter off">
+`scopeFilter: 'all'` returns every unit in the bank, whatever its tags. Use it only where the reader may see everything, such as an admin screen or a job. `listUnits` is an administrative read: it filters by tag only if you pass a `scopeFilter`.
 </Callout>
 
 ## "I saved it and recall returns nothing"
 
-The usual cause is a tagged write and a filter without the tag:
+The usual cause is a tagged write and a recall that does not allow the tag:
 
 ```ts
 import type { MemoryService } from '@adonis-agora/agent/memory'
@@ -92,8 +92,8 @@ export async function tagMistake(memory: MemoryService) {
 
   const query = { bankId: 'catalog', query: 'who wrote Dune?' }
 
-  // ✗ A filter that never mentions the tag: nothing comes back
-  const wrong = await memory.recall({ ...query, scopeFilter: { strictTagsOnly: true } })
+  // ✗ No scopeFilter: tagged units are hidden
+  const wrong = await memory.recall(query)
 
   // ✓ Allow the tag
   const right = await memory.recall({ ...query, scopeFilter: { allowedTags: ['public'] } })
@@ -134,7 +134,7 @@ export const teamMemory: AgentStructuredMemoryConfig = {
 
 - Returning `null` skips recall and retain for the turn, and the tools answer that there is no memory bank.
 - With `scopeTags` and no `scopeFilter`, the turn reads its own tags plus untagged units.
-- With neither, the turn reads **the whole bank**. That is right for a bank per person and wrong for a shared one.
+- With neither, the turn reads untagged units only. That is enough for a bank per person, where nothing needs a tag.
 
 Take the ids from the `actor`, never from the message or anything the model wrote.
 
