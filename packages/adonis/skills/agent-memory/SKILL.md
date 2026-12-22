@@ -57,8 +57,9 @@ export default defineConfig({
 ```
 
 Tables are created at boot. On PostgreSQL the default index needs the pgvector extension, or boot
-fails; `vectorIndex: 'scan'` runs without it but only ranks the 500 most recent units. Keep vectors
-at 2000 dimensions or fewer, or searches run without an index.
+fails; `vectorIndex: 'scan'` runs without it, but meaning and text only rank the 500 most recent
+units (the graph can still reach older ones). Keep vectors at 2000 dimensions or fewer, or searches
+run without an index.
 
 ## Core patterns
 
