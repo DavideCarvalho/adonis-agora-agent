@@ -15,6 +15,7 @@ import {
   AgentMemoryBanks,
   AgentMemoryConsolidate,
   AgentMemoryErasePerson,
+  AgentMemoryMaintain,
   AgentMemoryReembed,
 } from './agent_memory.js';
 import {
@@ -66,6 +67,7 @@ const loader = new ListLoader([
   AgentMemoryReembed,
   AgentMemoryConsolidate,
   AgentMemoryErasePerson,
+  AgentMemoryMaintain,
   AgentCryptoReseal,
   AgentConsoleKey,
 ]);

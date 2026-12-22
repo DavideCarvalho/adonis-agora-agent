@@ -209,6 +209,23 @@ Fires once per [transient retry](/docs/agent/authoring/transient-retry) — on t
 This one is part of the typed contract but the loop does not publish it — it throws `QuotaExceededError` without emitting. Do not build an alert on it: an over-budget turn shows up as a `run.failed` with `code: 'quota_exceeded'`.
 </Callout>
 
+### `memory.retained`, `memory.recalled`, `memory.consolidated`, `memory.forgotten`, `memory.failed`
+
+From [structured memory](/docs/agent/memory/structured-memory), in and out of a turn:
+
+```ts
+// memory.retained: facts were extracted from a text
+{ bankId: string; units: number; entities: number; durationMs: number }
+// memory.recalled: 0 hits is a search that found nothing
+{ bankId: string; hits: number; candidates: number; budget: string; queryLength: number; durationMs: number }
+// memory.consolidated
+{ bankId: string; superseded: number; mentalModels: number; durationMs: number }
+// memory.forgotten: bankId is absent when a tag was forgotten in every bank
+{ bankId?: string; units: number }
+// memory.failed: `error` is the class of the error, not its message
+{ bankId: string; operation: 'retain' | 'recall' | 'consolidate'; durationMs: number; error: string }
+```
+
 ## What is redacted, and why
 
 Every payload above carries **lengths and counts, never content**. `message` carries `textLength`, not the text. `retrieved` carries `queryLength`, not the query. `tool-call` carries the name and status, not the input or output. `run.failed` carries the stable `code`, not the error message.

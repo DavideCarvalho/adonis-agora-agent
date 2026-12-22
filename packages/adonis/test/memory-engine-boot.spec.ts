@@ -8,6 +8,7 @@ import {
   LucidMemoryStore,
   type MemoryEngineOptions,
   MemoryService,
+  memorySources,
   structuredMemory,
 } from '../src/memory/index.js';
 import type { LucidRawRunner } from '../src/stores/lucid.js';
@@ -99,6 +100,21 @@ describe('memoryEngine at boot and shutdown', () => {
     });
     await app.terminate();
     expect(await unitsIn('domain')).toEqual(expect.arrayContaining([expect.any(String)]));
+  });
+
+  it('follows the sources of the app, and finishes what they gave before it stops', async () => {
+    const app = await boot({
+      sources: [
+        memorySources.event('note:written', (note) => ({
+          remember: { bankId: 'b', key: note.id, content: note.text },
+        })),
+      ],
+    });
+    await app.start(() => {});
+    const emitter = await app.container.make('emitter');
+    await emitter.emit('note:written' as never, { id: '1', text: 'From an event' } as never);
+    await app.terminate();
+    expect(await unitsIn('domain')).toEqual(['From an event']);
   });
 
   it("erases a person when the app says so, through the app's own emitter", async () => {

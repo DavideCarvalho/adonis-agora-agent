@@ -770,6 +770,7 @@ export class InMemoryMemoryStore implements MemoryStore {
   async listFiles(filter: {
     bankId?: string;
     ids?: readonly string[];
+    refs?: readonly string[];
     tag?: string;
   }): Promise<MemoryFile[]> {
     return [...this.#files.values()]
@@ -777,6 +778,7 @@ export class InMemoryMemoryStore implements MemoryStore {
         (file) =>
           (filter.bankId === undefined || file.bankId === filter.bankId) &&
           (filter.ids === undefined || filter.ids.includes(file.id)) &&
+          (filter.refs === undefined || filter.refs.includes(file.ref)) &&
           (filter.tag === undefined || file.scopeTags.includes(filter.tag)),
       )
       .map((file) => ({ ...file, scopeTags: [...file.scopeTags] }));

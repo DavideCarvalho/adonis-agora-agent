@@ -31,6 +31,7 @@ In `config/agent.ts`: `structuredMemory(options)`, or a function that returns it
 | `defaultMaxTokens` | `1200` | Token budget of a recall that sets none. |
 | `files`, `fileText` | none; text, HTML and JSON | [Keep files](/docs/agent/memory/integrations#remembering-files), and read text out of them. |
 | `person`, `eraseOn` | — | [Whose memories are where](/docs/agent/memory/integrations#when-a-persons-account-is-deleted), and what erases them. |
+| `sources` | — | [What in the app memory learns from](/docs/agent/memory/sources). |
 | `modelProvider` | the agent's `model` | Another `ModelProvider` for memory. |
 | `lucidDb` | — | A Lucid database to use directly, for scripts and tests. |
 | `onUsage` | — | Called with every `MemoryUsageEvent`, besides the ledger. |
@@ -42,7 +43,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `resolveBank(ctx)` | required | From `{ actor, threadId, agentName?, pageContext? }`, returns the scope below, or `null` for no memory. May be async. |
-| `autoRecall` | `true` | `false`, or `{ budget?, limit?, maxTokens?, kinds? }`. Defaults to `budget: 'low'`, `limit: 8`. |
+| `autoRecall` | `true` | `false`, `{ budget?, limit?, maxTokens?, kinds?, rerank? }`, or [a function of the turn](/docs/agent/memory/recall#in-an-agent-turn) that answers either. Defaults to `budget: 'low'`, `limit: 8`. |
 | `autoRetain` | the engine's | See [when a conversation is retained](/docs/agent/memory/production#when-a-conversation-is-retained). |
 | `debounceMs` | the engine's | |
 | `beforeRetain(input)` | — | Gets `{ content, actor, threadId, agentName?, pageContext?, scope }`. Returns the text to retain, or `null` to skip. |
@@ -79,6 +80,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | `retainFile(input)` | `bankId`, `name`, `contentType`, `bytes`; `id?`, and what `retain` takes except `content`, `documentId` and `source` | what `retain` returns, plus `{ fileId, sourceId }` |
 | `consolidate(input)` | `bankId`; `tenantId?`, `scopeTags?` (only this group), `actorRef?`, `mentalModelKeys?` (also refresh these, even with `autoRefresh: false`), `async?` (`true` queues it) | `{ queued, runId?, supersededCount, entitiesUpdated, mentalModelsUpdated, … }` |
 | `reembed(options?)` | `bankId?`, `batchSize?` (`64`) | `{ reembedded, mentalModels, model }` |
+| `maintain(input?)` | `bankId?`, `changedWithinHours?` (`24`) | `{ reembedded, mentalModels, consolidated, failed }`. See [maintenance](/docs/agent/memory/production#maintenance) |
 | `executeRetain(input)`, `executeConsolidate(input)` | same as above | Run now, for a custom worker. |
 
 `source` is `{ type, id?, label? }`, with `type` one of `thread`, `meeting`, `document`, `manual`, `system`. With `documentId` and `debounceMs`, a queued retain replaces one that is still waiting.
@@ -87,8 +89,8 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 
 | Method | Input | Returns |
 | --- | --- | --- |
-| `recall(input)` | `bankId`, `query`; `tenantId?`, `budget?` (`'mid'`), `kinds?`, `scopeFilter?`, `timeRange?`, `includeSuperseded?`, `limit?`, `maxTokens?`, `actorRef?` | `{ hits, matchedEntities, inferredTimeRange, totalCandidates, truncatedByTokens, … }` |
-| `reflect(input)` | same, without `kinds`, `includeSuperseded` and `limit` | `{ answer, citations, recall, bankId }` |
+| `recall(input)` | `bankId`, `query`; `tenantId?`, `budget?` (`'mid'`), `kinds?`, `scopeFilter?`, `timeRange?`, `includeSuperseded?`, `limit?`, `maxTokens?`, `rerank?`, `actorRef?` | `{ hits, matchedEntities, inferredTimeRange, totalCandidates, truncatedByTokens, … }` |
+| `reflect(input)` | same, without `kinds`, `includeSuperseded`, `limit` and `rerank` | `{ answer, citations, recall, bankId }` |
 | `listUnits(filter)` | `bankId`; `tenantId?`, `kind?`, `key?`, `documentId?`, `documentParts?`, `sourceId?`, `exactScopeTags?`, `includeSuperseded?`, `scopeFilter?`, `query?`, `limit?` (`50`), `offset?` | `{ items, total }`, newest first |
 | `openFile(input)` | `bankId`, `sourceId` (of a hit); `tenantId?`, `scopeFilter?` | `{ name, contentType, size, url }`, or `null` |
 | `readFile(input)` | same | `{ name, contentType, bytes }`, or `null` |

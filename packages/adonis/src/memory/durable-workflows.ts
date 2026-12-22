@@ -8,7 +8,14 @@ import {
 import { outsideWorkflowCtx } from '../durable/outside-workflow-ctx.js';
 import { PACKAGE_ORIGIN } from '../package-origin.js';
 import type { DurableMemoryDispatcher, MemoryService } from './memory-service.js';
-import type { ConsolidateInput, ConsolidateResult, RetainInput, RetainResult } from './types.js';
+import type {
+  ConsolidateInput,
+  ConsolidateResult,
+  MaintainInput,
+  MaintainResult,
+  RetainInput,
+  RetainResult,
+} from './types.js';
 
 let activeMemoryService: MemoryService | null = null;
 
@@ -94,6 +101,36 @@ export class MemoryConsolidateWorkflow extends BaseWorkflow {
   }
 }
 
+/** `memory.maintain()`, one step per bank, to be started by a schedule of the app's. */
+export class MemoryMaintainWorkflow extends BaseWorkflow {
+  static override workflow = {
+    name: 'agora.agent.memory.maintain',
+    version: '1',
+    origin: PACKAGE_ORIGIN,
+  };
+
+  async run(ctx: WorkflowCtx, input: MaintainInput = {}): Promise<MaintainResult> {
+    const service = getDurableMemoryService();
+    const { reembedded, mentalModels } = await ctx.localStep('memory:reembed', () =>
+      outsideWorkflowCtx(() =>
+        service.reembed(input.bankId !== undefined ? { bankId: input.bankId } : {}),
+      ),
+    );
+    const banks = await ctx.localStep('memory:banks', () =>
+      outsideWorkflowCtx(() => service.banksToConsolidate(input)),
+    );
+    const consolidated: string[] = [];
+    const failed: string[] = [];
+    for (const bankId of banks) {
+      const done = await ctx.localStep(`memory:consolidate:${bankId}`, () =>
+        outsideWorkflowCtx(() => service.consolidateSafely(bankId)),
+      );
+      (done ? consolidated : failed).push(bankId);
+    }
+    return { reembedded, mentalModels, consolidated, failed };
+  }
+}
+
 /**
  * Connects {@link MemoryService} to `@adonis-agora/durable`'s {@link WorkflowEngine}.
  * Coalesces repeated debounced retains for the same `(bankId, documentId)` by cancelling
@@ -106,6 +143,7 @@ export function createDurableMemoryDispatcher(
   setDurableMemoryService(service);
   registerWorkflowClass(engine, MemoryRetainWorkflow);
   registerWorkflowClass(engine, MemoryConsolidateWorkflow);
+  registerWorkflowClass(engine, MemoryMaintainWorkflow);
 
   const pendingByDoc = new Map<string, string>();
 

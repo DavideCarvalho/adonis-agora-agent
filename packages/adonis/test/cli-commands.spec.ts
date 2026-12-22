@@ -18,6 +18,7 @@ import {
   AgentMemoryBanks,
   AgentMemoryConsolidate,
   AgentMemoryErasePerson,
+  AgentMemoryMaintain,
   AgentMemoryReembed,
 } from '../commands/agent_memory.js';
 import {
@@ -304,6 +305,10 @@ describe('agent:* commands', { timeout: 60_000 }, () => {
         jsonOf((await run(app, AgentMemoryConsolidate, ['--all', '--json'])).logs),
       ).toHaveLength(1);
       expect((await run(app, AgentMemoryReembed, [])).logs.join()).toContain('Embeddings are off');
+      expect(jsonOf((await run(app, AgentMemoryMaintain, ['--json'])).logs)).toMatchObject({
+        consolidated: ['b'],
+        failed: [],
+      });
       const kept = await run(app, AgentMemoryErasePerson, ['ada'], (cmd) =>
         cmd.prompt.trap('Erase every memory of "ada"? This cannot be undone.').reject(),
       );

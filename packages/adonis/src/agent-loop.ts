@@ -3584,7 +3584,6 @@ async function runAgentTurn<TOutput = unknown>(
       sm.config.autoRecall !== false &&
       input.userText.trim()
     ) {
-      const recallOpts = typeof sm.config.autoRecall === 'object' ? sm.config.autoRecall : {};
       const scope = structuredMemoryScope;
       const scopeFilter =
         scope.scopeFilter ??
@@ -3595,7 +3594,17 @@ async function runAgentTurn<TOutput = unknown>(
       // database hiccup) must not take the turn down with it — the agent answers without it.
       const recallBlock = await hooks.step('structured_memory:recall', async () => {
         try {
-          return formatRecallBlock(await recallForTurn());
+          const setting =
+            typeof sm.config.autoRecall === 'function'
+              ? await sm.config.autoRecall({
+                  actor: input.actor,
+                  threadId: input.threadId,
+                  ...(input.agentName !== undefined ? { agentName: input.agentName } : {}),
+                  ...(input.pageContext !== undefined ? { pageContext: input.pageContext } : {}),
+                })
+              : (sm.config.autoRecall ?? true);
+          if (!setting) return '';
+          return formatRecallBlock(await recallForTurn(setting === true ? {} : setting));
         } catch (error) {
           console.warn(
             `[@adonis-agora/agent] structured_memory auto-recall skipped for thread ${input.threadId}:`,
@@ -3604,7 +3613,7 @@ async function runAgentTurn<TOutput = unknown>(
           return '';
         }
       });
-      async function recallForTurn() {
+      async function recallForTurn(recallOpts: import('./types.js').StructuredMemoryAutoRecall) {
         return sm.service.recall({
           bankId: scope.bankId,
           tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
@@ -3613,6 +3622,7 @@ async function runAgentTurn<TOutput = unknown>(
           limit: recallOpts.limit ?? 8,
           ...(recallOpts.maxTokens !== undefined ? { maxTokens: recallOpts.maxTokens } : {}),
           ...(recallOpts.kinds !== undefined ? { kinds: recallOpts.kinds } : {}),
+          ...(recallOpts.rerank !== undefined ? { rerank: recallOpts.rerank } : {}),
           ...(scopeFilter !== undefined ? { scopeFilter } : {}),
           actorRef: input.actor.id,
         });

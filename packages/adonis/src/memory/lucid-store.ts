@@ -1652,9 +1652,10 @@ export class LucidMemoryStore implements MemoryStore {
   async listFiles(filter: {
     bankId?: string;
     ids?: readonly string[];
+    refs?: readonly string[];
     tag?: string;
   }): Promise<MemoryFile[]> {
-    if (filter.ids?.length === 0) return [];
+    if (filter.ids?.length === 0 || filter.refs?.length === 0) return [];
     const where: string[] = ['1 = 1'];
     const bindings: unknown[] = [];
     if (filter.bankId !== undefined) {
@@ -1664,6 +1665,10 @@ export class LucidMemoryStore implements MemoryStore {
     if (filter.ids) {
       where.push(`"id" IN (${placeholders(filter.ids.length)})`);
       bindings.push(...filter.ids);
+    }
+    if (filter.refs) {
+      where.push(`"ref" IN (${placeholders(filter.refs.length)})`);
+      bindings.push(...filter.refs);
     }
     if (filter.tag !== undefined) {
       where.push(`"scope_tags" LIKE ? ESCAPE '!'`);

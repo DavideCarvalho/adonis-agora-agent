@@ -1,0 +1,151 @@
+---
+title: Learning from your app
+description: Let structured memory follow what happens in your app — your own events, published content, subscriptions, documents people write together, and files deleted from the media library.
+icon: Rss
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+Conversations are not the only thing worth remembering. `sources` says which events of your app become memories, and which make it forget:
+
+```ts title="config/agent.ts"
+import { memorySources, structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  embeddings: 'openai',
+  sources: [
+    memorySources.event('meeting:ended', (meeting) => ({
+      retain: {
+        bankId: `team:${meeting.teamId}`,
+        documentId: `meeting:${meeting.id}`,
+        content: meeting.transcript,
+        scopeTags: ['channel:managers'],
+      },
+    })),
+    memorySources.event('meeting:deleted', (meeting) => ({
+      forget: { bankId: `team:${meeting.teamId}`, documentId: `meeting:${meeting.id}` },
+    })),
+  ],
+})
+```
+
+A `forget` also [keeps the same facts from being learned again](/docs/agent/memory/forgetting#forgotten-facts-stay-forgotten) from that document. If it can come back, as something archived and restored, pass `suppress: false`. The ready-made sources below do.
+
+The function gets what the event carries and answers `{ remember }`, `{ retain }` or `{ forget }`, a list of them, or `null` for nothing. They take what the [methods of the same name](/docs/agent/memory/reference#memoryservice) take. It can be async.
+
+| Source | Learns from | Needs |
+| --- | --- | --- |
+| `memorySources.event(name, fn)` | an event your app emits | — |
+| `memorySources.channel(name, fn)` | any [diagnostics](/docs/diagnostics) event, `agora:<library>:<event>` | `@adonis-agora/diagnostics` |
+| `memorySources.cms(options)` | published content | `@adonis-agora/cms` |
+| `memorySources.payments(options)` | subscriptions | `@adonis-agora/payments` and diagnostics |
+| `memorySources.collaboration(options)` | documents people write together | `@adonis-agora/collaboration` and diagnostics |
+| `memorySources.media()` | files deleted from the media library, to forget them | `@adonis-agora/media` and diagnostics |
+
+<Callout type="warn" title="Say who may read it">
+What a source writes is shared by everyone who can read the bank. Set `scopeTags` when it is not for all of them. See [Isolation](/docs/agent/memory/isolation).
+</Callout>
+
+## Published content
+
+```ts title="config/agent.ts"
+import { memorySources } from '@adonis-agora/agent/memory'
+
+export const content = memorySources.cms({
+  bank: () => ({ bankId: 'site', scopeTags: ['public'] }),
+  collections: {
+    articles: (article) => `${article.title}\n\n${article.summary}`,
+    policies: (policy) => (policy.internal ? null : policy.body),
+  },
+})
+```
+
+Each collection says which text of a document to learn from, and the others are ignored. Publishing a new version replaces what the old one taught. Unpublishing, deleting, or answering `null` forgets it. Drafts are never read. `bank` gets `{ collection, documentId, operation, tenant, userId }`; the facts keep the document's tenant.
+
+The text comes in the language it was saved in. When a collection has several, the last one saved is the one remembered.
+
+This fits content the agent should *know*. To quote long documents, use [retrieval](/docs/agent/retrieval/rag).
+
+## Subscriptions
+
+```ts title="config/agent.ts"
+import { memorySources } from '@adonis-agora/agent/memory'
+
+declare function userOfCustomer(customerId: string): Promise<{ id: string } | null>
+
+export const subscriptions = memorySources.payments({
+  bank: async (customerId) => {
+    const user = await userOfCustomer(customerId)
+    return user ? `user:${user.id}` : null
+  },
+  describe: (event) =>
+    event.about === 'plan' ? `Is on the ${event.planId} plan.` : `Subscription: ${event.status}.`,
+})
+```
+
+The plan and the state are two facts, and a new one replaces the old, which stays as history. `customerId` is the gateway's. `describe` is optional: it words the fact, and `null` skips it. Cancellations, and plans that arrive by webhook, need a version of payments whose events carry `customerId` and `planId`.
+
+For anything that must be exact, such as an amount due, give the agent a [tool](/docs/agent/authoring/tools) that reads it.
+
+## Documents written together
+
+```ts title="config/agent.ts"
+import { memorySources } from '@adonis-agora/agent/memory'
+
+export const notes = memorySources.collaboration({
+  bank: (docName) => {
+    const [, teamId] = /^teams\/([^/]+)\/notes\//.exec(docName) ?? []
+    return teamId ? { bankId: `team:${teamId}`, scopeTags: ['channel:team'] } : null
+  },
+})
+```
+
+A document is read once nobody has written to it for 5 minutes (`quietMs`), and only when its text changed. The whole text is extracted again each time, one language-model call per 8000 characters, so leave out very long documents. `text` replaces how it is read. Deleting a document does not reach memory: call `memory.forget({ bankId, documentId: 'collaboration:<docName>' })`.
+
+It needs a version of collaboration that publishes `document.stored`.
+
+## Files deleted from the media library
+
+With [`memoryFiles.media()`](/docs/agent/memory/integrations#remembering-files), add `memorySources.media()`. When a file kept by memory is deleted in the library or its console, what was learned from it is forgotten.
+
+For files your app retains under its own `documentId`, listen to the same event:
+
+```ts title="config/agent.ts"
+import { memorySources } from '@adonis-agora/agent/memory'
+
+export const attachments = memorySources.channel('agora:media:delete', (media) => ({
+  forget: { bankId: `project:${media.ownerId}`, documentId: `media:${media.id}` },
+}))
+```
+
+## A source of your own
+
+A `MemorySource` starts listening, and answers how to stop:
+
+```ts title="app/memory/chat_source.ts"
+import type { MemorySource } from '@adonis-agora/agent/memory'
+
+declare const chat: {
+  onMessage(listener: (message: { room: string; id: string; text: string }) => void): () => void
+}
+
+export const chatSource: MemorySource = {
+  name: 'chat',
+  start({ apply }) {
+    return chat.onMessage(({ room, id, text }) => {
+      void apply(id, () => ({
+        retain: { bankId: `room:${room}`, documentId: `chat:${id}`, content: text },
+      }))
+    })
+  },
+}
+```
+
+`apply(key, fn)` does the work in the background. Work with the same key runs in order. With `null` as the key, what is done to one bank follows the order of the events, across sources.
+
+## What to expect
+
+- The work runs in the process where the event happened, after the event, up to four at a time. What `event` and `channel` do to one bank follows the order of the events. Their functions run one at a time, so keep them quick. It does not use the [`dispatcher`](/docs/agent/memory/production#background-jobs), so that forgetting a document never runs before learning it.
+- Each one is tried 3 times, then logged as an error. A normal shutdown waits up to 10 seconds for the rest. A crash loses it.
+- When it cannot be lost, call `memory.retain` or `memory.forget` from a job of your own.
+- What existed before you added a source is not read. Load it once from a command.

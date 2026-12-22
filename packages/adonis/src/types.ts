@@ -564,6 +564,15 @@ export interface StructuredMemoryScope {
   bank?: Omit<import('./memory/types.js').UpsertMemoryBankInput, 'id' | 'tenantId'>;
 }
 
+export interface StructuredMemoryAutoRecall {
+  budget?: import('./memory/types.js').MemoryBudget;
+  limit?: number;
+  maxTokens?: number;
+  kinds?: readonly import('./memory/types.js').RecallableNetwork[];
+  /** Rerank or not, whatever the `budget`. */
+  rerank?: boolean;
+}
+
 export interface AgentStructuredMemoryConfig {
   /**
    * Resolves the bank and scope tags for a turn or memory tool call.
@@ -575,15 +584,19 @@ export interface AgentStructuredMemoryConfig {
     agentName?: string;
     pageContext?: PageContext;
   }) => StructuredMemoryScope | null | Promise<StructuredMemoryScope | null>;
-  /** Auto-recall relevant memories into the system prompt before each turn (default `true`). */
+  /**
+   * Auto-recall relevant memories into the system prompt before each turn (default `true`). A
+   * function decides per turn — a feature flag, say; one that throws leaves the turn without them.
+   */
   autoRecall?:
     | boolean
-    | {
-        budget?: import('./memory/types.js').MemoryBudget;
-        limit?: number;
-        maxTokens?: number;
-        kinds?: readonly import('./memory/types.js').RecallableNetwork[];
-      };
+    | StructuredMemoryAutoRecall
+    | ((ctx: {
+        actor: Actor;
+        threadId: string;
+        agentName?: string;
+        pageContext?: PageContext;
+      }) => boolean | StructuredMemoryAutoRecall | Promise<boolean | StructuredMemoryAutoRecall>);
   /**
    * Auto-retain conversation turns by `documentId = "thread:<threadId>"`. Past 20 messages the
    * conversation goes on in `thread:<threadId>#part-2`, …; `forget` by the first id takes them all:

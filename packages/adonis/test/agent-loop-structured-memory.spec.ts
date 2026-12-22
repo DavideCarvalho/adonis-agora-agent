@@ -254,6 +254,34 @@ describe('agent loop with structured memory', () => {
     );
   });
 
+  it('autoRecall as a function decides per turn, and may choose to rerank', async () => {
+    const service = new MemoryService({ store: new InMemoryMemoryStore() });
+    await service.remember({ bankId: 'flags', key: 'k', content: 'The launch is in May' });
+    const recall = vi.spyOn(service, 'recall');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ask = async (autoRecall: NonNullable<AgentStructuredMemoryConfig['autoRecall']>) => {
+      recall.mockClear();
+      await turn(
+        service,
+        { resolveBank: () => ({ bankId: 'flags' }), autoRecall, autoRetain: 'manual' },
+        'When is the launch?',
+      );
+      return recall.mock.calls[0]?.[0];
+    };
+    const decide = vi.fn(async () => false);
+    expect(await ask(decide)).toBeUndefined();
+    expect(decide).toHaveBeenCalledWith(expect.objectContaining({ actor: ACTOR }));
+    expect(await ask(() => true)).toMatchObject({ budget: 'low', limit: 8 });
+    expect(await ask(() => ({ rerank: true, limit: 3 }))).toMatchObject({ rerank: true, limit: 3 });
+    expect(warn).not.toHaveBeenCalled();
+    const broken = () => {
+      throw new Error('flags down');
+    };
+    expect(await ask(broken)).toBeUndefined();
+    expect(warn).toHaveBeenCalledOnce();
+    vi.restoreAllMocks();
+  });
+
   it('a later part of a conversation is read with the messages before it, also reviewed', async () => {
     const service = new MemoryService({ store: new InMemoryMemoryStore() });
     const retained: Array<{ content: string; precedingText?: string }> = [];

@@ -101,6 +101,33 @@ export class AgentMemoryConsolidate extends MemoryCommand {
   }
 }
 
+/** `agent:memory:maintain` — for a cron, when the app does not schedule it with durable. */
+export class AgentMemoryMaintain extends MemoryCommand {
+  static override commandName = 'agent:memory:maintain';
+  static override description = 'Embed what is missing a vector and consolidate what changed';
+
+  @flags.string({ description: 'Only this bank' })
+  declare bank?: string;
+
+  @flags.number({ description: 'Consolidate banks with a fact this recent (default 24)' })
+  declare hours?: number;
+
+  protected async execute() {
+    const bankId = opt(this.bank);
+    const result = await (await this.memory()).maintain({
+      ...(bankId !== undefined ? { bankId } : {}),
+      ...(this.hours !== undefined ? { changedWithinHours: this.hours } : {}),
+    });
+    this.output(result, (r) => {
+      this.logger.success(
+        `${r.reembedded} facts embedded and ${r.consolidated.length} banks consolidated.`,
+      );
+      if (r.failed.length > 0) this.logger.error(`Not consolidated: ${r.failed.join(', ')}`);
+    });
+    if (result.failed.length > 0) this.exitCode = 1;
+  }
+}
+
 /** `agent:memory:erase-person` — what `memory.erasePerson` does, asked for by hand. */
 export class AgentMemoryErasePerson extends MemoryCommand {
   static override commandName = 'agent:memory:erase-person';
