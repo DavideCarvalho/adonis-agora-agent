@@ -173,7 +173,7 @@ Deploy the new setting, then run it once. It takes one bank with `bankId`, works
 | `'auto'` (default) | the first available: durable, queue, in-process | depends |
 | `'durable'` | [`@adonis-agora/durable`](/docs/durable) workflows | yes |
 | `'queue'` | [`@adonisjs/queue`](https://docs.adonisjs.com/guides/digging-deeper/queues) jobs, handled by `node ace queue:work` | yes |
-| `'in-process'` | timers in the web process | partly: a normal shutdown runs the waiting jobs, for up to 10 seconds; a crash loses them |
+| `'in-process'` | timers in the web process | partly: a normal shutdown runs the waiting jobs, for up to 10 seconds; a crash loses them. A failed one is tried twice more |
 | `'sync'` | the caller, inline | — |
 
 `'durable'` and `'queue'` fail at boot when their package is missing, so name the one you expect. Use `memoryDispatchers.queue()` to choose the queue and retries:

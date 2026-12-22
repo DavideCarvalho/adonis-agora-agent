@@ -97,6 +97,13 @@ export function localReranker(
   };
 }
 
+/** Whether the setting asks for the built-in one; a reranker of yours may have a `provider` too. */
+export function isLocalReranker(
+  setting: MemoryRerankerSetting,
+): setting is 'local' | ({ provider: 'local' } & LocalRerankerOptions) {
+  return setting === 'local' || ('provider' in setting && setting.provider === 'local');
+}
+
 /** Turns the `reranker` setting into a reranker, failing at boot when `'local'` cannot run. */
 export async function resolveMemoryReranker(
   setting: MemoryRerankerSetting | undefined,
@@ -107,7 +114,7 @@ export async function resolveMemoryReranker(
   } = {},
 ): Promise<Reranker | undefined> {
   if (setting === undefined) return undefined;
-  if (setting !== 'local' && !('provider' in setting)) return setting;
+  if (!isLocalReranker(setting)) return setting;
   const options: LocalRerankerOptions = setting === 'local' ? {} : setting;
   if (deps.musl ?? isMuslLinux()) {
     throw new Error(

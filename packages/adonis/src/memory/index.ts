@@ -1,7 +1,7 @@
 import type { EmbeddingProvider } from '../spi/embedding-provider.js';
 import { InProcessMemoryDispatcher } from './dispatchers.js';
 import { InMemoryMemoryStore } from './in-memory-store.js';
-import { localReranker } from './local-reranker.js';
+import { isLocalReranker, localReranker } from './local-reranker.js';
 import { LucidMemoryStore } from './lucid-store.js';
 import { MemoryService } from './memory-service.js';
 import type { MemoryEngineOptions, MemoryStore } from './types.js';
@@ -202,11 +202,9 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     extractionModel: options.extractionModel,
     reflectionModel: options.reflectionModel,
     reranker:
-      options.reranker === 'local'
-        ? localReranker()
-        : options.reranker && 'provider' in options.reranker
-          ? localReranker(options.reranker)
-          : options.reranker,
+      options.reranker && isLocalReranker(options.reranker)
+        ? localReranker(options.reranker === 'local' ? {} : options.reranker)
+        : options.reranker,
     maxExtractFacts: options.maxExtractFacts,
     retainChunkSize: options.retainChunkSize,
     files: options.files,

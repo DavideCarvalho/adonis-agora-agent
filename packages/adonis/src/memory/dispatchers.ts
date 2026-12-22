@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { MemoryService } from './memory-service.js';
 import { QueueMemoryDispatcher, type QueueMemoryDispatcherOptions } from './queue-dispatcher.js';
-import type { ConsolidateInput, RetainInput } from './types.js';
+import type { ConsolidateInput, RetainInput, RetainResult } from './types.js';
 
 /** Runtime context passed to a custom or built-in dispatcher factory inside `AgentProvider`. */
 export interface MemoryDispatcherContext {
@@ -37,6 +37,8 @@ export interface MemoryJobDispatcher {
 export interface InProcessMemoryDispatcherOptions {
   /** Called when a background in-process retain/consolidate job throws. Defaults to `console.error`. */
   onError?: (error: unknown, context: { op: 'retain' | 'consolidate'; bankId: string }) => void;
+  /** Waits before each new attempt of a failed retain. Default `[1000, 5000]`; `[]` never retries. */
+  retryDelaysMs?: readonly number[];
 }
 
 interface PendingRetainEntry {
@@ -52,6 +54,7 @@ interface PendingRetainEntry {
  */
 export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
   readonly #service: MemoryService;
+  readonly #retryDelaysMs: readonly number[];
   readonly #onError: (
     error: unknown,
     context: { op: 'retain' | 'consolidate'; bankId: string },
@@ -61,6 +64,7 @@ export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
 
   constructor(service: MemoryService, options: InProcessMemoryDispatcherOptions = {}) {
     this.#service = service;
+    this.#retryDelaysMs = options.retryDelaysMs ?? [1000, 5000];
     this.#onError =
       options.onError ??
       ((error, ctx) => {
@@ -91,11 +95,7 @@ export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
       this.#pending.delete(key);
       const task = (async () => {
         try {
-          const result = await this.#service.executeRetain({
-            ...input,
-            async: false,
-            consolidate: false,
-          });
+          const result = await this.#retain(input);
           if (input.consolidate !== false && !result.skipped && result.unitsCreated > 0) {
             await this.#service.executeConsolidate({
               bankId: input.bankId,
@@ -116,6 +116,19 @@ export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
     if (typeof timer.unref === 'function') timer.unref();
     this.#pending.set(key, { runId, input, timer });
     return { runId };
+  }
+
+  /** Nothing retries an in-process job later, so a failure is tried again here. */
+  async #retain(input: RetainInput): Promise<RetainResult> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.#service.executeRetain({ ...input, async: false, consolidate: false });
+      } catch (error) {
+        const delay = this.#retryDelaysMs[attempt];
+        if (delay === undefined) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
   }
 
   async enqueueConsolidate(input: ConsolidateInput): Promise<{ runId: string }> {
@@ -140,11 +153,7 @@ export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
       clearTimeout(entry.timer);
       const task = (async () => {
         try {
-          const result = await this.#service.executeRetain({
-            ...entry.input,
-            async: false,
-            consolidate: false,
-          });
+          const result = await this.#retain(entry.input);
           if (entry.input.consolidate !== false && !result.skipped && result.unitsCreated > 0) {
             await this.#service.executeConsolidate({
               bankId: entry.input.bankId,

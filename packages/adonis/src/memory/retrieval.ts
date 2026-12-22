@@ -472,6 +472,12 @@ export async function hybridRecall(
       }
       await followFrom([...rankMap(semanticScores).keys()]);
     }
+    // The graph reaches units older than the window.
+    const loaded = new Set(loadedUnits.map((unit) => unit.id));
+    const older = [...graphScores.keys(), ...relatedScores.keys()].filter((id) => !loaded.has(id));
+    if (older.length > 0) {
+      loadedUnits.push(...(await deps.store.getUnitsByIds(bankId, [...new Set(older)])));
+    }
   }
 
   // Hard filter units by bank, tenant, kind & scopeFilter (defense in depth: a vector index or a
