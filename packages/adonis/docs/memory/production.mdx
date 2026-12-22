@@ -38,9 +38,7 @@ export default defineConfig({
 
 ## Where it is stored
 
-<Callout type="warn" title="Set store and connection yourself">
-Without `store`, memory uses Lucid only if the agent's `store` is named exactly `'lucid'`. With any other name it falls back to **process memory**, silently, and is lost on restart. Without `connection`, it uses the app's default Lucid connection, even if the agent's store is on another one.
-</Callout>
+Memory uses the same Lucid connection as the agent's store, unless you set `connection`. When the agent's store is not a Lucid one and you set no `store`, memories stay in the process and are lost on restart; the app warns at boot.
 
 The engine creates its tables and indexes at boot or on first use. No migration is published. The database user therefore needs `CREATE` rights.
 
@@ -56,7 +54,23 @@ The engine creates its tables and indexes at boot or on first use. No migration 
 
 They go in the schema set by `memoryEngine.schema`, else by the [`schema`](/docs/agent/config-reference#schema) of `config/agent.ts`. SQLite refuses a schema.
 
-`autoCreateTables: false` stops the store from creating tables, but not pgvector: with that index, the extension, the tables and the vector column are still created at boot.
+To create them in a migration instead, set `autoCreateTables: false`. The engine then runs no DDL, and refuses to boot if the vector column is missing:
+
+```ts title="database/migrations/1790000000000_create_agent_memory.ts"
+import { ensureMemoryTables, PgvectorMemoryIndex } from '@adonis-agora/agent/memory'
+import { BaseSchema } from '@adonisjs/lucid/schema'
+
+export default class extends BaseSchema {
+  async up() {
+    this.defer(async (db) => {
+      await ensureMemoryTables(db)
+      await new PgvectorMemoryIndex(db).ensure()
+    })
+  }
+}
+```
+
+Run both again after an upgrade that changes the tables: they only add what is missing. A vector width used for the first time also needs `ensure()` to get its index.
 
 After an upgrade that adds an index, the next boot builds it with a plain `CREATE INDEX`, which blocks writes to the table meanwhile. On a large PostgreSQL table, create it beforehand with `CREATE INDEX CONCURRENTLY` under the same name.
 
@@ -66,7 +80,7 @@ On PostgreSQL, `vectorIndex: 'auto'` means pgvector. At boot the engine runs `CR
 
 - Vectors live in the `embedding_vec` column of `agent_memory_unit`, with one HNSW index per vector width.
 - The bank, tenant, kind and tag filters run in the same SQL. With pgvector 0.8 or newer, the search keeps going until it has enough allowed rows (`hnsw.iterative_scan`).
-- **Use at most 2000 dimensions**, the most an HNSW index accepts. `text-embedding-3-large` has 3072 by default, so ask for fewer with `dimensions`. Otherwise the write fails after the fact is saved, leaving it without a vector.
+- **Prefer 2000 dimensions or fewer**, the most an HNSW index accepts. Wider vectors work, but each search reads every vector of the bank, and the app warns once. `text-embedding-3-large` has 3072 by default, so ask for fewer with `dimensions`.
 
 ### Another vector database
 
@@ -107,7 +121,7 @@ export function myVectorIndex(client: VectorClient): MemoryVectorIndex {
 }
 ```
 
-Your `nearest` should apply as much of `filter` as it can: bank, model, tenant (`undefined` is any, `null` is none), kinds, and [tags](/docs/agent/memory/isolation#scope-tags). Otherwise the nearest results may all be ones the reader cannot see. Add the optional `retag` and `renameBank` if you use those methods.
+Your `nearest` should apply as much of `filter` as it can: bank, model, tenant (`undefined` is any, `null` is none), kinds, and [tags](/docs/agent/memory/isolation#scope-tags). Otherwise the nearest results may all be ones the reader cannot see. Add the optional `retag` and `renameBank` if you use those methods, and `markSuperseded` to drop replaced facts from the index.
 
 ## Embeddings
 
@@ -158,7 +172,7 @@ Deploy the new setting, then run it once. It takes one bank with `bankId`, works
 | `'auto'` (default) | the first available: durable, queue, in-process | depends |
 | `'durable'` | [`@adonis-agora/durable`](/docs/durable) workflows | yes |
 | `'queue'` | [`@adonisjs/queue`](https://docs.adonisjs.com/guides/digging-deeper/queues) jobs, handled by `node ace queue:work` | yes |
-| `'in-process'` | timers in the web process | **no**: jobs still waiting at shutdown are dropped |
+| `'in-process'` | timers in the web process | partly: a normal shutdown runs the waiting jobs, for up to 10 seconds; a crash loses them |
 | `'sync'` | the caller, inline | — |
 
 `'durable'` and `'queue'` fail at boot when their package is missing, so name the one you expect. Use `memoryDispatchers.queue()` to choose the queue and retries:
@@ -183,9 +197,7 @@ For BullMQ, SQS and others, implement `MemoryJobDispatcher` (`enqueueRetain`, `e
 - `'after_turn'` retains after every turn. With `dispatcher: 'sync'`, both modes run before the turn ends, and the user waits.
 - `'manual'` never does. You call `retain`.
 
-<Callout type="warn" title="Long conversations lose their oldest facts">
-Automatic retain sends the last 22 messages plus the new answer, and each version replaces the facts of the previous one. When an early message leaves that window, facts found only there are deleted. For what must last, use `remember` (for example, from a [tool](/docs/agent/memory/structured-memory#letting-the-model-write-a-fact)), or set `autoRetain: 'manual'` and retain in parts, each with its own `documentId`.
-</Callout>
+A conversation is kept in parts of 20 messages: `thread:<id>`, `thread:<id>#part-2`, and so on. A turn extracts again only the part it wrote to, so the cost does not grow with the conversation and the facts of earlier parts stay. `beforeRetain` runs once per part.
 
 ## Cost
 
@@ -198,7 +210,7 @@ Automatic retain sends the last 22 messages plus the new answer, and each versio
 | `reflect` | 1 | 1 |
 
 - Recalled memories also add up to `maxTokens` (1200) to the turn's prompt.
-- Consolidation is usually the largest call: up to 80 units, 40 entities and **every** mental model of the bank. Use a small `extractionModel`, which covers extraction and consolidation, and a longer `debounceMs`.
+- Consolidation is usually the largest call: up to 80 units, 40 entities and every mental model with the same tags. Started by hand on a bank with many audiences, it makes one call for each. Use a small `extractionModel`, which covers extraction and consolidation, and a longer `debounceMs`.
 - `extractionModel` and `reflectionModel` are ids of an `aiSdkModels` catalog. A single `aiSdkModel` rejects any id but its own. Left out, the agent's default model is used.
 
 Usage goes to the [ledger](/docs/agent/governance/quota-and-cost#the-usage-ledger) with `feature` set to `memory_retain`, `memory_consolidate`, `memory_reflect` or `memory_embed`. It is attributed to the `actorRef` and **does not count toward quotas**. Local embeddings record nothing. `onUsage` receives each event too.
@@ -253,7 +265,6 @@ export async function loadCatalog(
 
 If you run `remember` in parallel instead:
 
-- Call `ensureBank` first. Parallel first writes to a new bank fail with a duplicate-key error.
 - Never write the same `key` twice at the same time. Both would stay current.
 - Record which rows are done, so a failed run can resume. Repeating an unchanged fact is cheap: it is not embedded again.
 

@@ -99,6 +99,7 @@ export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
           if (input.consolidate !== false && !result.skipped && result.unitsCreated > 0) {
             await this.#service.executeConsolidate({
               bankId: input.bankId,
+              scopeTags: input.scopeTags ?? [],
               ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
               ...(input.actorRef !== undefined ? { actorRef: input.actorRef } : {}),
             });
@@ -147,6 +148,7 @@ export class InProcessMemoryDispatcher implements MemoryJobDispatcher {
           if (entry.input.consolidate !== false && !result.skipped && result.unitsCreated > 0) {
             await this.#service.executeConsolidate({
               bankId: entry.input.bankId,
+              scopeTags: entry.input.scopeTags ?? [],
               ...(entry.input.tenantId !== undefined ? { tenantId: entry.input.tenantId } : {}),
               ...(entry.input.actorRef !== undefined ? { actorRef: entry.input.actorRef } : {}),
             });

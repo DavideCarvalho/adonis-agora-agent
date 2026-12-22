@@ -27,7 +27,12 @@ export async function resolveMemoryVectorIndex(
       );
     }
     index =
-      postgres && lucid ? new PgvectorMemoryIndex(lucid.db, { schema: lucid.schema }) : undefined;
+      postgres && lucid
+        ? new PgvectorMemoryIndex(lucid.db, {
+            schema: lucid.schema,
+            autoCreate: lucid.autoCreateTables,
+          })
+        : undefined;
   }
   await index?.ensure?.();
   return index;

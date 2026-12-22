@@ -585,7 +585,8 @@ export interface AgentStructuredMemoryConfig {
         kinds?: readonly import('./memory/types.js').RecallableNetwork[];
       };
   /**
-   * Auto-retain conversation turns by `documentId = "thread:<threadId>"`:
+   * Auto-retain conversation turns by `documentId = "thread:<threadId>"`. Past 20 messages the
+   * conversation goes on in `thread:<threadId>#part-2`, …; `forget` by the first id takes them all:
    * - `'debounced'` (default): coalesces growing conversations via `debounceMs`
    * - `'after_turn'`: retains immediately after every turn
    * - `'manual'`: never auto-retains; caller invokes `memory.retain(...)` explicitly

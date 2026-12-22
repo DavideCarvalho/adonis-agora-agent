@@ -1,0 +1,297 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  createMemoryService,
+  InMemoryMemoryStore,
+  InProcessMemoryDispatcher,
+  LucidMemoryStore,
+  type MemoryStore,
+  type MemoryVectorIndex,
+} from '../src/memory/index.js';
+import { MemoryService } from '../src/memory/memory-service.js';
+import type { ModelProvider } from '../src/spi/model-provider.js';
+import type { LucidRawRunner } from '../src/stores/lucid.js';
+import { asStoreDb, makeMemoryDb } from './helpers/make-db.js';
+
+const openDbs: Array<ReturnType<typeof makeMemoryDb>> = [];
+afterEach(async () => {
+  while (openDbs.length > 0) await openDbs.pop()?.manager.closeAll();
+});
+function sqlite(): LucidRawRunner {
+  const db = makeMemoryDb();
+  openDbs.push(db);
+  return asStoreDb(db) as unknown as LucidRawRunner;
+}
+
+/** Extracts each "Name: fact" line as a fact about Name; consolidates into one model per call. */
+function scriptedModel(prompts: string[] = []): ModelProvider {
+  return {
+    runTurn: async ({ system, messages }) => {
+      const user = String(messages[0]!.content);
+      let reply: unknown;
+      if (system.includes('consolidation engine')) {
+        prompts.push(user);
+        const { units, entities } = JSON.parse(user);
+        reply = {
+          entitySummaries: entities.map((e: { id: string }) => ({
+            entityId: e.id,
+            summary: 'summary',
+          })),
+          mentalModels: [
+            {
+              key: 'summary',
+              title: 'Summary',
+              content: units.map((u: { content: string }) => u.content).join(' / '),
+              sourceUnitIds: units.map((u: { id: string }) => u.id),
+            },
+          ],
+        };
+      } else {
+        const lines = user.split('Content to retain:')[1]!.trim().split('\n');
+        reply = {
+          facts: lines
+            .filter((line) => line.includes(': '))
+            .map((line) => ({ kind: 'world', content: line, entities: [line.split(': ')[0]] })),
+        };
+      }
+      return {
+        text: JSON.stringify(reply),
+        toolCalls: [],
+        usage: { inputTokens: 1, outputTokens: 1 },
+      };
+    },
+  };
+}
+
+const ada = ['user:ada'];
+const thread = (id: string) => ({ type: 'thread' as const, id });
+
+describe.each([
+  ['in-memory', () => new InMemoryMemoryStore() as MemoryStore],
+  ['lucid (sqlite)', () => new LucidMemoryStore(sqlite()) as MemoryStore],
+])('memory audiences and retention (%s)', (_name, makeStore) => {
+  async function shared(prompts: string[] = []) {
+    const memory = new MemoryService({ store: makeStore(), modelProvider: scriptedModel(prompts) });
+    const base = { bankId: 'b', consolidate: true };
+    await memory.retain({
+      ...base,
+      documentId: 'd1',
+      source: thread('1'),
+      scopeTags: ada,
+      content: 'Zoe: is ill',
+    });
+    await memory.retain({
+      ...base,
+      documentId: 'd2',
+      source: thread('2'),
+      content: 'Office: open',
+    });
+    return memory;
+  }
+  const modelsOf = async (memory: MemoryService) =>
+    (await memory.listMentalModels('b')).map((m) => [m.scopeTags, m.content]).sort();
+
+  it('a mental model carries the tags of its units and reaches only that audience', async () => {
+    const prompts: string[] = [];
+    const memory = await shared(prompts);
+    expect(await modelsOf(memory)).toEqual([
+      [[], 'Office: open'],
+      [ada, 'Zoe: is ill'],
+    ]);
+    // Neither the units nor the entities of one audience are in the other's prompt.
+    expect(prompts[1]).not.toContain('Zoe');
+
+    const kinds = ['mental_model'] as const;
+    const seen = async (scopeFilter?: Parameters<MemoryService['recall']>[0]['scopeFilter']) =>
+      (
+        await memory.recall({
+          bankId: 'b',
+          query: 'ill open',
+          kinds,
+          ...(scopeFilter ? { scopeFilter } : {}),
+        })
+      ).hits.map((hit) => hit.scopeTags);
+    expect(await seen()).toEqual([[]]);
+    expect(await seen({ allowedTags: ['user:bo'] })).toEqual([[]]);
+    expect(await seen({ allowedTags: ada, strictTagsOnly: true })).toEqual([ada]);
+    expect(await seen('all')).toHaveLength(2);
+  });
+
+  it('names an entity only to who can see a unit that mentions it', async () => {
+    const memory = await shared();
+    const names = async (allowedTags: string[]) =>
+      (
+        await memory.recall({ bankId: 'b', query: 'Zoe Office', scopeFilter: { allowedTags } })
+      ).matchedEntities
+        .map((entity) => entity.canonicalName)
+        .sort();
+    expect(await names(['user:bo'])).toEqual(['Office']);
+    expect(await names(ada)).toEqual(['Office', 'Zoe']);
+    // A summary has no tags, so tagged facts never write one.
+    const summaries = (await memory.listEntities('b')).map((e) => [e.canonicalName, e.summary]);
+    expect(summaries.sort()).toEqual([
+      ['Office', 'summary'],
+      ['Zoe', null],
+    ]);
+  });
+
+  it('consolidating the same key under other tags keeps both facts', async () => {
+    const memory = new MemoryService({ store: makeStore() });
+    const fact = (who: string, occurredAt: string) =>
+      memory.remember({
+        bankId: 'b',
+        key: 'drink',
+        content: `${who} drinks`,
+        scopeTags: [who],
+        occurredAt,
+      });
+    await fact('ada', '2026-01-01');
+    await fact('bo', '2026-01-02');
+    expect((await memory.consolidate({ bankId: 'b' })).supersededCount).toBe(0);
+    expect((await memory.listUnits({ bankId: 'b' })).total).toBe(2);
+  });
+
+  it('forgetByTag erases the mental models and entities too', async () => {
+    const memory = await shared();
+    expect(await memory.forgetByTag({ tag: 'user:ada' })).toBe(1);
+    expect(await modelsOf(memory)).toEqual([[[], 'Office: open']]);
+    expect((await memory.listEntities('b')).map((e) => e.canonicalName)).toEqual(['Office']);
+  });
+
+  it('forgetting a unit drops the models built from it, not another audience’s', async () => {
+    const memory = await shared();
+    const [unit] = (await memory.listUnits({ bankId: 'b', exactScopeTags: [] })).items;
+    await memory.forget({ bankId: 'b', unitId: unit!.id });
+    expect(await modelsOf(memory)).toEqual([[ada, 'Zoe: is ill']]);
+    expect((await memory.listEntities('b')).map((e) => e.canonicalName)).toEqual(['Zoe']);
+  });
+
+  it('retag moves the mental models with the units', async () => {
+    const memory = await shared();
+    await memory.retag({ from: 'user:ada', to: 'user:ada2' });
+    expect((await modelsOf(memory)).map(([tags]) => tags)).toEqual([[], ['user:ada2']]);
+  });
+
+  it('a write never changes the tenant of a bank; without one it takes the bank’s', async () => {
+    const memory = new MemoryService({ store: makeStore() });
+    await memory.remember({ bankId: 'b', tenantId: 't1', key: 'a', content: 'one' });
+    const { unit } = await memory.remember({ bankId: 'b', key: 'b', content: 'two' });
+    expect(unit.tenantId).toBe('t1');
+    await memory.remember({ bankId: 'b', tenantId: 't2', key: 'c', content: 'three' });
+    expect((await memory.getBank('b'))?.tenantId).toBe('t1');
+    const mine = await memory.recall({ bankId: 'b', tenantId: 't1', query: 'one two three' });
+    expect(mine.hits.map((hit) => hit.content).sort()).toEqual(['one', 'two']);
+  });
+
+  it('a new version of a document with nothing to keep drops the old facts', async () => {
+    const memory = new MemoryService({ store: makeStore(), modelProvider: scriptedModel() });
+    await memory.retain({ bankId: 'b', documentId: 'd', content: 'Ada: likes tea' });
+    await memory.retain({ bankId: 'b', documentId: 'd', content: 'nothing here' });
+    expect((await memory.listUnits({ bankId: 'b' })).total).toBe(0);
+  });
+
+  it('a document retained without a source stays forgotten', async () => {
+    const memory = new MemoryService({ store: makeStore() });
+    const retain = () =>
+      memory.retain({ bankId: 'b', documentId: 'd', content: 'Ada likes tea a lot' });
+    const { units } = await retain();
+    expect(units[0]?.sourceType).toBe('document');
+    await memory.forget({ bankId: 'b', unitId: units[0]!.id });
+    expect((await retain()).unitsCreated).toBe(0);
+  });
+
+  it('forget by document takes its later parts, and only those', async () => {
+    const memory = new MemoryService({ store: makeStore() });
+    for (const documentId of ['thread:1', 'thread:1#part-2', 'thread:10', 'thread:1#x']) {
+      await memory.retain({ bankId: 'b', documentId, content: `Fact from ${documentId}` });
+    }
+    expect(await memory.forget({ bankId: 'b', documentId: 'thread:1' })).toBe(2);
+    const left = (await memory.listUnits({ bankId: 'b' })).items.map((unit) => unit.documentId);
+    expect(left.sort()).toEqual(['thread:1#x', 'thread:10']);
+    await memory.retain({
+      bankId: 'b',
+      documentId: 'thread:1#part-2',
+      content: 'Fact from thread:1#part-2',
+    });
+    expect((await memory.listUnits({ bankId: 'b' })).total).toBe(2);
+  });
+
+  it('parallel first writes to a bank all succeed', async () => {
+    const memory = new MemoryService({ store: makeStore() });
+    await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        memory.remember({ bankId: 'b', key: `k${i}`, content: `fact ${i}` }),
+      ),
+    );
+    expect((await memory.listUnits({ bankId: 'b' })).total).toBe(6);
+  });
+});
+
+it('tells an external index which units were superseded', async () => {
+  const markSuperseded = vi.fn(async () => {});
+  const vectorIndex: MemoryVectorIndex = {
+    name: 'fake',
+    upsert: async () => {},
+    remove: async () => {},
+    removeBank: async () => {},
+    search: async () => [],
+    markSuperseded,
+  };
+  const memory = createMemoryService({ vectorIndex });
+  const { unit } = await memory.remember({ bankId: 'b', key: 'k', content: 'old' });
+  await memory.remember({ bankId: 'b', key: 'k', content: 'new' });
+  expect(markSuperseded).toHaveBeenCalledWith('b', unit.id);
+});
+
+it('background consolidation only touches the tags that were retained', async () => {
+  const prompts: string[] = [];
+  const memory = createMemoryService({ modelProvider: scriptedModel(prompts) });
+  await memory.retain({ bankId: 'b', content: 'Bo: is away' });
+  memory.setDispatcher(new InProcessMemoryDispatcher(memory));
+  await memory.retain({ bankId: 'b', content: 'Zoe: is ill', scopeTags: ada });
+  await memory.flush();
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).not.toContain('Bo');
+});
+
+it('upgrading a table scopes what was consolidated before models had tags', async () => {
+  const db = sqlite();
+  const seed = new LucidMemoryStore(db);
+  const memory = new MemoryService({ store: seed });
+  const model = (bankId: string, key: string, autoRefresh: boolean) =>
+    memory.upsertMentalModel({
+      id: `${bankId}-${key}`,
+      bankId,
+      tenantId: null,
+      key,
+      title: key,
+      content: 'text',
+      confidence: 1,
+      sourceUnitIds: [],
+      embedding: null,
+      autoRefresh,
+      lastRefreshedAt: '2026-01-01T00:00:00.000Z',
+    });
+  await memory.remember({ bankId: 'open', key: 'k', content: 'x' });
+  await memory.remember({ bankId: 'mixed', key: 'k', content: 'x', scopeTags: ada });
+  await model('open', 'auto', true);
+  await model('mixed', 'auto', true);
+  await model('mixed', 'manual', false);
+  await db.rawQuery('ALTER TABLE agent_memory_mental_model DROP COLUMN scope_tags');
+
+  // Another runner object: provisioning is remembered per runner.
+  const upgraded = new LucidMemoryStore({
+    rawQuery: (sql: string, bindings?: unknown[]) => db.rawQuery(sql, bindings),
+    dialect: (db as { dialect?: unknown }).dialect,
+  } as unknown as LucidRawRunner);
+  const tags = async (bankId: string) =>
+    Object.fromEntries(
+      (await upgraded.listMentalModels(bankId)).map((entry) => [entry.key, entry.scopeTags]),
+    );
+  expect(await tags('open')).toEqual({ auto: [] });
+  expect(await tags('mixed')).toEqual({ auto: null, manual: [] });
+  const hits = await new MemoryService({ store: upgraded }).recall({
+    bankId: 'mixed',
+    query: 'text',
+  });
+  expect(hits.hits.map((hit) => hit.sourceId)).toEqual(['manual']);
+});

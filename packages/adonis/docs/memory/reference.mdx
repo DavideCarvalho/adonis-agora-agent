@@ -14,10 +14,10 @@ In `config/agent.ts`: `structuredMemory(options)`, or a function that returns it
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `store` | `'lucid'` when the agent's `store` is `'lucid'`, else `'memory'` | `'lucid'`, `'memory'` (this process only), or a `MemoryStore`. |
-| `connection` | the app's default Lucid connection | Lucid connection for `store: 'lucid'`. |
+| `store` | `'lucid'` when the agent's store is a Lucid one, else `'memory'` | `'lucid'`, `'memory'` (this process only), or a `MemoryStore`. |
+| `connection` | the agent store's, else the app's default | Lucid connection for `store: 'lucid'`. |
 | `schema` | `config/agent.ts`'s `schema` | Database schema of the tables. |
-| `autoCreateTables` | `true` | Create tables on first use. [pgvector creates them anyway](/docs/agent/memory/production#where-it-is-stored). |
+| `autoCreateTables` | `true` | Create the tables and the vector index. `false`: [do it in a migration](/docs/agent/memory/production#where-it-is-stored). |
 | `embeddings` | `'auto'` | [Who embeds](/docs/agent/memory/production#embeddings). |
 | `vectorIndex` | `'auto'` | `'pgvector'`, `'scan'`, or a `MemoryVectorIndex`. `'auto'` is pgvector on PostgreSQL and scan elsewhere. |
 | `extractionModel` | the agent's default model | Catalog id used to extract and consolidate. |
@@ -73,7 +73,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | --- | --- | --- |
 | `remember(input)` | `bankId`, `key`, `content`; `tenantId?`, `context?`, `kind?` (`'world'`), `scopeTags?`, `source?`, `documentId?`, `actorRef?`, `occurredAt?` (now), `pinned?`, `confidence?` (`1`), `bank?` | `{ unit, superseded, unchanged }` |
 | `retain(input)` | `bankId`, `content`; `tenantId?`, `documentId?`, `idempotencyKey?`, `occurredAt?`, `source?`, `scopeTags?`, `actorRef?`, `bank?`, `async?`, `debounceMs?`, `consolidate?` | `{ queued, runId?, skipped?, units, unitsCreated, entitiesTouched, linksCreated, … }` |
-| `consolidate(input)` | `bankId`; `tenantId?`, `actorRef?`, `mentalModelKeys?` (also refresh these, even with `autoRefresh: false`), `async?` (`true` queues it) | `{ queued, runId?, supersededCount, entitiesUpdated, mentalModelsUpdated, … }` |
+| `consolidate(input)` | `bankId`; `tenantId?`, `scopeTags?` (only this group), `actorRef?`, `mentalModelKeys?` (also refresh these, even with `autoRefresh: false`), `async?` (`true` queues it) | `{ queued, runId?, supersededCount, entitiesUpdated, mentalModelsUpdated, … }` |
 | `reembed(options?)` | `bankId?`, `batchSize?` (`64`) | `{ reembedded, model }` |
 | `executeRetain(input)`, `executeConsolidate(input)` | same as above | Run now, for a custom worker. |
 
@@ -85,7 +85,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | --- | --- | --- |
 | `recall(input)` | `bankId`, `query`; `tenantId?`, `budget?` (`'mid'`), `kinds?`, `scopeFilter?`, `timeRange?`, `includeSuperseded?`, `limit?`, `maxTokens?`, `actorRef?` | `{ hits, matchedEntities, inferredTimeRange, totalCandidates, truncatedByTokens, … }` |
 | `reflect(input)` | same, without `kinds`, `includeSuperseded` and `limit` | `{ answer, citations, recall, bankId }` |
-| `listUnits(filter)` | `bankId`; `tenantId?`, `kind?`, `key?`, `documentId?`, `sourceId?`, `includeSuperseded?`, `scopeFilter?`, `query?`, `limit?` (`50`), `offset?` | `{ items, total }`, newest first |
+| `listUnits(filter)` | `bankId`; `tenantId?`, `kind?`, `key?`, `documentId?`, `documentParts?`, `sourceId?`, `exactScopeTags?`, `includeSuperseded?`, `scopeFilter?`, `query?`, `limit?` (`50`), `offset?` | `{ items, total }`, newest first |
 | `listEntities(bankId, tenantId?)` | | `MemoryEntity[]` |
 | `listMentalModels(bankId, tenantId?)` | | `MemoryMentalModel[]` |
 
@@ -99,14 +99,15 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | `getBank(id, tenantId?)`, `listBanks({ tenantId? })` | `listBanks` includes counts per kind. |
 | `renameBank(from, to)` | Throws if `to` exists. |
 | `purgeBank(id, tenantId?)` | Deletes the bank and all its contents. |
-| `upsertMentalModel(model)`, `deleteMentalModel(bankId, key)` | |
+| `upsertMentalModel(model)` | One per bank, `key` and set of `scopeTags` (default: none). |
+| `deleteMentalModel(bankId, key, scopeTags?)` | Without `scopeTags`, deletes every audience's. |
 
 ### Forgetting
 
 | Method | Notes |
 | --- | --- |
 | `forget({ bankId, unitId?, documentId?, sourceId?, tenantId?, suppress? })` | Matches any selector. `suppress` defaults to `true`. |
-| `forgetByTag({ tag, bankId? })` | Also deletes suppressions with the tag. |
+| `forgetByTag({ tag, bankId? })` | Also deletes mental models and suppressions with the tag. |
 | `retag({ from, to, bankId?, actorRef? })` | |
 
 ### Others

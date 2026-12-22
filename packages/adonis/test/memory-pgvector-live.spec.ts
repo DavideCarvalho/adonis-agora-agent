@@ -195,4 +195,42 @@ describe.skipIf(url === undefined)('memory on pgvector (live)', () => {
     expect(await service.forgetByTag({ tag: 'pessoa:new' })).toBe(1);
     expect((await service.listUnits({ bankId: 'conversas' })).total).toBe(0);
   });
+
+  it('stores and searches vectors wider than HNSW accepts', async () => {
+    const wide = new MemoryService({
+      store,
+      vectorIndex: index,
+      embeddingModel: 'custom:wide',
+      embedder: {
+        embed: async (texts: string[]) =>
+          texts.map((text) =>
+            Array.from({ length: 3072 }, (_, i) => (i === text.length ? 1 : 0.01)),
+          ),
+      },
+    });
+    await wide.remember({ bankId: 'wide', key: 'k', content: 'wide' });
+    const result = await wide.recall({ bankId: 'wide', query: 'zzzz' });
+    expect(result.hits.map((hit) => hit.content)).toEqual(['wide']);
+  });
+
+  it('autoCreateTables: false runs no DDL and says what is missing', async () => {
+    const bare = `${schema}_bare`;
+    const own = new LucidMemoryStore(db.connection('pg') as never, {
+      schema: bare,
+      autoCreateTables: false,
+    });
+    await expect(resolveMemoryVectorIndex('auto', own)).rejects.toThrow(
+      /autoCreateTables is false/,
+    );
+    const { rows } = (await db.rawQuery(
+      `SELECT count(*)::int AS n FROM information_schema.schemata WHERE schema_name = '${bare}'`,
+    )) as { rows: Array<{ n: number }> };
+    expect(rows[0]?.n).toBe(0);
+    // Tables made by a migration are used as they are.
+    const migrated = new LucidMemoryStore(db.connection('pg') as never, {
+      schema,
+      autoCreateTables: false,
+    });
+    expect((await resolveMemoryVectorIndex('auto', migrated))?.name).toBe('pgvector');
+  });
 });

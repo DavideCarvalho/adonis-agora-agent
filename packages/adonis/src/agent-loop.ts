@@ -48,6 +48,7 @@ import {
 } from './elicitation.js';
 import { renderHistorySummary } from './history-window.js';
 import { formatRecallBlock } from './memory/memory-service.js';
+import { documentPartId } from './memory/scope-tags.js';
 import {
   buildMemoryBlock,
   type MemoryConfig,
@@ -1156,6 +1157,9 @@ function turnMessageLimit(window: HistoryWindow | undefined): number | undefined
   }
   return window.maxMessages;
 }
+
+/** Messages per part when a conversation is retained (see `documentPartId`). */
+const RETAIN_PART_MESSAGES = 20;
 
 /**
  * Read the thread: the store's bounded WINDOW where it offers one, else its whole transcript cut to
@@ -4391,7 +4395,8 @@ async function runAgentTurn<TOutput = unknown>(
     }),
   );
 
-  // Hindsight-style post-turn auto-retain by `documentId = "thread:<threadId>"` (best-effort).
+  // Hindsight-style post-turn auto-retain by `documentId = "thread:<threadId>"`, a
+  // new part every {@link RETAIN_PART_MESSAGES} messages (best-effort).
   if (
     deps.structuredMemory !== undefined &&
     structuredMemoryScope?.bankId.trim() &&
@@ -4403,43 +4408,59 @@ async function runAgentTurn<TOutput = unknown>(
       const scope = structuredMemoryScope;
       await hooks.step('structured_memory:retain', async () => {
         try {
-          const transcriptLines = thread.messages
-            .filter((msg) => msg.role === 'user' || msg.role === 'assistant')
-            .slice(-22)
-            .map((msg) => {
-              const label = msg.role === 'user' ? 'User' : 'Assistant';
-              const text = typeof msg.content === 'string' ? msg.content : '';
-              return text.trim() ? `${label}: ${text.trim()}` : '';
-            })
-            .filter(Boolean);
-          transcriptLines.push(`Assistant: ${lastText.trim()}`);
-          let content: string | null = transcriptLines.join('\n\n');
-          if (sm.config.beforeRetain) {
-            content = await sm.config.beforeRetain({
-              content,
-              actor: input.actor,
-              threadId: input.threadId,
-              ...(input.agentName !== undefined ? { agentName: input.agentName } : {}),
-              ...(input.pageContext !== undefined ? { pageContext: input.pageContext } : {}),
-              scope,
-            });
+          // A bounded history window loads only the thread's tail; the parts below are counted from
+          // its beginning, so read it whole.
+          const messages =
+            turnMessageLimit(deps.historyWindow) === undefined
+              ? thread.messages
+              : ((await deps.store.getThread(input.threadId))?.messages ?? thread.messages);
+          const lines: string[] = [];
+          let turnStart = 0;
+          for (const msg of messages) {
+            if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+            const text = typeof msg.content === 'string' ? msg.content.trim() : '';
+            if (!text) continue;
+            if (msg.role === 'user') turnStart = lines.length;
+            lines.push(`${msg.role === 'user' ? 'User' : 'Assistant'}: ${text}`);
           }
-          if (content === null || !content.trim()) return true;
+          const answer = `Assistant: ${lastText.trim()}`;
+          if (lines.at(-1) !== answer) lines.push(answer);
           const debounceMs =
             mode === 'debounced' ? (sm.config.debounceMs ?? sm.service.defaultDebounceMs) : 0;
-          await sm.service.retain({
-            bankId: scope.bankId,
-            tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
-            content,
-            documentId: `thread:${input.threadId}`,
-            ...(scope.bank !== undefined ? { bank: scope.bank } : {}),
-            source: { type: 'thread', id: input.threadId },
-            ...(scope.scopeTags !== undefined ? { scopeTags: scope.scopeTags } : {}),
-            actorRef: input.actor.id,
-            debounceMs,
-            async: sm.service.hasDurableDispatcher,
-            consolidate: true,
-          });
+          // Each stretch of the conversation is its own document, so only the one(s) this turn
+          // wrote to are extracted again and what the earlier ones taught stays.
+          const firstPart = Math.floor(turnStart / RETAIN_PART_MESSAGES);
+          const lastPart = Math.floor((lines.length - 1) / RETAIN_PART_MESSAGES);
+          for (let part = firstPart; part <= lastPart; part++) {
+            const start = part * RETAIN_PART_MESSAGES;
+            let content: string | null = lines
+              .slice(start, start + RETAIN_PART_MESSAGES)
+              .join('\n\n');
+            if (sm.config.beforeRetain) {
+              content = await sm.config.beforeRetain({
+                content,
+                actor: input.actor,
+                threadId: input.threadId,
+                ...(input.agentName !== undefined ? { agentName: input.agentName } : {}),
+                ...(input.pageContext !== undefined ? { pageContext: input.pageContext } : {}),
+                scope,
+              });
+            }
+            if (content === null || !content.trim()) continue;
+            await sm.service.retain({
+              bankId: scope.bankId,
+              tenantId: scope.tenantId ?? input.actor.tenantRef ?? null,
+              content,
+              documentId: documentPartId(`thread:${input.threadId}`, part + 1),
+              ...(scope.bank !== undefined ? { bank: scope.bank } : {}),
+              source: { type: 'thread', id: input.threadId },
+              ...(scope.scopeTags !== undefined ? { scopeTags: scope.scopeTags } : {}),
+              actorRef: input.actor.id,
+              debounceMs,
+              async: sm.service.hasDurableDispatcher,
+              consolidate: true,
+            });
+          }
         } catch (error) {
           console.warn(
             `[@adonis-agora/agent] structured_memory auto-retain skipped for thread ${input.threadId}:`,

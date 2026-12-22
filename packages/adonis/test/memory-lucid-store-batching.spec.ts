@@ -218,7 +218,8 @@ describe('LucidMemoryStore batched writes (statement counts)', () => {
 
     traffic.statements = 0;
     await memory.remember({ bankId: 'bank-a', key: 'k-1', content: 'first' });
-    expect(traffic.statements).toBe(5);
+    // The bank is read back after its insert, which a concurrent first write may have won.
+    expect(traffic.statements).toBe(6);
 
     traffic.statements = 0;
     await memory.remember({ bankId: 'bank-a', key: 'k-1', content: 'second' });

@@ -378,8 +378,26 @@ export async function hybridRecall(
       matchesScopeFilter(unit.scopeTags, scopeFilter),
   );
 
-  // If caller asked for strict tag isolation, mental models (bank-wide) are excluded.
-  const candidateModels = scopeFilter?.strictTagsOnly ? [] : allMentalModels;
+  // A model carries the tags of the units it summarizes and is gated like them. One of unknown
+  // origin (no tags recorded) only reaches a caller who asked for the whole bank.
+  const candidateModels = allMentalModels.filter(
+    (model) =>
+      scopeFilter === undefined ||
+      (model.scopeTags != null && matchesScopeFilter(model.scopeTags, scopeFilter)),
+  );
+
+  // An entity exists because some unit mentions it: name it only to a caller who sees such a unit.
+  let visibleEntities = matchedEntities;
+  if (scopeFilter !== undefined && matchedEntities.length > 0) {
+    const mentions = new Set(entityUnitIds);
+    const visibleMentions = candidateUnits
+      .filter((unit) => mentions.has(unit.id))
+      .map((unit) => unit.id);
+    const names = new Set(
+      [...(await deps.store.getUnitEntityNames(bankId, visibleMentions)).values()].flat(),
+    );
+    visibleEntities = matchedEntities.filter((entity) => names.has(entity.canonicalName));
+  }
 
   // Build unified candidate list (units + mental models)
   type Candidate =
@@ -607,7 +625,7 @@ export async function hybridRecall(
             confidence: entry.candidate.model.confidence,
             sourceType: 'mental_model',
             sourceId: entry.candidate.model.key,
-            scopeTags: [],
+            scopeTags: entry.candidate.model.scopeTags ?? [],
             entities: [],
             scores: entry.scores,
           };
@@ -626,7 +644,7 @@ export async function hybridRecall(
     query: input.query,
     budget,
     inferredTimeRange: inferredTime,
-    matchedEntities,
+    matchedEntities: visibleEntities,
     hits,
     totalCandidates: candidates.length,
     truncatedByTokens,

@@ -412,9 +412,10 @@ describe('structured memory engine (Hindsight-style)', () => {
         embeddingModel: null,
       },
     ]);
-    await store.upsertEntities('proj:tcc', 't1', [
+    const [tcc] = await store.upsertEntities('proj:tcc', 't1', [
       { canonicalName: 'TCC', entityType: 'project', seenAt: '2026-12-01T10:00:00.000Z' },
     ]);
+    await store.linkUnitEntities('proj:tcc', [{ unitId: 'new-deadline', entityId: tcc!.id }]);
 
     const consolidated = await memory.consolidate({ bankId: 'proj:tcc', tenantId: 't1' });
     expect(consolidated.supersededCount).toBe(1);

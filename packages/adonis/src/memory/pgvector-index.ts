@@ -20,7 +20,16 @@ export interface PgvectorMemoryIndexOptions {
   iterativeScan?: 'relaxed_order' | 'strict_order' | false;
   /** `hnsw.ef_search` for searches (pgvector default 40). */
   efSearch?: number;
+  /**
+   * Create the extension, the column and the indexes (default `true`). `false` runs no DDL and fails
+   * at boot when the vector column is missing: run `new PgvectorMemoryIndex(db).ensure()` in a
+   * migration instead.
+   */
+  autoCreate?: boolean;
 }
+
+/** The widest `vector` an HNSW index accepts. */
+const MAX_HNSW_DIMENSIONS = 2000;
 
 interface TransactionRunner extends LucidRawRunner {
   transaction<T>(callback: (trx: unknown) => Promise<T>): Promise<T>;
@@ -39,6 +48,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
   readonly #units: string;
   readonly #iterativeScan: 'relaxed_order' | 'strict_order' | false;
   readonly #efSearch: number | undefined;
+  readonly #autoCreate: boolean;
   readonly #indexedWidths = new Set<number>();
   #ready: Promise<void> | undefined;
   #iterativeSupport: Promise<boolean> | undefined;
@@ -54,6 +64,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
     this.#units = memoryTablesSql(options.schema).units;
     this.#iterativeScan = options.iterativeScan ?? 'relaxed_order';
     this.#efSearch = options.efSearch;
+    this.#autoCreate = options.autoCreate ?? true;
   }
 
   ensure(): Promise<void> {
@@ -68,6 +79,18 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
   }
 
   async #provision(): Promise<void> {
+    if (!this.#autoCreate) {
+      try {
+        await this.#db.rawQuery(`SELECT "embedding_vec" FROM ${this.#units} WHERE 1 = 0`);
+      } catch (error) {
+        throw new Error(
+          `[@adonis-agora/agent] memoryEngine.autoCreateTables is false and ${this.#units}."embedding_vec" cannot be read (${
+            error instanceof Error ? error.message : String(error)
+          }). Create it in a migration with \`new PgvectorMemoryIndex(db, { schema }).ensure()\`, or set vectorIndex: 'scan'.`,
+        );
+      }
+      return;
+    }
     try {
       await this.#db.rawQuery('CREATE EXTENSION IF NOT EXISTS vector');
     } catch (error) {
@@ -91,6 +114,14 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
 
   async #ensureWidth(width: number): Promise<void> {
     if (!Number.isInteger(width) || width <= 0 || this.#indexedWidths.has(width)) return;
+    if (!this.#autoCreate) return;
+    if (width > MAX_HNSW_DIMENSIONS) {
+      this.#indexedWidths.add(width);
+      process.emitWarning(
+        `[@adonis-agora/agent] memoryEngine: ${width}-dimension vectors are searched without an index (pgvector's HNSW takes at most ${MAX_HNSW_DIMENSIONS}), which is slow on a large bank. Ask the embedder for fewer with \`dimensions\`.`,
+      );
+      return;
+    }
     try {
       await this.#db.rawQuery(
         `CREATE INDEX IF NOT EXISTS "${MEMORY_TABLES.units}_vec_${width}_idx" ON ${this.#units}

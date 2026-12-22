@@ -5,7 +5,7 @@ import {
   validateSchema,
 } from '../stores/db-schema.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
-import { type AgentSchemaOptions, forDialect } from '../stores/lucid-schema.js';
+import { type AgentSchemaOptions, addMissingColumns, forDialect } from '../stores/lucid-schema.js';
 import { dialectOf, isMySql, portableSql } from '../stores/sql-dialect.js';
 
 export const MEMORY_TABLES = {
@@ -143,6 +143,7 @@ export function memoryTableStatements(schema?: string): {
         "source_unit_ids" TEXT NOT NULL DEFAULT ('[]'),
         "embedding" TEXT NULL,
         "auto_refresh" INTEGER NOT NULL DEFAULT 1,
+        "scope_tags" TEXT NULL,
         "last_refreshed_at" VARCHAR(64) NOT NULL,
         "updated_at" VARCHAR(64) NOT NULL
       )`,
@@ -246,6 +247,34 @@ export function memoryPostgresStatements(schema?: string): Array<{ name: string;
   ];
 }
 
+/**
+ * Once, when `scope_tags` is added to an existing table. Mental models and entity summaries written
+ * before it may hold what tagged units said. In a bank without tagged units there is nothing to hide,
+ * and a hand-written model (`auto_refresh` off) is what someone chose to share: both become bank-wide.
+ * The other models keep `NULL` (hidden until consolidation rewrites them), and the summaries go.
+ */
+async function scopeExistingSummaries(
+  db: LucidRawRunner,
+  schema: string | undefined,
+): Promise<void> {
+  const q = memoryTablesSql(schema);
+  const taggedBanks = `SELECT "bank_id" FROM ${q.units} WHERE "scope_tags" <> '[]'`;
+  await db.rawQuery(
+    portableSql(
+      db,
+      `UPDATE ${q.mentalModels} SET "scope_tags" = '[]'
+       WHERE "auto_refresh" = 0 OR "bank_id" NOT IN (${taggedBanks})`,
+    ),
+  );
+  await db.rawQuery(
+    portableSql(
+      db,
+      `UPDATE ${q.entities} SET "summary" = NULL
+       WHERE "summary" IS NOT NULL AND "bank_id" IN (${taggedBanks})`,
+    ),
+  );
+}
+
 const provisionedMemory = new WeakMap<object, Map<string, Promise<void>>>();
 
 async function createMemoryTables(
@@ -266,6 +295,13 @@ async function createMemoryTables(
       if (code !== '42P07' && code !== 'ER_TABLE_EXISTS_ERROR') throw error;
     }
   }
+
+  const repaired = await addMissingColumns(
+    db,
+    [{ table: MEMORY_TABLES.mentalModels, column: 'scope_tags', type: 'TEXT NULL' }],
+    schema,
+  );
+  if (repaired.length > 0) await scopeExistingSummaries(db, schema);
 
   const dialect = dialectOf(db);
   const allIndexes = /postgres|pg/i.test(dialect)

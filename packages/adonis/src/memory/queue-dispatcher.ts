@@ -185,6 +185,7 @@ export class QueueMemoryDispatcher implements MemoryJobDispatcher {
         if (payload.consolidate !== false && !result.skipped && result.unitsCreated > 0) {
           await dispatcher.enqueueConsolidate({
             bankId: payload.bankId,
+            scopeTags: payload.scopeTags ?? [],
             ...(payload.tenantId !== undefined ? { tenantId: payload.tenantId } : {}),
             ...(payload.actorRef !== undefined ? { actorRef: payload.actorRef } : {}),
           });

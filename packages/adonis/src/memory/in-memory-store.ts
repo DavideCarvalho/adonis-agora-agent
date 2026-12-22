@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { matchesScopeFilter } from './retrieval.js';
+import { documentPartPrefix, sameScopeTags } from './scope-tags.js';
 import type {
   ForgetByTagInput,
   ForgetInput,
@@ -43,6 +44,15 @@ function matchesTenant(recordTenantId: string | null, filterTenantId?: string | 
   return recordTenantId === filterTenantId;
 }
 
+function isDocumentPart(documentId: string | null, whole: string): boolean {
+  return documentId?.startsWith(documentPartPrefix(whole)) === true;
+}
+
+/** One model per bank, key and audience (`null` = unknown). */
+function modelId(bankId: string, key: string, scopeTags: readonly string[] | null): string {
+  return JSON.stringify([bankId, key, scopeTags === null ? null : [...scopeTags].sort()]);
+}
+
 /**
  * In-memory implementation of {@link MemoryStore} for unit tests, local prototypes,
  * and zero-database setups. Implements the full bitemporal, entity-graph, and scope-tag contract.
@@ -54,7 +64,7 @@ export class InMemoryMemoryStore implements MemoryStore {
   readonly #unitEntities = new Map<string, Set<string>>(); // unitId -> Set<entityId>
   readonly #entityUnits = new Map<string, Set<string>>(); // entityId -> Set<unitId>
   readonly #links = new Map<string, MemoryLink>();
-  readonly #mentalModels = new Map<string, MemoryMentalModel>(); // `${bankId}::${key}`
+  readonly #mentalModels = new Map<string, MemoryMentalModel>(); // modelId()
   readonly #ingests = new Set<string>(); // `${bankId}::${idempotencyKey}`
   readonly #suppressions = new Map<string, MemorySuppression>(); // `${bankId}::${documentId}::${hash}`
 
@@ -204,6 +214,13 @@ export class InMemoryMemoryStore implements MemoryStore {
       if (input.bankId !== undefined && row.bankId !== input.bankId) continue;
       row.scopeTags = [...new Set(row.scopeTags.map((t) => (t === input.from ? input.to : t)))];
     }
+    for (const [id, model] of [...this.#mentalModels.entries()]) {
+      if (input.bankId !== undefined && model.bankId !== input.bankId) continue;
+      if (!model.scopeTags?.includes(input.from)) continue;
+      const scopeTags = [...new Set(model.scopeTags.map((t) => (t === input.from ? input.to : t)))];
+      this.#mentalModels.delete(id);
+      this.#mentalModels.set(modelId(model.bankId, model.key, scopeTags), { ...model, scopeTags });
+    }
     return out;
   }
 
@@ -219,7 +236,10 @@ export class InMemoryMemoryStore implements MemoryStore {
     for (const [key, model] of [...this.#mentalModels.entries()]) {
       if (model.bankId !== from) continue;
       this.#mentalModels.delete(key);
-      this.#mentalModels.set(`${to}::${model.key}`, { ...model, bankId: to });
+      this.#mentalModels.set(modelId(to, model.key, model.scopeTags ?? null), {
+        ...model,
+        bankId: to,
+      });
     }
     for (const key of [...this.#ingests]) {
       if (!key.startsWith(`${from}::`)) continue;
@@ -325,7 +345,13 @@ export class InMemoryMemoryStore implements MemoryStore {
       if (unit.deletedAt !== null) continue;
       if (!matchesTenant(unit.tenantId, filter.tenantId)) continue;
       if (filter.kind && unit.kind !== filter.kind) continue;
-      if (filter.documentId !== undefined && unit.documentId !== filter.documentId) continue;
+      if (
+        filter.documentId !== undefined &&
+        unit.documentId !== filter.documentId &&
+        !(filter.documentParts && isDocumentPart(unit.documentId, filter.documentId))
+      )
+        continue;
+      if (filter.exactScopeTags && !sameScopeTags(unit.scopeTags, filter.exactScopeTags)) continue;
       if (filter.key !== undefined && unit.key !== filter.key) continue;
       if (filter.sourceId !== undefined && unit.sourceId !== filter.sourceId) continue;
       if (!filter.includeSuperseded && unit.validUntil !== null) continue;
@@ -379,7 +405,9 @@ export class InMemoryMemoryStore implements MemoryStore {
       const hit =
         (input.unitId !== undefined && unit.id === input.unitId) ||
         (input.sourceId !== undefined && unit.sourceId === input.sourceId) ||
-        (input.documentId !== undefined && unit.documentId === input.documentId);
+        (input.documentId !== undefined &&
+          (unit.documentId === input.documentId ||
+            isDocumentPart(unit.documentId, input.documentId)));
       if (!hit) continue;
       this.#units.delete(id);
       this.#removeUnitReferences(id);
@@ -638,11 +666,13 @@ export class InMemoryMemoryStore implements MemoryStore {
 
   async upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel> {
     const now = new Date().toISOString();
-    const composite = `${model.bankId}::${model.key}`;
+    const scopeTags = model.scopeTags === undefined ? [] : model.scopeTags;
+    const composite = modelId(model.bankId, model.key, scopeTags);
     const existing = this.#mentalModels.get(composite);
     const saved: MemoryMentalModel = {
       ...model,
       id: existing?.id ?? model.id,
+      scopeTags: scopeTags === null ? null : [...scopeTags],
       sourceUnitIds: [...model.sourceUnitIds],
       embedding: model.embedding ? [...model.embedding] : null,
       updatedAt: now,
@@ -661,8 +691,35 @@ export class InMemoryMemoryStore implements MemoryStore {
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async deleteMentalModel(bankId: string, key: string): Promise<boolean> {
-    return this.#mentalModels.delete(`${bankId}::${key}`);
+  async deleteMentalModel(
+    bankId: string,
+    key: string,
+    scopeTags?: readonly string[] | null,
+  ): Promise<boolean> {
+    if (scopeTags !== undefined) return this.#mentalModels.delete(modelId(bankId, key, scopeTags));
+    let deleted = false;
+    for (const [id, model] of [...this.#mentalModels.entries()]) {
+      if (model.bankId !== bankId || model.key !== key) continue;
+      deleted = this.#mentalModels.delete(id) || deleted;
+    }
+    return deleted;
+  }
+
+  async entityIdsOfUnits(_bankId: string, unitIds: readonly string[]): Promise<string[]> {
+    return [...new Set(unitIds.flatMap((id) => [...(this.#unitEntities.get(id) ?? [])]))];
+  }
+
+  async pruneEntities(bankId: string, entityIds: readonly string[]): Promise<void> {
+    for (const id of entityIds) {
+      const entity = this.#entities.get(id);
+      if (!entity || entity.bankId !== bankId) continue;
+      if (this.#entityUnits.get(id)?.size) {
+        entity.summary = null;
+      } else {
+        this.#entities.delete(id);
+        this.#entityUnits.delete(id);
+      }
+    }
   }
 
   #removeUnitReferences(unitId: string): void {
