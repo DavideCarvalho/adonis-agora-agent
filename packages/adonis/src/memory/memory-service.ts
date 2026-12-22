@@ -681,9 +681,13 @@ export class MemoryService {
 
   /**
    * Everything remembered about a person, where `memoryEngine.person` says it is, newest first: to
-   * show it to them, or for a data request. `history` adds the facts since replaced.
+   * show it to them, or for a data request. `history` adds the facts since replaced; `onlyUnits`
+   * leaves the mental models and files unread.
    */
-  async memoriesOf(personId: string, options: { history?: boolean } = {}): Promise<PersonMemories> {
+  async memoriesOf(
+    personId: string,
+    options: { history?: boolean; onlyUnits?: boolean } = {},
+  ): Promise<PersonMemories> {
     if (!personId?.trim()) throw new MemoryScopeError('memory.memoriesOf requires a person id');
     const units = new Map<string, MemoryUnit>();
     const mentalModels = new Map<string, MemoryMentalModel>();
@@ -703,6 +707,7 @@ export class MemoryService {
         page.items.forEach(keep);
         if (page.items.length < PAGE) break;
       }
+      if (options.onlyUnits) continue;
       for (const model of await this.#store.listMentalModels(bankId)) {
         mentalModels.set(model.id, model);
       }
@@ -710,7 +715,8 @@ export class MemoryService {
         files.set(`${bankId} ${file.id}`, file);
       }
     }
-    for (const tag of (await this.#person?.tags?.(personId)) ?? []) {
+    const tags = (await this.#person?.tags?.(personId)) ?? [];
+    for (const tag of tags) {
       const byBank = new Map<string, string[]>();
       for (const ref of (await this.#store.unitRefsByTag?.({ tag })) ?? []) {
         byBank.set(ref.bankId, [...(byBank.get(ref.bankId) ?? []), ref.id]);
@@ -719,12 +725,18 @@ export class MemoryService {
         for (let start = 0; start < ids.length; start += 500) {
           (await this.#store.getUnitsByIds(bankId, ids.slice(start, start + 500))).forEach(keep);
         }
-        for (const model of await this.#store.listMentalModels(bankId)) {
-          if (model.scopeTags?.includes(tag)) mentalModels.set(model.id, model);
-        }
       }
+      if (options.onlyUnits) continue;
       for (const file of (await this.#store.listFiles?.({ tag })) ?? []) {
         files.set(`${file.bankId} ${file.id}`, file);
+      }
+    }
+    if (tags.length > 0 && !options.onlyUnits) {
+      // In every bank: a summary can outlive the facts it came from.
+      for (const { bank } of await this.#store.listBanks()) {
+        for (const model of await this.#store.listMentalModels(bank.id)) {
+          if (model.scopeTags?.some((tag) => tags.includes(tag))) mentalModels.set(model.id, model);
+        }
       }
     }
     return {
@@ -757,11 +769,16 @@ export class MemoryService {
   }
 
   async purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
+    let units = 0;
     if (await this.#store.getBank(bankId, tenantId)) {
       await this.#deleteFiles((await this.#store.listFiles?.({ bankId })) ?? []);
+      units = (await this.#store.listUnits({ bankId, includeSuperseded: true, limit: 1 })).total;
     }
     const purged = await this.#store.purgeBank(bankId, tenantId);
-    if (purged) await this.#vectorIndex?.removeBank(bankId);
+    if (purged) {
+      await this.#vectorIndex?.removeBank(bankId);
+      if (units > 0) publishAgent('memory.forgotten', { bankId, units });
+    }
     return purged;
   }
 
@@ -1031,10 +1048,12 @@ export class MemoryService {
     }
     await this.#deleteFiles((await this.#store.listFiles?.(input)) ?? []);
     await this.#store.deleteSuppressionsByTag?.(input);
-    publishAgent('memory.forgotten', {
-      ...(input.bankId !== undefined ? { bankId: input.bankId } : {}),
-      units: n,
-    });
+    if (n > 0) {
+      publishAgent('memory.forgotten', {
+        ...(input.bankId !== undefined ? { bankId: input.bankId } : {}),
+        units: n,
+      });
+    }
     return n;
   }
 

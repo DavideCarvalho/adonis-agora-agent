@@ -80,6 +80,28 @@ describe('memoriesOf', () => {
     const all = await memory.memoriesOf('ada', { history: true });
     expect(contents(all.units)).toContain('Eats fish');
     expect((await memory.memoriesOf('nobody')).units).toEqual([]);
+    const quick = await memory.memoriesOf('ada', { onlyUnits: true });
+    expect(quick).toEqual({ units: now.units, mentalModels: [], files: [] });
+  });
+
+  it('a summary that outlived its facts is still theirs, and in the export', async () => {
+    const memory = new MemoryService({ store: new InMemoryMemoryStore(), person });
+    await memory.ensureBank({ id: 'team' });
+    await memory.upsertMentalModel({
+      id: 'm',
+      bankId: 'team',
+      key: 'ada',
+      title: 'Ada',
+      content: 'Leads the team',
+      scopeTags: ['user:ada'],
+      sourceUnitIds: [],
+    } as never);
+    expect((await memory.memoriesOf('ada')).mentalModels).toHaveLength(1);
+    const { extension, as } = accountFor(memory);
+    expect(await extension.exportData!(as('ada'))).toMatchObject({
+      memory: { summaries: [{ title: 'Ada' }] },
+    });
+    expect(await extension.exportData!(as('bo'))).toBeNull();
   });
 });
 
@@ -232,6 +254,19 @@ describe('memory events', () => {
     expect(events[1]![1]).toMatchObject({ bankId: 'b', hits: 1, budget: 'mid', queryLength: 13 });
     expect(events[5]![1]).toMatchObject({ operation: 'recall', error: 'Error' });
     expect(JSON.stringify(events)).not.toContain('recipe');
+  });
+
+  it('erasing a person says how many facts went, and nothing when there were none', async () => {
+    const memory = await people();
+    const seen: unknown[] = [];
+    (globalThis as Record<symbol, unknown>)[SLOT] = (
+      _lib: string,
+      _event: string,
+      payload: unknown,
+    ) => seen.push(payload);
+    await memory.erasePerson('ada');
+    await memory.erasePerson('ada');
+    expect(seen).toEqual([{ bankId: 'user:ada', units: 2 }, { units: 1 }]);
   });
 
   it('feed the Telescope panels', async () => {
