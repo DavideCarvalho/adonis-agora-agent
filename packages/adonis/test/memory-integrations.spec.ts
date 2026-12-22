@@ -190,11 +190,13 @@ describe.each([
 
   it('keeps the file, links its facts to it, and opens it for who may see it', async () => {
     const { memory, drive } = await withDisk();
-    const { fileId, sourceId, units } = await memory.retainFile({
+    const { sourceId, units } = await memory.retainFile({
       ...minutes,
       scopeTags: ['user:ada'],
     });
-    expect([...drive.files.keys()]).toEqual([`agent-memory/team-1/${fileId}/Ata-de-marco.txt`]);
+    expect([...drive.files.keys()]).toEqual([
+      expect.stringMatching(/^agent-memory\/team-1\/[\w-]{36}\/Ata-de-marco\.txt$/),
+    ]);
     expect(units[0]?.context).toBe('../Ata de março.txt');
     const scopeFilter = { allowedTags: ['user:ada'] };
     const { hits } = await memory.recall({ bankId: 'team/1', query: 'launch', scopeFilter });
@@ -301,5 +303,19 @@ describe.each([
     expect(file?.url).toContain('https://disk/');
     await memory.purgeBank('team/1');
     expect([rows.size, drive.files.size]).toEqual([0, 0]);
+
+    // The id is the bank's: another bank's file, or a row of the app's, may have the same.
+    rows.set('m1', { path: 'theirs', disk: 's3' });
+    await memory.retainFile({ ...minutes, id: 'm1' });
+    await memory.retainFile({ ...minutes, bankId: 'team-1', id: 'm1', bytes: bytes('Other') });
+    expect([rows.size, drive.files.size]).toEqual([3, 2]);
+    const read = async (bankId: string) =>
+      Buffer.from(
+        (await memory.readFile({ bankId, sourceId: 'file:m1', scopeFilter: 'all' }))!.bytes,
+      ).toString();
+    expect(await read('team/1')).toBe('The launch was moved to May');
+    await memory.purgeBank('team/1');
+    expect(await read('team-1')).toBe('Other');
+    expect(rows.get('m1')?.path).toBe('theirs');
   });
 });
