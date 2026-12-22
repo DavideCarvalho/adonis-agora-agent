@@ -36,6 +36,12 @@ import {
   agentToolCallsOverTimeProvider,
 } from './data-providers.js';
 import {
+  memoryEmptyRecallRateProvider,
+  memoryFactsProvider,
+  memoryFailuresProvider,
+  memoryTrendProvider,
+} from './memory-data-providers.js';
+import {
   ragChunksProvider,
   ragRetrievalsProvider,
   ragTrendProvider,
@@ -176,6 +182,10 @@ export function agentTelescopeExtension(
       ragZeroHitRateProvider(),
       ragChunksProvider(),
       ragTrendProvider(),
+      memoryFactsProvider(),
+      memoryEmptyRecallRateProvider(),
+      memoryFailuresProvider(),
+      memoryTrendProvider(),
       // Host-contributed.
       ...hostProviders,
     ],

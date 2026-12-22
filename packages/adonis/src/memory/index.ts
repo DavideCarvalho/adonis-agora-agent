@@ -180,6 +180,11 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     );
   }
 
+  if (options.eraseOn !== undefined) {
+    throw new Error(
+      'createMemoryService does not listen for deleted accounts: `eraseOn` is for config/agent.ts. Call erasePeopleOn(eraseOn, memory) yourself.',
+    );
+  }
   if (typeof options.files === 'function') {
     throw new Error(
       'createMemoryService cannot build `files` synchronously — pass a MemoryFileStore, e.g. await memoryFiles.drive({ disk })({}).',

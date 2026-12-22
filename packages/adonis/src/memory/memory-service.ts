@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
+import { publishAgent } from '../diagnostics.js';
 import type {
   ForgetMemoryInput,
   ListMemoriesInput,
@@ -19,6 +20,7 @@ import { consolidateBank } from './consolidation.js';
 import type { MemoryJobDispatcher } from './dispatchers.js';
 import { extractMemoriesFromContent, NOOP_SINK } from './extraction.js';
 import type { MemoryFile, MemoryFileContents, MemoryFileStore } from './files.js';
+import { observed } from './observe.js';
 import type { MemoryPersonConfig } from './person-erasure.js';
 import { hybridRecall, matchesScopeFilter } from './retrieval.js';
 import { normalizeScopeTags, sameScopeTags } from './scope-tags.js';
@@ -45,6 +47,7 @@ import {
   type MemoryUnit,
   type MemoryUsageEvent,
   type OpenFileInput,
+  type PersonMemories,
   type RecallableNetwork,
   type RecallInput,
   type RecallResult,
@@ -509,6 +512,11 @@ export class MemoryService {
     return this.#debounceMs;
   }
 
+  /** What runs background jobs (`undefined` = they run inline). */
+  get dispatcher(): MemoryJobDispatcher | undefined {
+    return this.#dispatcher;
+  }
+
   get hasDurableDispatcher(): boolean {
     return this.#dispatcher !== undefined;
   }
@@ -666,6 +674,78 @@ export class MemoryService {
     }
   }
 
+  /** Whether `memoryEngine.person` says where the memories of a person are. */
+  get knowsPeople(): boolean {
+    return Boolean(this.#person?.banks || this.#person?.tags);
+  }
+
+  /**
+   * Everything remembered about a person, where `memoryEngine.person` says it is, newest first: to
+   * show it to them, or for a data request. `history` adds the facts since replaced; `onlyUnits`
+   * leaves the mental models and files unread.
+   */
+  async memoriesOf(
+    personId: string,
+    options: { history?: boolean; onlyUnits?: boolean } = {},
+  ): Promise<PersonMemories> {
+    if (!personId?.trim()) throw new MemoryScopeError('memory.memoriesOf requires a person id');
+    const units = new Map<string, MemoryUnit>();
+    const mentalModels = new Map<string, MemoryMentalModel>();
+    const files = new Map<string, MemoryFile>();
+    const keep = (unit: MemoryUnit) => {
+      if (options.history || unit.validUntil === null) units.set(unit.id, unit);
+    };
+    for (const bankId of (await this.#person?.banks?.(personId)) ?? []) {
+      const PAGE = 1000;
+      for (let offset = 0; ; offset += PAGE) {
+        const page = await this.#store.listUnits({
+          bankId,
+          includeSuperseded: options.history ?? false,
+          limit: PAGE,
+          offset,
+        });
+        page.items.forEach(keep);
+        if (page.items.length < PAGE) break;
+      }
+      if (options.onlyUnits) continue;
+      for (const model of await this.#store.listMentalModels(bankId)) {
+        mentalModels.set(model.id, model);
+      }
+      for (const file of (await this.#store.listFiles?.({ bankId })) ?? []) {
+        files.set(`${bankId} ${file.id}`, file);
+      }
+    }
+    const tags = (await this.#person?.tags?.(personId)) ?? [];
+    for (const tag of tags) {
+      const byBank = new Map<string, string[]>();
+      for (const ref of (await this.#store.unitRefsByTag?.({ tag })) ?? []) {
+        byBank.set(ref.bankId, [...(byBank.get(ref.bankId) ?? []), ref.id]);
+      }
+      for (const [bankId, ids] of byBank) {
+        for (let start = 0; start < ids.length; start += 500) {
+          (await this.#store.getUnitsByIds(bankId, ids.slice(start, start + 500))).forEach(keep);
+        }
+      }
+      if (options.onlyUnits) continue;
+      for (const file of (await this.#store.listFiles?.({ tag })) ?? []) {
+        files.set(`${file.bankId} ${file.id}`, file);
+      }
+    }
+    if (tags.length > 0 && !options.onlyUnits) {
+      // In every bank: a summary can outlive the facts it came from.
+      for (const { bank } of await this.#store.listBanks()) {
+        for (const model of await this.#store.listMentalModels(bank.id)) {
+          if (model.scopeTags?.some((tag) => tags.includes(tag))) mentalModels.set(model.id, model);
+        }
+      }
+    }
+    return {
+      units: [...units.values()].sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)),
+      mentalModels: [...mentalModels.values()],
+      files: [...files.values()],
+    };
+  }
+
   /**
    * Erases everything about a person, where `memoryEngine.person` says it is: their own banks are
    * purged, and what carries their tags is forgotten in the others. Safe to repeat.
@@ -689,11 +769,16 @@ export class MemoryService {
   }
 
   async purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
+    let units = 0;
     if (await this.#store.getBank(bankId, tenantId)) {
       await this.#deleteFiles((await this.#store.listFiles?.({ bankId })) ?? []);
+      units = (await this.#store.listUnits({ bankId, includeSuperseded: true, limit: 1 })).total;
     }
     const purged = await this.#store.purgeBank(bankId, tenantId);
-    if (purged) await this.#vectorIndex?.removeBank(bankId);
+    if (purged) {
+      await this.#vectorIndex?.removeBank(bankId);
+      if (units > 0) publishAgent('memory.forgotten', { bankId, units });
+    }
     return purged;
   }
 
@@ -744,6 +829,7 @@ export class MemoryService {
     }
     await this.#store.pruneEntities?.(input.bankId, entityIds);
     await this.#dropModelsBuiltFrom(input.bankId, forgotten);
+    publishAgent('memory.forgotten', { bankId: input.bankId, units: deleted.length });
     return deleted.length;
   }
 
@@ -962,6 +1048,12 @@ export class MemoryService {
     }
     await this.#deleteFiles((await this.#store.listFiles?.(input)) ?? []);
     await this.#store.deleteSuppressionsByTag?.(input);
+    if (n > 0) {
+      publishAgent('memory.forgotten', {
+        ...(input.bankId !== undefined ? { bankId: input.bankId } : {}),
+        units: n,
+      });
+    }
     return n;
   }
 
@@ -1162,7 +1254,16 @@ export class MemoryService {
   }
 
   /** Executes memory extraction + embedding + graph persistence inline (also called by `MemoryRetainWorkflow`). */
-  async executeRetain(input: RetainInput): Promise<RetainResult> {
+  executeRetain(input: RetainInput): Promise<RetainResult> {
+    return observed(
+      'memory.retained',
+      input.bankId,
+      () => this.#retainNow(input),
+      (result) => ({ units: result.unitsCreated, entities: result.entitiesTouched }),
+    );
+  }
+
+  async #retainNow(input: RetainInput): Promise<RetainResult> {
     const bankId = input.bankId?.trim();
     if (!bankId) {
       throw new MemoryScopeError('memory.retain requires a non-empty bankId');
@@ -1475,7 +1576,21 @@ export class MemoryService {
   }
 
   /** 4-way parallel hybrid recall (semantic + lexical + entity graph + temporal) fused with RRF. */
-  async recall(input: RecallInput): Promise<RecallResult> {
+  recall(input: RecallInput): Promise<RecallResult> {
+    return observed(
+      'memory.recalled',
+      input.bankId,
+      () => this.#recallNow(input),
+      (result) => ({
+        hits: result.hits.length,
+        candidates: result.totalCandidates,
+        budget: result.budget,
+        queryLength: input.query.length,
+      }),
+    );
+  }
+
+  async #recallNow(input: RecallInput): Promise<RecallResult> {
     // Resolve a lazy embedder first, so the model id the vectors are filtered by is its real one.
     await this.#getEmbedder();
     return hybridRecall(input, {
@@ -1614,15 +1729,24 @@ export class MemoryService {
 
   /** Executes consolidation inline (also invoked by `MemoryConsolidateWorkflow`). */
   executeConsolidate(input: ConsolidateInput): Promise<ConsolidateResult> {
-    return consolidateBank(input, {
-      store: this.#store,
-      modelProvider: this.#modelProvider,
-      modelId: this.#extractionModel,
-      embedder: () => this.#getEmbedder(),
-      embeddingModel: () => this.embeddingModel,
-      vectorIndex: this.#vectorIndex,
-      onUsage: this.#onUsage,
-    });
+    return observed(
+      'memory.consolidated',
+      input.bankId,
+      () =>
+        consolidateBank(input, {
+          store: this.#store,
+          modelProvider: this.#modelProvider,
+          modelId: this.#extractionModel,
+          embedder: () => this.#getEmbedder(),
+          embeddingModel: () => this.embeddingModel,
+          vectorIndex: this.#vectorIndex,
+          onUsage: this.#onUsage,
+        }),
+      (result) => ({
+        superseded: result.supersededCount,
+        mentalModels: result.mentalModelsUpdated,
+      }),
+    );
   }
 
   /**

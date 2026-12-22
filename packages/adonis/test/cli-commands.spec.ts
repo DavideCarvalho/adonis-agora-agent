@@ -1,4 +1,5 @@
 // @vitest-environment node
+
 import type { BaseCommand } from '@adonisjs/core/ace';
 import { IgnitorFactory } from '@adonisjs/core/factories/core/ignitor';
 import type { ApplicationService } from '@adonisjs/core/types';
@@ -13,6 +14,12 @@ import {
   AgentToolsStats,
 } from '../commands/agent_catalog.js';
 import { AgentConsoleKey } from '../commands/agent_console_key.js';
+import {
+  AgentMemoryBanks,
+  AgentMemoryConsolidate,
+  AgentMemoryErasePerson,
+  AgentMemoryReembed,
+} from '../commands/agent_memory.js';
 import {
   AgentApprovalsList,
   AgentRunsList,
@@ -32,6 +39,7 @@ import loader from '../commands/main.js';
 import { cliActorRef } from '../src/cli/agent_command.js';
 import { consoleCommandKeys } from '../src/federation/console.js';
 import type { AgentRunner, HumanReply } from '../src/index.js';
+import { MemoryService } from '../src/memory/index.js';
 import { FakeModelProvider } from '../src/testing/fake-model-provider.js';
 import { InMemoryGovernanceQueries } from '../src/testing/in-memory-governance-queries.js';
 import { InMemoryPricingStore } from '../src/testing/in-memory-pricing.js';
@@ -267,6 +275,42 @@ describe('agent:* commands', { timeout: 60_000 }, () => {
         expect(result.exitCode, command.commandName).toBe(0);
         expect(() => jsonOf(result.logs)).not.toThrow();
       }
+    });
+
+    it('agent:memory:* run the engine, and refuse without one', async () => {
+      const bare = await setup();
+      const refused = await run(bare.app, AgentMemoryBanks, []);
+      expect(refused.exitCode).toBe(1);
+      expect(refused.logs.join()).toContain('memoryEngine');
+      await bare.app.terminate();
+
+      const { app } = await setup({
+        agent: {
+          memoryEngine: {
+            store: 'memory',
+            embeddings: false,
+            dispatcher: 'sync',
+            person: { tags: (id: string) => [`user:${id}`] },
+          },
+        },
+      });
+      const memory = await app.container.make(MemoryService);
+      await memory.remember({ bankId: 'b', key: 'k', content: 'hers', scopeTags: ['user:ada'] });
+      const banks = await run(app, AgentMemoryBanks, ['--json']);
+      expect(jsonOf(banks.logs)).toMatchObject([{ bank: { id: 'b' }, unitCounts: { total: 1 } }]);
+      expect((await run(app, AgentMemoryConsolidate, [])).exitCode).toBe(1);
+      expect((await run(app, AgentMemoryConsolidate, ['nope'])).exitCode).toBe(1);
+      expect(
+        jsonOf((await run(app, AgentMemoryConsolidate, ['--all', '--json'])).logs),
+      ).toHaveLength(1);
+      expect((await run(app, AgentMemoryReembed, [])).logs.join()).toContain('Embeddings are off');
+      const kept = await run(app, AgentMemoryErasePerson, ['ada'], (cmd) =>
+        cmd.prompt.trap('Erase every memory of "ada"? This cannot be undone.').reject(),
+      );
+      expect(kept.exitCode ?? 0).toBe(0);
+      expect((await memory.memoriesOf('ada')).units).toHaveLength(1);
+      await run(app, AgentMemoryErasePerson, ['ada', '--force']);
+      expect((await memory.memoriesOf('ada')).units).toEqual([]);
     });
 
     it('agent:spend:show refuses an unknown grouping', async () => {

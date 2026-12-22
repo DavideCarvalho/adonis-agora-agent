@@ -418,6 +418,38 @@ export function agentDashboard(opts: AgentDashboardOptions = {}): DashboardSpec 
           },
         ],
       },
+      {
+        title: 'Memory',
+        cols: 2,
+        panels: [
+          {
+            kind: 'stat',
+            title: 'Facts learned',
+            data: { provider: 'agent.memory.facts' },
+            format: 'number',
+          },
+          {
+            kind: 'stat',
+            title: 'Empty recalls',
+            data: { provider: 'agent.memory.emptyRecallRate' },
+            format: 'percent',
+          },
+          {
+            kind: 'stat',
+            title: 'Memory failures',
+            data: { provider: 'agent.memory.failures' },
+            format: 'number',
+            thresholds: { warn: 1, bad: 10, direction: 'up-bad' },
+          },
+          {
+            kind: 'timeseries',
+            title: 'Memory activity',
+            data: { provider: 'agent.memory.trend' },
+            series: ['recalls', 'retains', 'failures'],
+            style: 'area',
+          },
+        ],
+      },
       ...(opts.sections ?? []),
     ],
   };

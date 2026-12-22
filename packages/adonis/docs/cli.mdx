@@ -35,6 +35,17 @@ node ace agent:genui:show --from 2026-11-01 --to 2026-11-13
 node ace agent:tools:stats
 ```
 
+## Structured memory
+
+```sh
+node ace agent:memory:banks
+node ace agent:memory:reembed
+node ace agent:memory:consolidate team:acme      # or --all
+node ace agent:memory:erase-person 42 --force    # needs memoryEngine.person
+```
+
+See [Structured memory in production](/docs/agent/memory/production#watching-it). `consolidate` calls the model once per audience of each bank.
+
 ## Runs, threads, tool calls
 
 ```sh

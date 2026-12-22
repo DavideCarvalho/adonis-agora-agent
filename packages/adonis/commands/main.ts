@@ -12,6 +12,12 @@ import { AgentConsoleKey } from './agent_console_key.js';
 import { AgentCryptoReseal } from './agent_crypto.js';
 import AgentDoctor from './agent_doctor.js';
 import {
+  AgentMemoryBanks,
+  AgentMemoryConsolidate,
+  AgentMemoryErasePerson,
+  AgentMemoryReembed,
+} from './agent_memory.js';
+import {
   AgentApprovalsList,
   AgentRunsList,
   AgentRunsShow,
@@ -56,6 +62,10 @@ const loader = new ListLoader([
   AgentPricingList,
   AgentPricingSet,
   AgentTenantsList,
+  AgentMemoryBanks,
+  AgentMemoryReembed,
+  AgentMemoryConsolidate,
+  AgentMemoryErasePerson,
   AgentCryptoReseal,
   AgentConsoleKey,
 ]);
