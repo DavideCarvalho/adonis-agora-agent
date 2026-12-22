@@ -590,8 +590,9 @@ export class MemoryService {
       [replaced] = await this.#store.listFiles({ bankId, ids: [fileId] });
       const { tenantId } = await this.#bankForWrite(bankId, input);
       const ref = await this.#files.put({
-        // A key of its own per version, so a failure below leaves the old file as it was.
-        id: replaced ? randomUUID() : fileId,
+        // A key of its own per version: a failure below leaves the old file as it was, and the same
+        // id in two banks (or on a row of the app's in the media library) is not the same file.
+        id: randomUUID(),
         bankId,
         name,
         contentType,
