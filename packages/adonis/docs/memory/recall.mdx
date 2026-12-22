@@ -90,12 +90,11 @@ export const supportMemory: AgentStructuredMemoryConfig = {
 
 ```ts title="config/agent.ts"
 import type { AgentStructuredMemoryConfig } from '@adonis-agora/agent'
-
-declare const flags: { enabled(flag: string, userId: string): Promise<boolean> }
+import flags from '@adonis-agora/flags/services/main'
 
 export const supportMemory: AgentStructuredMemoryConfig = {
   resolveBank: ({ actor }) => ({ bankId: `user:${actor.id}` }),
-  autoRecall: async ({ actor }) => ({ rerank: await flags.enabled('memory-rerank', actor.id) }),
+  autoRecall: async ({ actor }) => ({ rerank: await flags.for(actor.id).enabled('memory_rerank') }),
 }
 ```
 
