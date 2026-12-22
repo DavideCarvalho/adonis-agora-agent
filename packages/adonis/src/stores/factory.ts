@@ -923,7 +923,7 @@ interface IoRedisLike {
   publish(channel: string, message: string): Promise<number>;
   del(...keys: string[]): Promise<number>;
   expire(key: string, seconds: number): Promise<number>;
-  multi(): IoRedisMultiLike;
+  pipeline(): IoRedisPipelineLike;
   duplicate(): IoRedisLike;
   subscribe(channel: string): Promise<unknown>;
   unsubscribe(channel: string): Promise<unknown>;
@@ -932,12 +932,13 @@ interface IoRedisLike {
   quit(): Promise<unknown>;
 }
 
-/** An `ioredis` MULTI: queued commands, sent and run together on `exec()`. */
-interface IoRedisMultiLike {
-  rpush(key: string, value: string): IoRedisMultiLike;
-  expire(key: string, seconds: number): IoRedisMultiLike;
-  publish(channel: string, message: string): IoRedisMultiLike;
-  /** Each command's `[error, result]`, or `null` when the transaction was discarded. */
+/** An `ioredis` pipeline: queued commands, sent together on `exec()` (no MULTI/EXEC wrapper). */
+interface IoRedisPipelineLike {
+  rpush(key: string, value: string): IoRedisPipelineLike;
+  set(key: string, value: string, ...args: (string | number)[]): IoRedisPipelineLike;
+  expire(key: string, seconds: number): IoRedisPipelineLike;
+  publish(channel: string, message: string): IoRedisPipelineLike;
+  /** Each command's `[error, result]`, or `null` when the pipeline could not be sent. */
   exec(): Promise<[Error | null, unknown][] | null>;
 }
 
@@ -953,8 +954,9 @@ interface RedisManagerLike {
  * built during `AgentProvider.boot` (throws `Cannot read properties of undefined (reading 'booted')`).
  * The `app` handed in here is the live application, so it resolves correctly. The container binding is
  * only reached when the Redis sink is selected, so `@adonisjs/redis` stays a runtime-only peer (cast the
- * container access since the peer's `redis` binding type may be absent at build time). Uses a DEDICATED
- * duplicated connection per subscribe (a subscribed Redis connection can't run other commands).
+ * container access since the peer's `redis` binding type may be absent at build time). Subscribes on
+ * ONE duplicated connection shared by every open subscription of this sink (a subscribed Redis
+ * connection can't run other commands), closed when the last subscription lets go.
  */
 async function buildAdonisRedisClient(
   app: ApplicationService,
@@ -968,8 +970,31 @@ async function buildAdonisRedisClient(
   return adaptIoRedis(conn.ioConnection);
 }
 
-/** Adapt an `ioredis`-shaped client to {@link RedisStreamClient}, using a duplicated subscriber connection. */
+/**
+ * Adapt an `ioredis`-shaped client to {@link RedisStreamClient}. Subscribers share ONE duplicated
+ * connection (a subscribed connection can't run other commands) for as long as at least one
+ * subscription is open, instead of duplicating a connection per SSE attach; it is unsubscribed
+ * channel by channel and closed when the last one lets go.
+ */
 function adaptIoRedis(io: IoRedisLike): RedisStreamClient {
+  let subscriber: IoRedisLike | null = null;
+  let connecting: Promise<IoRedisLike> | null = null;
+  const handlers = new Map<string, Set<(message: string) => void>>();
+  const getSubscriber = (): Promise<IoRedisLike> => {
+    if (subscriber !== null) return Promise.resolve(subscriber);
+    if (connecting !== null) return connecting;
+    const next = io.duplicate();
+    next.on('message', (incoming: string, message: string) => {
+      for (const handler of handlers.get(incoming) ?? []) handler(message);
+    });
+    const pending = Promise.resolve(next).then((connected) => {
+      subscriber = connected;
+      connecting = null;
+      return connected;
+    });
+    connecting = pending;
+    return pending;
+  };
   return {
     rpush: async (key, value) => {
       await io.rpush(key, value);
@@ -983,18 +1008,37 @@ function adaptIoRedis(io: IoRedisLike): RedisStreamClient {
       await io.publish(channel, message);
     },
     subscribe: async (channel, onMessage) => {
-      const subscriber = io.duplicate();
-      const listener = (incoming: string, message: string) => {
-        if (incoming === channel) {
-          onMessage(message);
-        }
-      };
-      subscriber.on('message', listener);
-      await subscriber.subscribe(channel);
+      const connected = await getSubscriber();
+      let channelHandlers = handlers.get(channel);
+      if (channelHandlers === undefined) {
+        channelHandlers = new Set();
+        handlers.set(channel, channelHandlers);
+      }
+      channelHandlers.add(onMessage);
+      try {
+        await connected.subscribe(channel);
+      } catch (error) {
+        channelHandlers.delete(onMessage);
+        if (channelHandlers.size === 0) handlers.delete(channel);
+        throw error;
+      }
       return async () => {
-        subscriber.off('message', listener);
-        await subscriber.unsubscribe(channel);
-        await subscriber.quit();
+        const current = handlers.get(channel);
+        if (current === undefined || !current.delete(onMessage)) return;
+        if (current.size > 0) return;
+        handlers.delete(channel);
+        if (subscriber === null) return;
+        const closing = subscriber;
+        try {
+          await closing.unsubscribe(channel);
+          if (handlers.size === 0 && subscriber === closing) {
+            subscriber = null;
+            await closing.quit();
+          }
+        } catch {
+          // The connection is gone: forget it so the next subscription duplicates a fresh one.
+          if (subscriber === closing) subscriber = null;
+        }
       };
     },
     del: async (...keys) => {
@@ -1004,10 +1048,23 @@ function adaptIoRedis(io: IoRedisLike): RedisStreamClient {
       await io.expire(key, seconds);
     },
     append: async (key, value, ttlSeconds, channel, message) => {
-      const multi = io.multi().rpush(key, value);
-      if (ttlSeconds > 0) multi.expire(key, ttlSeconds);
-      const replies = await multi.publish(channel, message).exec();
-      // A MULTI resolves even when a command in it failed; the failure is in that command's reply.
+      const pipeline = io.pipeline().rpush(key, value);
+      if (ttlSeconds > 0) pipeline.expire(key, ttlSeconds);
+      const replies = await pipeline.publish(channel, message).exec();
+      // A pipeline resolves even when a command in it failed; the failure is in that command's reply.
+      for (const [error] of replies ?? []) {
+        if (error !== null) throw error;
+      }
+    },
+    finish: async (stateKey, state, chunksKey, channel, ttlSeconds, message) => {
+      const pipeline = io.pipeline();
+      if (ttlSeconds > 0) {
+        pipeline.set(stateKey, state, 'EX', ttlSeconds);
+        pipeline.expire(chunksKey, ttlSeconds);
+      } else {
+        pipeline.set(stateKey, state);
+      }
+      const replies = await pipeline.publish(channel, message).exec();
       for (const [error] of replies ?? []) {
         if (error !== null) throw error;
       }
