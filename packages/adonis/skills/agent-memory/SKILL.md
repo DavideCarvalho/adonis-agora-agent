@@ -98,8 +98,8 @@ mentions. Delete or stop retaining the source first, or its facts come back.
 
 Source: `packages/adonis/docs/memory/forgetting.mdx`.
 
-With `memoryEngine.person: { banks, tags }`, `memory.erasePerson(id)` does both, and `eraseOn` runs it
-when an account is deleted: `'authkit'`, or `{ event, personId }` for an event the app emits.
+With `memoryEngine.person: { banks, tags }`, `memory.erasePerson(id)` does both, and `memoryEngine.eraseOn`
+runs it when an account is deleted: `'authkit'`, or `{ event, personId }` for an event the app emits.
 
 ### Pattern 3 — change the embedding model
 
@@ -111,8 +111,9 @@ Source: `packages/adonis/docs/memory/production.mdx`.
 
 ### Pattern 4 — connect permissions and files
 
-Build `resolveBank` with `memoryScope({ bank, write, read: { tag: permission }, can })`. `can` is any
-`(actor, permission) => boolean`, or `authzMemoryPermissions({ authz })` from
+Build `resolveBank` with `memoryScope({ bank, write, read: { 'channel:managers': 'managers.read' }, can })`:
+`read` maps each tag to the permission that reveals it. `can` is any
+`(actor, permission, context) => boolean | Promise<boolean>`, or `authzMemoryPermissions({ authz })` from
 `@adonis-agora/agent/authz`. Remember files with `memory.retainFile({ bankId, name, contentType,
 bytes })`; `memoryEngine.files: memoryFiles.drive({ disk })` or `memoryFiles.media()` keeps them, and
 `memory.openFile({ bankId, sourceId: hit.sourceId, scopeFilter })` answers a link. PDFs need a reader
