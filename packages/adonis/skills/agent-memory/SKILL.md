@@ -87,7 +87,8 @@ export async function example(memory: MemoryService, userId: string, tenantId: s
 ```
 
 An unusable reply from the extraction model throws `MemoryExtractionError` and stores nothing. For better
-ordering set `reranker: 'local'` (needs `@huggingface/transformers`; `mid`/`high` budgets only).
+ordering set `reranker: 'local'` (needs `@huggingface/transformers`); `mid`/`high` budgets use it by
+default, and `rerank: true | false` on `recall` or `autoRecall` overrides the budget.
 
 Source: `packages/adonis/docs/memory/structured-memory.mdx`.
 
