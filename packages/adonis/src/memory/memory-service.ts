@@ -33,6 +33,8 @@ import {
   type ForgetInput,
   type ListUnitsFilter,
   type ListUnitsResult,
+  type MaintainInput,
+  type MaintainResult,
   type MemoryBank,
   type MemoryBankStats,
   type MemoryBudget,
@@ -1705,6 +1707,49 @@ export class MemoryService {
       };
     }
     return this.executeConsolidate({ ...input, bankId });
+  }
+
+  /**
+   * What is worth doing now and then: embeds what has no vector of the current model, then
+   * consolidates the banks that learned something. One that fails does not stop the others.
+   */
+  async maintain(input: MaintainInput = {}): Promise<MaintainResult> {
+    const { reembedded, mentalModels } = await this.reembed(
+      input.bankId !== undefined ? { bankId: input.bankId } : {},
+    );
+    const consolidated: string[] = [];
+    const failed: string[] = [];
+    for (const bankId of await this.banksToConsolidate(input)) {
+      ((await this.consolidateSafely(bankId)) ? consolidated : failed).push(bankId);
+    }
+    return { reembedded, mentalModels, consolidated, failed };
+  }
+
+  /** @internal The banks `maintain` consolidates. */
+  async banksToConsolidate(input: MaintainInput): Promise<string[]> {
+    const since = this.#now().getTime() - (input.changedWithinHours ?? 24) * 3_600_000;
+    return (await this.listBanks())
+      .filter(
+        ({ bank, lastObservedAt }) =>
+          (input.bankId === undefined || bank.id === input.bankId) &&
+          lastObservedAt !== null &&
+          Date.parse(lastObservedAt) >= since,
+      )
+      .map(({ bank }) => bank.id);
+  }
+
+  /** @internal Whether it worked; the error is logged. */
+  async consolidateSafely(bankId: string): Promise<boolean> {
+    try {
+      await this.executeConsolidate({ bankId, async: false });
+      return true;
+    } catch (error) {
+      console.error(
+        `[@adonis-agora/agent] maintenance could not consolidate memory bank "${bankId}":`,
+        error,
+      );
+      return false;
+    }
   }
 
   /** Executes consolidation inline (also invoked by `MemoryConsolidateWorkflow`). */

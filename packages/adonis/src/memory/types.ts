@@ -356,7 +356,26 @@ export interface RecallInput {
   includeSuperseded?: boolean;
   limit?: number;
   maxTokens?: number;
+  /** Rerank or not, whatever the `budget`. `true` needs a `reranker`. */
+  rerank?: boolean;
   actorRef?: string | null;
+}
+
+/** What `memory.maintain()` covers. */
+export interface MaintainInput {
+  /** Only this bank. */
+  bankId?: string;
+  /** Consolidate the banks with a fact this recent. Default 24, for a daily run. */
+  changedWithinHours?: number;
+}
+
+export interface MaintainResult {
+  reembedded: number;
+  mentalModels: number;
+  /** Banks consolidated. */
+  consolidated: string[];
+  /** Banks whose consolidation failed; the error is logged. */
+  failed: string[];
 }
 
 export interface RecallChannelScores {
@@ -793,6 +812,8 @@ export interface MemoryEngineOptions {
   person?: import('./person-erasure.js').MemoryPersonConfig;
   /** Erase a person when their account is deleted: `'authkit'`, or an event your app emits. */
   eraseOn?: import('./person-erasure.js').MemoryEraseOn;
+  /** What else in the app memory follows: `memorySources.*`, or your own. */
+  sources?: readonly import('./sources.js').MemorySource[];
   /** Optional direct LLM provider override (mainly for standalone usage and tests). */
   modelProvider?: ModelProvider;
   /** Optional Lucid runner override (for standalone usage and tests). */

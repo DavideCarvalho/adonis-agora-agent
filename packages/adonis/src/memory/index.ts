@@ -105,6 +105,20 @@ export {
   type MemoryScopeOptions,
   memoryScope,
 } from './scope.js';
+export {
+  type MemoryAction,
+  type MemoryActions,
+  type MemoryCmsEvent,
+  type MemoryCmsOptions,
+  type MemoryCollaborationOptions,
+  type MemoryPaymentsOptions,
+  type MemorySource,
+  type MemorySourceContext,
+  type MemorySourceTarget,
+  type MemorySubscriptionEvent,
+  memorySources,
+  startMemorySources,
+} from './sources.js';
 export * from './types.js';
 export type {
   MemoryVectorHit,
@@ -183,6 +197,11 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
   if (options.eraseOn !== undefined) {
     throw new Error(
       'createMemoryService does not listen for deleted accounts: `eraseOn` is for config/agent.ts. Call erasePeopleOn(eraseOn, memory) yourself.',
+    );
+  }
+  if (options.sources?.length) {
+    throw new Error(
+      'createMemoryService does not follow `sources`: they are for config/agent.ts. Call startMemorySources(sources, memory) yourself.',
     );
   }
   if (typeof options.files === 'function') {

@@ -290,7 +290,8 @@ export async function hybridRecall(
   }
 
   const budget: MemoryBudget = input.budget ?? 'mid';
-  const { defaultLimit, maxHops, useReranker } = budgetSettings(budget);
+  const { defaultLimit, maxHops, ...settings } = budgetSettings(budget);
+  const useReranker = input.rerank ?? settings.useReranker;
   const limit = Math.max(1, input.limit ?? defaultLimit);
   const maxTokens = input.maxTokens ?? deps.defaultMaxTokens ?? 1200;
   const now = deps.now ? deps.now() : new Date();
@@ -666,7 +667,7 @@ export async function hybridRecall(
 
   let topSlice = relevant.slice(0, Math.min(relevant.length, limit * 2));
 
-  // Optional cross-encoder reranker on mid/high budgets
+  // Optional cross-encoder reranker on mid/high budgets, or when asked for
   if (useReranker && deps.reranker && input.query.trim() && topSlice.length > 1) {
     const passages = topSlice.map((entry) => ({
       id: entry.candidate.id,

@@ -433,6 +433,9 @@ export default class AgentProvider {
   #memoryService: MemoryService | null = null;
   /** Erases people as their accounts are deleted (`memoryEngine.eraseOn`). */
   #memoryErasure: { stop(): Promise<void> } | null = null;
+  /** What the app told memory to follow (`memoryEngine.sources`), and it being followed. */
+  #memorySourceList: import('../src/memory/types.js').MemoryEngineOptions['sources'];
+  #memorySources: { stop(): Promise<void> } | null = null;
   /** The agent's resolved `tenancy` (off unless `config/context.ts` turns it on). */
   #tenancy: ResolvedAgentTenancy = { enabled: false, nullRows: 'tenantless' };
   #actionProposalWorker: ActionProposalWorker | null = null;
@@ -967,6 +970,13 @@ export default class AgentProvider {
     this.#started = true;
     const owners = this.#schemaOwners;
     this.#schemaOwners = [];
+    // Here, not at boot: a source may need what another provider registers when it boots.
+    if (this.#memoryService && this.#memorySourceList?.length) {
+      const { startMemorySources } = await import('../src/memory/sources.js');
+      this.#memorySources = await startMemorySources(this.#memorySourceList, this.#memoryService, {
+        app: this.app as never,
+      });
+    }
     if (this.app.getEnvironment() === 'console') return;
     for (const owner of owners) {
       const ensureSchema = (owner as { ensureSchema?: unknown } | null | undefined)?.ensureSchema;
@@ -1246,13 +1256,19 @@ export default class AgentProvider {
       timer = setTimeout(resolve, MEMORY_FLUSH_TIMEOUT_MS);
     });
     try {
-      await Promise.race([this.#memoryService.flush(), timeout]);
+      const memory = this.#memoryService;
+      const finish = async () => {
+        await this.#memorySources?.stop();
+        await memory.flush();
+      };
+      await Promise.race([finish(), timeout]);
     } catch (error) {
       console.warn(
         `[@adonis-agora/agent] pending memory jobs were not flushed: ${error instanceof Error ? error.message : String(error)}`,
       );
     } finally {
       clearTimeout(timer);
+      this.#memorySources = null;
     }
   }
 
@@ -1914,6 +1930,7 @@ export default class AgentProvider {
       },
     });
 
+    this.#memorySourceList = opts.sources;
     if (opts.eraseOn !== undefined) {
       if (!opts.person) {
         throw new Error(

@@ -86,6 +86,21 @@ export const supportMemory: AgentStructuredMemoryConfig = {
 }
 ```
 
+`autoRecall` can be a function of the turn, to try a setting on some people first. With [flags](/docs/flags):
+
+```ts title="config/agent.ts"
+import type { AgentStructuredMemoryConfig } from '@adonis-agora/agent'
+
+declare const flags: { enabled(flag: string, userId: string): Promise<boolean> }
+
+export const supportMemory: AgentStructuredMemoryConfig = {
+  resolveBank: ({ actor }) => ({ bankId: `user:${actor.id}` }),
+  autoRecall: async ({ actor }) => ({ rerank: await flags.enabled('memory-rerank', actor.id) }),
+}
+```
+
+It gets `{ actor, threadId, agentName?, pageContext? }` and answers `true`, `false` or the options. If it throws, the turn goes on without memories. To turn memory off for some people, writes included, answer `null` from `resolveBank`.
+
 The recalled block tells the model that memories can be wrong and that what the user says now wins.
 
 ## Reranking
@@ -116,7 +131,7 @@ export const memoryEngine = structuredMemory({
 })
 ```
 
-Auto-recall does not rerank unless you raise its `budget`. If the reranker fails, your `recall` call fails; an agent turn goes on without memories.
+`rerank: true` or `false` on a `recall`, or in `autoRecall`, overrides what the budget says. Auto-recall does not rerank unless you ask for it or raise its `budget`. If the reranker fails, your `recall` call fails; an agent turn goes on without memories.
 
 ## Without embeddings
 

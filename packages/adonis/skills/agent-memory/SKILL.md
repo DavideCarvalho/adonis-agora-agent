@@ -126,6 +126,19 @@ are deleted with their last fact. PDFs need a reader in `fileText`.
 
 Source: `packages/adonis/docs/memory/integrations.mdx`.
 
+### Pattern 5 — learn from the app, and maintain
+
+`memoryEngine.sources: [...]` turns events into memory: `memorySources.event(name, map)` for the app's
+own, `.channel('agora:<lib>:<event>', map)` for a diagnostics one, `.cms({ bank, collections })`,
+`.payments({ bank })`, `.collaboration({ bank })`, and `.media()` (forgets facts of files deleted from
+the library). `map` answers `{ remember }`, `{ retain }`, `{ forget }`, a list, or `null`. Give a
+`retain` a `documentId`, so the next version replaces it and a deletion can `forget` it.
+
+Run `memory.maintain()` daily: schedule the durable workflow `agora.agent.memory.maintain`, or run
+`node ace agent:memory:maintain`.
+
+Source: `packages/adonis/docs/memory/sources.mdx`.
+
 ## Common mistakes
 
 ### HIGH — recalling tagged units without allowing their tags

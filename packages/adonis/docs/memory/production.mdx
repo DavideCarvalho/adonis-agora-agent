@@ -190,6 +190,31 @@ export const memoryEngine = structuredMemory({
 
 For BullMQ, SQS and others, implement `MemoryJobDispatcher` (`enqueueRetain`, `enqueueConsolidate`) and have your worker call `memory.executeRetain(input)` or `memory.executeConsolidate(input)`.
 
+### Maintenance
+
+A conversation retained in the background is consolidated right after. Facts written with `remember` are not, and a fact stored while the embedding API was down has no vector. `memory.maintain()` takes care of both: it embeds what is missing, then consolidates the banks with a fact from the last 24 hours (`changedWithinHours`). Run it daily.
+
+With durable as the dispatcher, schedule its workflow:
+
+```ts title="config/durable.ts"
+import { defineConfig, stores } from '@adonis-agora/durable'
+
+export default defineConfig({
+  store: 'lucid',
+  stores: { lucid: stores.lucid() },
+  schedules: [
+    {
+      key: 'agent-memory',
+      workflow: 'agora.agent.memory.maintain',
+      cron: '0 4 * * *',
+      timezone: 'America/Sao_Paulo',
+    },
+  ],
+})
+```
+
+Otherwise, run `node ace agent:memory:maintain` from a cron. It exits with 1 when a bank could not be consolidated. Each bank costs one language-model call per audience.
+
 ### When a conversation is retained
 
 `autoRetain`, on the engine or on one agent:
@@ -298,5 +323,6 @@ From the shell:
 node ace agent:memory:banks
 node ace agent:memory:reembed --bank team:acme
 node ace agent:memory:consolidate team:acme
+node ace agent:memory:maintain
 node ace agent:memory:erase-person 42
 ```

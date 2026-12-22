@@ -13,6 +13,7 @@ Structured memory works on its own. Each connection here has a ready-made option
 | Who may read a tag | `authzMemoryPermissions()` | any function |
 | Erase when an account is deleted | `eraseOn: 'authkit'` | an event your app emits, or `memory.erasePerson(id)` |
 | Let people see what is remembered about them | a page in authkit's account console | `memory.memoriesOf(id)` |
+| Learn from what happens in the app | [`memorySources.cms()`, `.payments()`, `.collaboration()`, `.media()`](/docs/agent/memory/sources) | [`memorySources.event()`](/docs/agent/memory/sources), or a `MemorySource` |
 | Keep the files behind memories | `memoryFiles.media()` | `memoryFiles.drive()`, or a `MemoryFileStore` |
 
 ## Who may read what
@@ -200,4 +201,4 @@ export const memoryEngine = structuredMemory({
 })
 ```
 
-A file nothing can read, or without text, throws `MemoryFileError` and is not kept. Files people attach in the chat are not remembered on their own: call `retainFile` for the ones worth it.
+A file nothing can read, or without text, throws `MemoryFileError` and is not kept. If you delete files in the media library's own console, add [`memorySources.media()`](/docs/agent/memory/sources#files-deleted-from-the-media-library) so their facts go too. Files people attach in the chat are not remembered on their own: call `retainFile` for the ones worth it.
