@@ -8,6 +8,7 @@ import type {
   SearchMemoriesInput,
   StoreMemoryInput,
 } from '../memory.js';
+import { defaultTextExtractor, type TextExtractor } from '../rag-media/text-extractor.js';
 import type { ScopeContext } from '../skills.js';
 import { type EmbeddingProvider, embedCountingUsage } from '../spi/embedding-provider.js';
 import type { ModelProvider } from '../spi/model-provider.js';
@@ -17,12 +18,15 @@ import type { ToolSpec } from '../types.js';
 import { consolidateBank } from './consolidation.js';
 import type { MemoryJobDispatcher } from './dispatchers.js';
 import { extractMemoriesFromContent, NOOP_SINK } from './extraction.js';
-import { hybridRecall } from './retrieval.js';
+import type { MemoryFile, MemoryFileContents, MemoryFileStore } from './files.js';
+import type { MemoryPersonConfig } from './person-erasure.js';
+import { hybridRecall, matchesScopeFilter } from './retrieval.js';
 import { normalizeScopeTags, sameScopeTags } from './scope-tags.js';
 import {
   type AutoRetainMode,
   type ConsolidateInput,
   type ConsolidateResult,
+  type ErasePersonResult,
   type ForgetByTagInput,
   type ForgetInput,
   type ListUnitsFilter,
@@ -32,6 +36,7 @@ import {
   type MemoryBudget,
   type MemoryDisposition,
   type MemoryEntity,
+  MemoryFileError,
   type MemoryLink,
   type MemoryMentalModel,
   MemoryScopeError,
@@ -39,6 +44,7 @@ import {
   type MemorySuppression,
   type MemoryUnit,
   type MemoryUsageEvent,
+  type OpenFileInput,
   type RecallableNetwork,
   type RecallInput,
   type RecallResult,
@@ -49,11 +55,16 @@ import {
   type RememberInput,
   type RememberResult,
   type RetagInput,
+  type RetainFileInput,
+  type RetainFileResult,
   type RetainInput,
   type RetainResult,
   type UpsertMemoryBankInput,
 } from './types.js';
 import type { MemoryVectorIndex } from './vector-index.js';
+
+/** Documents and sources that are files: `file:<fileId>`. */
+const FILE_PREFIX = 'file:';
 
 export type DurableMemoryDispatcher = MemoryJobDispatcher;
 
@@ -73,6 +84,9 @@ export interface MemoryServiceDeps {
   reranker?: Reranker | undefined;
   maxExtractFacts?: number | undefined;
   retainChunkSize?: number | undefined;
+  files?: MemoryFileStore | undefined;
+  fileText?: TextExtractor | undefined;
+  person?: MemoryPersonConfig | undefined;
   defaultMaxTokens?: number | undefined;
   autoRetain?: AutoRetainMode | undefined;
   debounceMs?: number | undefined;
@@ -275,6 +289,9 @@ export class MemoryService {
   readonly #reranker?: Reranker | undefined;
   readonly #maxExtractFacts: number;
   readonly #retainChunkSize: number | undefined;
+  readonly #files: MemoryFileStore | undefined;
+  readonly #fileText: TextExtractor;
+  readonly #person: MemoryPersonConfig | undefined;
   readonly #defaultMaxTokens: number;
   readonly #autoRetain: AutoRetainMode;
   readonly #debounceMs: number;
@@ -293,6 +310,9 @@ export class MemoryService {
     this.#reranker = deps.reranker;
     this.#maxExtractFacts = deps.maxExtractFacts ?? 25;
     this.#retainChunkSize = deps.retainChunkSize;
+    this.#files = deps.files;
+    this.#fileText = deps.fileText ?? defaultTextExtractor();
+    this.#person = deps.person;
     this.#defaultMaxTokens = deps.defaultMaxTokens ?? 1200;
     this.#autoRetain = deps.autoRetain ?? 'debounced';
     this.#debounceMs = deps.debounceMs ?? 30_000;
@@ -533,7 +553,145 @@ export class MemoryService {
     return this.#store.listBanks(filter);
   }
 
+  /**
+   * Remembers what a file says: its text is retained like any other, and its facts point back to it.
+   * With `memoryEngine.files` the file itself is kept too, and is deleted with its facts.
+   */
+  async retainFile(input: RetainFileInput): Promise<RetainFileResult> {
+    const { id, name, contentType, bytes, ...rest } = input;
+    const bankId = input.bankId?.trim();
+    if (!bankId) throw new MemoryScopeError('memory.retainFile requires a non-empty bankId');
+    let content: string;
+    try {
+      content = (await this.#fileText.extract(Buffer.from(bytes), contentType)).trim();
+    } catch (error) {
+      throw new MemoryFileError(
+        `memory.retainFile: no text could be read from "${name}" (${contentType}): ${error instanceof Error ? error.message : String(error)}. Register a reader in memoryEngine.fileText.`,
+      );
+    }
+    if (!content) {
+      throw new MemoryFileError(`memory.retainFile: "${name}" (${contentType}) has no text.`);
+    }
+    const fileId = id ?? randomUUID();
+    const sourceId = `${FILE_PREFIX}${fileId}`;
+    let replaced: MemoryFile | undefined;
+    if (this.#files) {
+      if (!this.#store.saveFile || !this.#store.listFiles || !this.#store.deleteFile) {
+        throw new MemoryFileError('memory.retainFile: this memory store does not keep files.');
+      }
+      [replaced] = await this.#store.listFiles({ bankId, ids: [fileId] });
+      const { tenantId } = await this.#bankForWrite(bankId, input);
+      const ref = await this.#files.put({
+        // A key of its own per version: a failure below leaves the old file as it was, and the same
+        // id in two banks (or on a row of the app's in the media library) is not the same file.
+        id: randomUUID(),
+        bankId,
+        name,
+        contentType,
+        bytes,
+      });
+      await this.#store.saveFile({
+        id: fileId,
+        bankId,
+        tenantId,
+        scopeTags: normalizeScopeTags(input.scopeTags),
+        name,
+        contentType,
+        size: bytes.byteLength,
+        ref,
+        createdAt: this.#now().toISOString(),
+      });
+      if (replaced) await this.#files.delete(replaced.ref);
+    }
+    try {
+      const result = await this.retain({
+        ...rest,
+        bankId,
+        content,
+        documentId: sourceId,
+        source: { type: 'document', id: sourceId, label: name },
+      });
+      return { ...result, fileId, sourceId };
+    } catch (error) {
+      // The caller never learns the new id, so nothing could delete the file later.
+      if (this.#files && !replaced) {
+        await this.#deleteFiles(await this.#store.listFiles!({ bankId, ids: [fileId] }));
+      }
+      throw error;
+    }
+  }
+
+  /** The file a fact came from, with a URL to open it, or `null` when the reader may not see it. */
+  async openFile(
+    input: OpenFileInput,
+  ): Promise<{ name: string; contentType: string; size: number; url: string } | null> {
+    const file = await this.#visibleFile(input);
+    if (!file) return null;
+    const { name, contentType, size } = file;
+    return { name, contentType, size, url: await this.#files!.url(file.ref) };
+  }
+
+  /** Like {@link openFile} with the bytes, for a disk that cannot make URLs or to serve it yourself. */
+  async readFile(input: OpenFileInput): Promise<MemoryFileContents | null> {
+    const file = await this.#visibleFile(input);
+    if (!file) return null;
+    const { name, contentType } = file;
+    return { name, contentType, bytes: await this.#files!.read(file.ref) };
+  }
+
+  async #visibleFile(input: OpenFileInput): Promise<MemoryFile | null> {
+    if (!this.#files || !input.sourceId.startsWith(FILE_PREFIX)) return null;
+    const [file] =
+      (await this.#store.listFiles?.({
+        bankId: input.bankId,
+        ids: [input.sourceId.slice(FILE_PREFIX.length)],
+      })) ?? [];
+    if (!file) return null;
+    if (input.tenantId !== undefined && file.tenantId !== input.tenantId) return null;
+    const filter = input.scopeFilter === 'all' ? undefined : (input.scopeFilter ?? {});
+    return matchesScopeFilter(file.scopeTags, filter) ? file : null;
+  }
+
+  /** Deletes files, bytes first: one that cannot be deleted stays listed, to be tried again. */
+  async #deleteFiles(files: readonly MemoryFile[]): Promise<void> {
+    if (files.length === 0) return;
+    if (!this.#files) {
+      throw new MemoryFileError(
+        `${files.length} file(s) in bank "${files[0]!.bankId}" cannot be deleted: memoryEngine.files is not set.`,
+      );
+    }
+    for (const file of files) {
+      await this.#files.delete(file.ref);
+      await this.#store.deleteFile!(file.bankId, file.id);
+    }
+  }
+
+  /**
+   * Erases everything about a person, where `memoryEngine.person` says it is: their own banks are
+   * purged, and what carries their tags is forgotten in the others. Safe to repeat.
+   */
+  async erasePerson(personId: string): Promise<ErasePersonResult> {
+    if (!personId?.trim()) throw new MemoryScopeError('memory.erasePerson requires a person id');
+    if (!this.#person?.banks && !this.#person?.tags) {
+      throw new MemoryScopeError(
+        'memory.erasePerson: set memoryEngine.person to say which banks and tags are theirs.',
+      );
+    }
+    let banks = 0;
+    let units = 0;
+    for (const bankId of (await this.#person.banks?.(personId)) ?? []) {
+      if (await this.purgeBank(bankId)) banks++;
+    }
+    for (const tag of (await this.#person.tags?.(personId)) ?? []) {
+      units += await this.forgetByTag({ tag });
+    }
+    return { banks, units };
+  }
+
   async purgeBank(bankId: string, tenantId?: string | null): Promise<boolean> {
+    if (await this.#store.getBank(bankId, tenantId)) {
+      await this.#deleteFiles((await this.#store.listFiles?.({ bankId })) ?? []);
+    }
     const purged = await this.#store.purgeBank(bankId, tenantId);
     if (purged) await this.#vectorIndex?.removeBank(bankId);
     return purged;
@@ -575,6 +733,7 @@ export class MemoryService {
     );
     const deleted = await this.#store.deleteUnits(input);
     await this.#dropVectors(input.bankId, deleted);
+    await this.#deleteFilesLeftBy(input, units);
     if (deleted.length === 0) return 0;
     // Only what was really deleted (a tenant mismatch deletes nothing and records nothing).
     const gone = new Set(deleted);
@@ -612,6 +771,31 @@ export class MemoryService {
       await this.#dropModelsBuiltFrom(bankId, old);
     }
     return { units: replaced.units, entityIds };
+  }
+
+  /** Files that were asked to go, or whose last fact just did. */
+  async #deleteFilesLeftBy(input: ForgetInput, units: readonly MemoryUnit[]): Promise<void> {
+    if (!this.#store.listFiles) return;
+    const documents = new Set(
+      [input.documentId, input.sourceId, ...units.map((unit) => unit.documentId)].filter(
+        (id): id is string => id?.startsWith(FILE_PREFIX) === true,
+      ),
+    );
+    if (documents.size === 0) return;
+    const files = await this.#store.listFiles({
+      bankId: input.bankId,
+      ids: [...documents].map((id) => id.slice(FILE_PREFIX.length)),
+    });
+    for (const file of files) {
+      if (input.tenantId !== undefined && file.tenantId !== input.tenantId) continue;
+      const { total } = await this.#store.listUnits({
+        bankId: input.bankId,
+        documentId: `${FILE_PREFIX}${file.id}`,
+        includeSuperseded: true,
+        limit: 1,
+      });
+      if (total === 0) await this.#deleteFiles([file]);
+    }
   }
 
   async #entitiesOf(bankId: string, unitIds: readonly string[]): Promise<string[]> {
@@ -776,6 +960,7 @@ export class MemoryService {
         }
       }
     }
+    await this.#deleteFiles((await this.#store.listFiles?.(input)) ?? []);
     await this.#store.deleteSuppressionsByTag?.(input);
     return n;
   }

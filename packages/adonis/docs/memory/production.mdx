@@ -50,6 +50,7 @@ The engine creates its tables and indexes at boot or on first use. No migration 
 | `agent_memory_link` | links between units |
 | `agent_memory_mental_model` | mental models |
 | `agent_memory_ingest` | `idempotencyKey`s already processed |
+| `agent_memory_file` | the [files](/docs/agent/memory/integrations#remembering-files) kept behind memories (not their bytes) |
 | `agent_memory_suppression` | [forgotten facts](/docs/agent/memory/forgetting#forgotten-facts-stay-forgotten) (hash and vector) |
 
 They go in the schema set by `memoryEngine.schema`, else by the [`schema`](/docs/agent/config-reference#schema) of `config/agent.ts`. SQLite refuses a schema.
@@ -172,7 +173,7 @@ Deploy the new setting, then run it once. It takes one bank with `bankId`, works
 | `'auto'` (default) | the first available: durable, queue, in-process | depends |
 | `'durable'` | [`@adonis-agora/durable`](/docs/durable) workflows | yes |
 | `'queue'` | [`@adonisjs/queue`](https://docs.adonisjs.com/guides/digging-deeper/queues) jobs, handled by `node ace queue:work` | yes |
-| `'in-process'` | timers in the web process | partly: a normal shutdown runs the waiting jobs, for up to 10 seconds; a crash loses them |
+| `'in-process'` | timers in the web process | partly: a normal shutdown runs the waiting jobs, for up to 10 seconds; a crash loses them. A failed one is tried twice more |
 | `'sync'` | the caller, inline | — |
 
 `'durable'` and `'queue'` fail at boot when their package is missing, so name the one you expect. Use `memoryDispatchers.queue()` to choose the queue and retries:

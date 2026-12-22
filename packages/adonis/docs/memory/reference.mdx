@@ -29,6 +29,8 @@ In `config/agent.ts`: `structuredMemory(options)`, or a function that returns it
 | `maxExtractFacts` | `25` | Most facts taken from one part of a `retain`. |
 | `retainChunkSize` | `8000` | Longest part, in characters, one extraction call reads. |
 | `defaultMaxTokens` | `1200` | Token budget of a recall that sets none. |
+| `files`, `fileText` | none; text, HTML and JSON | [Keep files](/docs/agent/memory/integrations#remembering-files), and read text out of them. |
+| `person`, `eraseOn` | — | [Whose memories are where](/docs/agent/memory/integrations#when-a-persons-account-is-deleted), and what erases them. |
 | `modelProvider` | the agent's `model` | Another `ModelProvider` for memory. |
 | `lucidDb` | — | A Lucid database to use directly, for scripts and tests. |
 | `onUsage` | — | Called with every `MemoryUsageEvent`, besides the ledger. |
@@ -74,6 +76,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | --- | --- | --- |
 | `remember(input)` | `bankId`, `key`, `content`; `tenantId?`, `context?`, `kind?` (`'world'`), `scopeTags?`, `source?`, `documentId?`, `actorRef?`, `occurredAt?` (now), `pinned?`, `confidence?` (`1`), `bank?` | `{ unit, superseded, unchanged }` |
 | `retain(input)` | `bankId`, `content`; `tenantId?`, `precedingText?`, `documentId?`, `idempotencyKey?`, `occurredAt?`, `source?`, `scopeTags?`, `actorRef?`, `bank?`, `async?`, `debounceMs?`, `consolidate?` | `{ queued, runId?, skipped?, units, unitsCreated, entitiesTouched, linksCreated, … }` |
+| `retainFile(input)` | `bankId`, `name`, `contentType`, `bytes`; `id?`, and what `retain` takes except `content`, `documentId` and `source` | what `retain` returns, plus `{ fileId, sourceId }` |
 | `consolidate(input)` | `bankId`; `tenantId?`, `scopeTags?` (only this group), `actorRef?`, `mentalModelKeys?` (also refresh these, even with `autoRefresh: false`), `async?` (`true` queues it) | `{ queued, runId?, supersededCount, entitiesUpdated, mentalModelsUpdated, … }` |
 | `reembed(options?)` | `bankId?`, `batchSize?` (`64`) | `{ reembedded, mentalModels, model }` |
 | `executeRetain(input)`, `executeConsolidate(input)` | same as above | Run now, for a custom worker. |
@@ -87,6 +90,8 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | `recall(input)` | `bankId`, `query`; `tenantId?`, `budget?` (`'mid'`), `kinds?`, `scopeFilter?`, `timeRange?`, `includeSuperseded?`, `limit?`, `maxTokens?`, `actorRef?` | `{ hits, matchedEntities, inferredTimeRange, totalCandidates, truncatedByTokens, … }` |
 | `reflect(input)` | same, without `kinds`, `includeSuperseded` and `limit` | `{ answer, citations, recall, bankId }` |
 | `listUnits(filter)` | `bankId`; `tenantId?`, `kind?`, `key?`, `documentId?`, `documentParts?`, `sourceId?`, `exactScopeTags?`, `includeSuperseded?`, `scopeFilter?`, `query?`, `limit?` (`50`), `offset?` | `{ items, total }`, newest first |
+| `openFile(input)` | `bankId`, `sourceId` (of a hit); `tenantId?`, `scopeFilter?` | `{ name, contentType, size, url }`, or `null` |
+| `readFile(input)` | same | `{ name, contentType, bytes }`, or `null` |
 | `listEntities(bankId, tenantId?)` | | `MemoryEntity[]` |
 | `listMentalModels(bankId, tenantId?)` | | `MemoryMentalModel[]` |
 
@@ -109,6 +114,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | --- | --- |
 | `forget({ bankId, unitId?, documentId?, sourceId?, tenantId?, suppress? })` | Matches any selector. `suppress` defaults to `true`. |
 | `forgetByTag({ tag, bankId? })` | Also deletes mental models and suppressions with the tag. |
+| `erasePerson(id)` | Needs `person`. Purges their banks, forgets their tags. |
 | `retag({ from, to, bankId?, actorRef? })` | |
 
 ### Others

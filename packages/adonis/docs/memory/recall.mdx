@@ -127,7 +127,7 @@ With `embeddings: false` there is no search by meaning. Text, graph and time sti
 On SQLite and MySQL, or with `vectorIndex: 'scan'`, there is no index to search. Recall loads the bank's **500 most recent units** (by `occurredAt`) and ranks those in your process.
 
 <Callout type="warn" title="Older units cannot be found">
-In scan mode, the 501st most recent unit is out of reach, however well it matches. Use it for tests and small banks. In production, use PostgreSQL with pgvector or [your own index](/docs/agent/memory/production#another-vector-database).
+In scan mode, a unit past the 500th is out of reach of meaning and text, however well it matches. Only the graph can still bring it, when the query names someone it mentions. Use it for tests and small banks. In production, use PostgreSQL with pgvector or [your own index](/docs/agent/memory/production#another-vector-database).
 </Callout>
 
 With your own index on MySQL or SQLite, meaning, graph and time cover the whole bank. Only the text search keeps the 500-unit window.

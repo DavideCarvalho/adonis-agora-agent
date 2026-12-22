@@ -1,7 +1,7 @@
 import type { EmbeddingProvider } from '../spi/embedding-provider.js';
 import { InProcessMemoryDispatcher } from './dispatchers.js';
 import { InMemoryMemoryStore } from './in-memory-store.js';
-import { localReranker } from './local-reranker.js';
+import { isLocalReranker, localReranker } from './local-reranker.js';
 import { LucidMemoryStore } from './lucid-store.js';
 import { MemoryService } from './memory-service.js';
 import type { MemoryEngineOptions, MemoryStore } from './types.js';
@@ -39,6 +39,15 @@ export {
   splitForExtraction,
 } from './extraction.js';
 export {
+  type MemoryDiskLike,
+  type MemoryFile,
+  type MemoryFileContents,
+  type MemoryFileStore,
+  type MemoryFilesContext,
+  type MemoryFilesSetting,
+  memoryFiles,
+} from './files.js';
+export {
   createGovernanceMemoryHandlers,
   type GovernanceMemoryHttpResponse,
 } from './governance-routes.js';
@@ -61,6 +70,12 @@ export {
   type MemoryToolEntry,
   type MemoryToolScope,
 } from './memory-service.js';
+export {
+  type EmitterLike,
+  erasePeopleOn,
+  type MemoryEraseOn,
+  type MemoryPersonConfig,
+} from './person-erasure.js';
 export { isPostgresDb, pgScopeClause } from './pg-sql.js';
 export { PgvectorMemoryIndex, type PgvectorMemoryIndexOptions } from './pgvector-index.js';
 export {
@@ -84,6 +99,12 @@ export {
   memoryTables,
   memoryTablesSql,
 } from './schema.js';
+export {
+  type MemoryPermissionCheck,
+  type MemoryScopeContext,
+  type MemoryScopeOptions,
+  memoryScope,
+} from './scope.js';
 export * from './types.js';
 export type {
   MemoryVectorHit,
@@ -159,6 +180,12 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     );
   }
 
+  if (typeof options.files === 'function') {
+    throw new Error(
+      'createMemoryService cannot build `files` synchronously — pass a MemoryFileStore, e.g. await memoryFiles.drive({ disk })({}).',
+    );
+  }
+
   const service = new MemoryService({
     store,
     embedder:
@@ -175,13 +202,14 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     extractionModel: options.extractionModel,
     reflectionModel: options.reflectionModel,
     reranker:
-      options.reranker === 'local'
-        ? localReranker()
-        : options.reranker && 'provider' in options.reranker
-          ? localReranker(options.reranker)
-          : options.reranker,
+      options.reranker && isLocalReranker(options.reranker)
+        ? localReranker(options.reranker === 'local' ? {} : options.reranker)
+        : options.reranker,
     maxExtractFacts: options.maxExtractFacts,
     retainChunkSize: options.retainChunkSize,
+    files: options.files,
+    fileText: options.fileText,
+    person: options.person,
     defaultMaxTokens: options.defaultMaxTokens,
     autoRetain: options.autoRetain,
     debounceMs: options.debounceMs,

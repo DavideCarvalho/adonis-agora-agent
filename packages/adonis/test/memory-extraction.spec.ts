@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createMemoryService,
+  InProcessMemoryDispatcher,
   localReranker,
   MemoryExtractionError,
   resolveMemoryReranker,
@@ -58,6 +59,22 @@ describe('memory extraction', () => {
     // Not marked as done: a retry extracts it.
     broken = false;
     expect((await retain('v2')).unitsCreated).toBe(1);
+  });
+
+  it('an in-process job tries a failed extraction again, then reports it', async () => {
+    let failures = 1;
+    const { provider } = model(() => (failures-- > 0 ? 'nope' : facts('Ada likes tea')));
+    const memory = createMemoryService({ modelProvider: provider });
+    const onError = vi.fn();
+    memory.setDispatcher(new InProcessMemoryDispatcher(memory, { onError, retryDelaysMs: [1, 1] }));
+    failures = 2; // both attempts of the first run
+    await memory.retain({ bankId: 'b', content: 'hi', consolidate: false });
+    await memory.flush();
+    expect((await memory.listUnits({ bankId: 'b' })).total).toBe(1);
+    failures = 99;
+    await memory.retain({ bankId: 'c', content: 'hi', consolidate: false });
+    await memory.flush();
+    expect(onError).toHaveBeenCalledOnce();
   });
 
   it('reads a long text in parts, each with the end of the one before as context', async () => {
@@ -148,6 +165,24 @@ describe('memory reranking', () => {
     };
     expect(await found()).toEqual(['The launch is in May']);
     expect(await found(keep)).toEqual(['The launch is in May', 'The provider was not certified']);
+  });
+
+  it('without a vector index, the graph still reaches facts older than the scan window', async () => {
+    const { provider } = model(() =>
+      JSON.stringify({ facts: [{ kind: 'world', content: 'Zoe signed it', entities: ['Zoe'] }] }),
+    );
+    const memory = createMemoryService({ modelProvider: provider });
+    await memory.retain({ bankId: 'b', content: 'x', occurredAt: '2020-01-01' });
+    for (let n = 0; n < 500; n++) {
+      await memory.remember({ bankId: 'b', key: `k${n}`, content: `Note ${n}` });
+    }
+    const { hits } = await memory.recall({ bankId: 'b', query: 'what about Zoe?' });
+    expect(hits.map((hit) => hit.content)).toEqual(['Zoe signed it']);
+  });
+
+  it('keeps a reranker of yours that has a `provider` of its own', async () => {
+    const own = { ...keep, provider: 'cohere' };
+    expect(await resolveMemoryReranker(own)).toBe(own);
   });
 
   it('mixes the reranker order with the fusion order', async () => {

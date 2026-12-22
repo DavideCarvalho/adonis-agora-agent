@@ -15,6 +15,7 @@ metadata:
 sources:
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/structured-memory.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/isolation.mdx"
+  - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/integrations.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/production.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/forgetting.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/src/memory/memory-service.ts"
@@ -56,8 +57,9 @@ export default defineConfig({
 ```
 
 Tables are created at boot. On PostgreSQL the default index needs the pgvector extension, or boot
-fails; `vectorIndex: 'scan'` runs without it but only ranks the 500 most recent units. Keep vectors
-at 2000 dimensions or fewer, or searches run without an index.
+fails; `vectorIndex: 'scan'` runs without it, but meaning and text only rank the 500 most recent
+units (the graph can still reach older ones). Keep vectors at 2000 dimensions or fewer, or searches
+run without an index.
 
 ## Core patterns
 
@@ -92,10 +94,15 @@ Source: `packages/adonis/docs/memory/structured-memory.mdx`.
 ### Pattern 2 — erase a person
 
 One bank per person: `purgeBank(bankId)` erases everything. In shared banks, `forgetByTag({ tag })`
-deletes the units, mental models and suppressions with the tag, and the entities nothing else
-mentions. Delete or stop retaining the source first, or its facts come back.
+deletes the units, mental models, suppressions and kept files with the tag, and the entities nothing
+else mentions. Delete or stop retaining the source first, or its facts come back.
 
 Source: `packages/adonis/docs/memory/forgetting.mdx`.
+
+With `memoryEngine.person: { banks, tags }` (functions of the person id returning bank ids and tags),
+`memory.erasePerson(id)` purges those banks and forgets those tags, and `memoryEngine.eraseOn` runs it
+when an account is deleted: `'authkit'`, or `{ event, personId: (payload) => id }` for an event the
+app emits.
 
 ### Pattern 3 — change the embedding model
 
@@ -104,6 +111,20 @@ and returns `{ reembedded, mentalModels, model }`. Until then old units are foun
 time and old mental models by text and time, not by meaning.
 
 Source: `packages/adonis/docs/memory/production.mdx`.
+
+### Pattern 4 — connect permissions and files
+
+Build `resolveBank` with `memoryScope({ bank, write, read: { 'channel:managers': 'managers.read' }, can })`:
+`read` maps each tag to the permission that reveals it. `can` is any
+`(actor, permission, context) => boolean | Promise<boolean>`, or `authzMemoryPermissions({ authz })` from
+`@adonis-agora/agent/authz`. Remember files with `memory.retainFile({ bankId, name, contentType,
+bytes })`; `memoryEngine.files: memoryFiles.drive({ disk })`, `memoryFiles.media()` or a
+`MemoryFileStore` keeps them. `memory.openFile({ bankId, sourceId: hit.sourceId, scopeFilter })`
+answers `{ name, contentType, size, url }` or `null` for a file the reader may not see, and
+`memory.readFile(...)` with the same input answers `{ name, contentType, bytes }` or `null`. Files
+are deleted with their last fact. PDFs need a reader in `fileText`.
+
+Source: `packages/adonis/docs/memory/integrations.mdx`.
 
 ## Common mistakes
 

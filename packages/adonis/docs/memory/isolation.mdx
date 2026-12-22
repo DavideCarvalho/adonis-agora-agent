@@ -136,6 +136,8 @@ export const teamMemory: AgentStructuredMemoryConfig = {
 - With `scopeTags` and no `scopeFilter`, the turn reads its own tags plus untagged units.
 - With neither, the turn reads untagged units only. That is enough for a bank per person, where nothing needs a tag.
 
+To decide the readable tags from permissions, with authz or your own rules, use [`memoryScope`](/docs/agent/memory/integrations#who-may-read-what).
+
 Take the ids from the `actor`, never from the message or anything the model wrote.
 
 ## Mental models and entities
