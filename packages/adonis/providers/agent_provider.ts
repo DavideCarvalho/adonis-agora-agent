@@ -431,6 +431,8 @@ const MEMORY_FLUSH_TIMEOUT_MS = 10_000;
 export default class AgentProvider {
   #store: AgentStore | null = null;
   #memoryService: MemoryService | null = null;
+  /** Erases people as their accounts are deleted (`memoryEngine.eraseOn`). */
+  #memoryErasure: { stop(): Promise<void> } | null = null;
   /** The agent's resolved `tenancy` (off unless `config/context.ts` turns it on). */
   #tenancy: ResolvedAgentTenancy = { enabled: false, nullRows: 'tenantless' };
   #actionProposalWorker: ActionProposalWorker | null = null;
@@ -1253,6 +1255,8 @@ export default class AgentProvider {
   }
 
   async shutdown() {
+    await this.#memoryErasure?.stop();
+    this.#memoryErasure = null;
     await this.#flushMemory();
     await this.#pricingCheckRun;
     this.#pricingCheckRun = null;
@@ -1875,6 +1879,12 @@ export default class AgentProvider {
       reranker,
       maxExtractFacts: opts.maxExtractFacts,
       retainChunkSize: opts.retainChunkSize,
+      files:
+        typeof opts.files === 'function'
+          ? await opts.files({ app: this.app as never })
+          : opts.files,
+      fileText: opts.fileText,
+      person: opts.person,
       defaultMaxTokens: opts.defaultMaxTokens,
       autoRetain: opts.autoRetain,
       debounceMs: opts.debounceMs,
@@ -1901,6 +1911,18 @@ export default class AgentProvider {
         await userOnUsage?.(event);
       },
     });
+
+    if (opts.eraseOn !== undefined) {
+      if (!opts.person) {
+        throw new Error(
+          '[@adonis-agora/agent] memoryEngine.eraseOn needs memoryEngine.person, which says where the memories of a person are.',
+        );
+      }
+      const { erasePeopleOn } = await import('../src/memory/person-erasure.js');
+      this.#memoryErasure = erasePeopleOn(opts.eraseOn, memoryService, {
+        emitter: (await this.app.container.make('emitter')) as never,
+      });
+    }
 
     // Pluggable background job dispatcher (mirrors `@adonis-agora/payments` & `@adonis-agora/flags`):
     // - `'auto'` (default): `@adonis-agora/durable` → `@adonisjs/queue` → `'in-process'`

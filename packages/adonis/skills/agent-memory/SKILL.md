@@ -15,6 +15,7 @@ metadata:
 sources:
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/structured-memory.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/isolation.mdx"
+  - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/integrations.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/production.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/docs/memory/forgetting.mdx"
   - "DavideCarvalho/adonis-agent:packages/adonis/src/memory/memory-service.ts"
@@ -97,6 +98,9 @@ mentions. Delete or stop retaining the source first, or its facts come back.
 
 Source: `packages/adonis/docs/memory/forgetting.mdx`.
 
+With `memoryEngine.person: { banks, tags }`, `memory.erasePerson(id)` does both, and `eraseOn` runs it
+when an account is deleted: `'authkit'`, or `{ event, personId }` for an event the app emits.
+
 ### Pattern 3 — change the embedding model
 
 Deploy the new `embeddings`, then run `memory.reembed()` once; it re-embeds units and mental models
@@ -104,6 +108,17 @@ and returns `{ reembedded, mentalModels, model }`. Until then old units are foun
 time and old mental models by text and time, not by meaning.
 
 Source: `packages/adonis/docs/memory/production.mdx`.
+
+### Pattern 4 — connect permissions and files
+
+Build `resolveBank` with `memoryScope({ bank, write, read: { tag: permission }, can })`. `can` is any
+`(actor, permission) => boolean`, or `authzMemoryPermissions({ authz })` from
+`@adonis-agora/agent/authz`. Remember files with `memory.retainFile({ bankId, name, contentType,
+bytes })`; `memoryEngine.files: memoryFiles.drive({ disk })` or `memoryFiles.media()` keeps them, and
+`memory.openFile({ bankId, sourceId: hit.sourceId, scopeFilter })` answers a link. PDFs need a reader
+in `fileText`.
+
+Source: `packages/adonis/docs/memory/integrations.mdx`.
 
 ## Common mistakes
 

@@ -266,6 +266,43 @@ export interface RememberResult {
   unchanged: boolean;
 }
 
+export interface RetainFileInput
+  extends Omit<RetainInput, 'content' | 'precedingText' | 'documentId' | 'source'> {
+  /** Stable id of the file: retaining it again replaces the file and its facts. Default: new. */
+  id?: string;
+  name: string;
+  contentType: string;
+  bytes: Uint8Array;
+}
+
+export interface RetainFileResult extends RetainResult {
+  fileId: string;
+  /** `source.id` of its facts, what `openFile` takes: `file:<fileId>`. */
+  sourceId: string;
+}
+
+export interface OpenFileInput {
+  bankId: string;
+  tenantId?: string | null;
+  /** `sourceId` of a recalled fact, or `file:<fileId>`. */
+  sourceId: string;
+  /** Fail-closed, like `recall`: omitted, only files without tags. */
+  scopeFilter?: RecallScope;
+}
+
+/** A file could not become memories: nothing can read its type, or it has no text. */
+export class MemoryFileError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MemoryFileError';
+  }
+}
+
+export interface ErasePersonResult {
+  banks: number;
+  units: number;
+}
+
 export interface RetainResult {
   bankId: string;
   documentId: string | null;
@@ -623,6 +660,14 @@ export interface MemoryStore {
   /** One model per (`bankId`, `key`, set of `scopeTags`). */
   upsertMentalModel(model: Omit<MemoryMentalModel, 'updatedAt'>): Promise<MemoryMentalModel>;
   listMentalModels(bankId: string, tenantId?: string | null): Promise<MemoryMentalModel[]>;
+  /** Files behind memories. Needed for `memoryEngine.files`. */
+  saveFile?(file: import('./files.js').MemoryFile): Promise<void>;
+  listFiles?(filter: {
+    bankId?: string;
+    ids?: readonly string[];
+    tag?: string;
+  }): Promise<import('./files.js').MemoryFile[]>;
+  deleteFile?(bankId: string, id: string): Promise<void>;
   /** The models a caller may see, newest first: what recall ranks. */
   visibleMentalModels?(input: {
     bankId: string;
@@ -731,6 +776,17 @@ export interface MemoryEngineOptions {
   maxExtractFacts?: number;
   /** Default token budget for `recall()` (default `1200`). */
   defaultMaxTokens?: number;
+  /**
+   * Keeps the files given to `memory.retainFile`: `memoryFiles.drive()`, `memoryFiles.media()` or a
+   * `MemoryFileStore` of your own. Omitted: only their text is used.
+   */
+  files?: import('./files.js').MemoryFilesSetting;
+  /** Text out of files, for `retainFile`. Default: text, HTML and JSON; register others (PDF…). */
+  fileText?: import('../rag-media/text-extractor.js').TextExtractor;
+  /** Where one person's memories are, for `memory.erasePerson(id)`. */
+  person?: import('./person-erasure.js').MemoryPersonConfig;
+  /** Erase a person when their account is deleted: `'authkit'`, or an event your app emits. */
+  eraseOn?: import('./person-erasure.js').MemoryEraseOn;
   /** Optional direct LLM provider override (mainly for standalone usage and tests). */
   modelProvider?: ModelProvider;
   /** Optional Lucid runner override (for standalone usage and tests). */

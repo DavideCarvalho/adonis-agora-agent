@@ -50,6 +50,7 @@ The engine creates its tables and indexes at boot or on first use. No migration 
 | `agent_memory_link` | links between units |
 | `agent_memory_mental_model` | mental models |
 | `agent_memory_ingest` | `idempotencyKey`s already processed |
+| `agent_memory_file` | the [files](/docs/agent/memory/integrations#remembering-files) kept behind memories (not their bytes) |
 | `agent_memory_suppression` | [forgotten facts](/docs/agent/memory/forgetting#forgotten-facts-stay-forgotten) (hash and vector) |
 
 They go in the schema set by `memoryEngine.schema`, else by the [`schema`](/docs/agent/config-reference#schema) of `config/agent.ts`. SQLite refuses a schema.

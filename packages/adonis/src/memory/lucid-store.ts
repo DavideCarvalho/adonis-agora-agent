@@ -4,6 +4,7 @@ import type { LucidRawRunner } from '../stores/lucid.js';
 import { rowsOf } from '../stores/lucid-schema.js';
 import { isMySql, portableSql } from '../stores/sql-dialect.js';
 import { entityAsMentioned, normalizeEntityName } from './entity-names.js';
+import type { MemoryFile } from './files.js';
 import { isPostgresDb, pgScopeClause, placeholders, unitFilterClause } from './pg-sql.js';
 import { matchesScopeFilter } from './retrieval.js';
 import { ensureMemoryTables, MEMORY_UNIT_TSVECTOR, memoryTablesSql } from './schema.js';
@@ -432,6 +433,7 @@ export class LucidMemoryStore implements MemoryStore {
     if (!bank) return false;
     await this.#query(`DELETE FROM ${this.#t.unitEntities} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.entityNames} WHERE "bank_id" = ?`, [bankId]);
+    await this.#query(`DELETE FROM ${this.#t.files} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.links} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.units} WHERE "bank_id" = ?`, [bankId]);
     await this.#query(`DELETE FROM ${this.#t.entities} WHERE "bank_id" = ?`, [bankId]);
@@ -503,19 +505,22 @@ export class LucidMemoryStore implements MemoryStore {
         [JSON.stringify(tags), row.bank_id, row.document_id, row.content_hash],
       );
     }
-    const models = await this.#rowsWithTag(
-      this.#t.mentalModels,
-      { tag: input.from, ...(input.bankId !== undefined ? { bankId: input.bankId } : {}) },
-      '"id", "scope_tags"',
-    );
-    for (const row of models) {
-      const tags = parseJson<string[]>(row.scope_tags, []).map((tag) =>
-        tag === input.from ? input.to : tag,
+    for (const table of [this.#t.mentalModels, this.#t.files]) {
+      const tagged = await this.#rowsWithTag(
+        table,
+        { tag: input.from, ...(input.bankId !== undefined ? { bankId: input.bankId } : {}) },
+        '"bank_id", "id", "scope_tags"',
       );
-      await this.#query(`UPDATE ${this.#t.mentalModels} SET "scope_tags" = ? WHERE "id" = ?`, [
-        JSON.stringify([...new Set(tags)]),
-        row.id,
-      ]);
+      for (const row of tagged) {
+        const tags = parseJson<string[]>(row.scope_tags, []).map((tag) =>
+          tag === input.from ? input.to : tag,
+        );
+        await this.#query(`UPDATE ${table} SET "scope_tags" = ? WHERE "bank_id" = ? AND "id" = ?`, [
+          JSON.stringify([...new Set(tags)]),
+          row.bank_id,
+          row.id,
+        ]);
+      }
     }
     return out;
   }
@@ -531,6 +536,7 @@ export class LucidMemoryStore implements MemoryStore {
       this.#t.entities,
       this.#t.unitEntities,
       this.#t.entityNames,
+      this.#t.files,
       this.#t.links,
       this.#t.mentalModels,
       this.#t.ingests,
@@ -1621,6 +1627,72 @@ export class LucidMemoryStore implements MemoryStore {
       embeddingModel: model.embeddingModel ?? null,
       updatedAt: now,
     };
+  }
+
+  async saveFile(file: MemoryFile): Promise<void> {
+    await this.deleteFile(file.bankId, file.id);
+    await this.#query(
+      `INSERT INTO ${this.#t.files}
+       ("bank_id", "id", "tenant_id", "scope_tags", "name", "content_type", "size", "ref", "created_at")
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        file.bankId,
+        file.id,
+        file.tenantId,
+        JSON.stringify(file.scopeTags),
+        file.name.slice(0, 255),
+        file.contentType,
+        file.size,
+        file.ref,
+        file.createdAt,
+      ],
+    );
+  }
+
+  async listFiles(filter: {
+    bankId?: string;
+    ids?: readonly string[];
+    tag?: string;
+  }): Promise<MemoryFile[]> {
+    if (filter.ids?.length === 0) return [];
+    const where: string[] = ['1 = 1'];
+    const bindings: unknown[] = [];
+    if (filter.bankId !== undefined) {
+      where.push('"bank_id" = ?');
+      bindings.push(filter.bankId);
+    }
+    if (filter.ids) {
+      where.push(`"id" IN (${placeholders(filter.ids.length)})`);
+      bindings.push(...filter.ids);
+    }
+    if (filter.tag !== undefined) {
+      where.push(`"scope_tags" LIKE ? ESCAPE '!'`);
+      bindings.push(`%${likeEscaped(JSON.stringify(filter.tag))}%`);
+    }
+    const rows = await this.#query(
+      `SELECT * FROM ${this.#t.files} WHERE ${where.join(' AND ')} ORDER BY "created_at", "id"`,
+      bindings,
+    );
+    return rows
+      .map((row) => ({
+        id: asString(row.id),
+        bankId: asString(row.bank_id),
+        tenantId: asNullableString(row.tenant_id),
+        scopeTags: parseJson<string[]>(row.scope_tags, []),
+        name: asString(row.name),
+        contentType: asString(row.content_type),
+        size: asNumber(row.size),
+        ref: asString(row.ref),
+        createdAt: asString(row.created_at),
+      }))
+      .filter((file) => filter.tag === undefined || file.scopeTags.includes(filter.tag));
+  }
+
+  async deleteFile(bankId: string, id: string): Promise<void> {
+    await this.#query(`DELETE FROM ${this.#t.files} WHERE "bank_id" = ? AND "id" = ?`, [
+      bankId,
+      id,
+    ]);
   }
 
   async visibleMentalModels(input: {

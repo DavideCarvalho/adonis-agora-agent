@@ -1,5 +1,5 @@
 {
   "title": "Structured memory",
   "icon": "Brain",
-  "pages": ["structured-memory", "recall", "isolation", "production", "forgetting", "reference"]
+  "pages": ["structured-memory", "recall", "isolation", "integrations", "production", "forgetting", "reference"]
 }

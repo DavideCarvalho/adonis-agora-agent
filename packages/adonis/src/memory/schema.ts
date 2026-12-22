@@ -25,6 +25,7 @@ export const MEMORY_TABLES = {
   ingests: 'agent_memory_ingest',
   suppressions: 'agent_memory_suppression',
   entityNames: 'agent_memory_entity_name',
+  files: 'agent_memory_file',
 } as const;
 
 export type MemoryTableKey = keyof typeof MEMORY_TABLES;
@@ -42,7 +43,7 @@ export function memoryTablesSql(schema?: string): Record<MemoryTableKey, string>
   ) as Record<MemoryTableKey, string>;
 }
 
-/** Portable DDL for all 9 `agent_memory_*` tables (Postgres, SQLite, and MySQL). */
+/** Portable DDL for all 10 `agent_memory_*` tables (Postgres, SQLite, and MySQL). */
 export function memoryTableStatements(schema?: string): {
   tables: Array<{ key: MemoryTableKey; table: string; sql: string }>;
   indexes: Array<{ name: string; sql: string }>;
@@ -122,6 +123,22 @@ export function memoryTableStatements(schema?: string): {
         "entity_id" VARCHAR(255) NOT NULL,
         "role" VARCHAR(64) NOT NULL DEFAULT 'mentioned',
         PRIMARY KEY ("unit_id", "entity_id")
+      )`,
+    },
+    {
+      key: 'files',
+      table: MEMORY_TABLES.files,
+      sql: `CREATE TABLE IF NOT EXISTS ${q.files} (
+        "bank_id" VARCHAR(255) NOT NULL,
+        "id" VARCHAR(255) NOT NULL,
+        "tenant_id" VARCHAR(255) NULL,
+        "scope_tags" TEXT NOT NULL DEFAULT ('[]'),
+        "name" VARCHAR(255) NOT NULL,
+        "content_type" VARCHAR(255) NOT NULL,
+        "size" BIGINT NOT NULL,
+        "ref" TEXT NOT NULL,
+        "created_at" VARCHAR(64) NOT NULL,
+        PRIMARY KEY ("bank_id", "id")
       )`,
     },
     {

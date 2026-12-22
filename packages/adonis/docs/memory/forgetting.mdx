@@ -15,6 +15,7 @@ Superseding keeps history. Forgetting deletes rows, with their vectors and links
 | what a source produced | `forget({ bankId, sourceId })` | same |
 | everything with a tag, in all banks | `forgetByTag({ tag })` | same |
 | a bank and everything in it | `purgeBank(bankId)` | whether it existed |
+| everything about a person | [`erasePerson(id)`](/docs/agent/memory/integrations#when-a-persons-account-is-deleted) | how many banks and units |
 
 `forget` with several selectors deletes what matches **any** of them. An automatically retained conversation has the document id `thread:<threadId>`, which covers all of its [parts](/docs/agent/memory/production#when-a-conversation-is-retained).
 

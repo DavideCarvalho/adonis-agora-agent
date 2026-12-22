@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { entityAsMentioned, normalizeEntityName } from './entity-names.js';
+import type { MemoryFile } from './files.js';
 import { matchesScopeFilter } from './retrieval.js';
 import { documentPartPrefix, sameScopeTags } from './scope-tags.js';
 import type {
@@ -70,6 +71,7 @@ export class InMemoryMemoryStore implements MemoryStore {
   readonly #unitEntities = new Map<string, Set<string>>(); // unitId -> Set<entityId>
   readonly #entityUnits = new Map<string, Set<string>>(); // entityId -> Set<unitId>
   readonly #names = new Map<string, MemoryEntityMention[]>(); // unitId -> names it uses
+  readonly #files = new Map<string, MemoryFile>(); // `${bankId}::${id}`
   readonly #links = new Map<string, MemoryLink>();
   readonly #mentalModels = new Map<string, MemoryMentalModel>(); // modelId()
   readonly #ingests = new Set<string>(); // `${bankId}::${idempotencyKey}`
@@ -190,6 +192,9 @@ export class InMemoryMemoryStore implements MemoryStore {
       if (model.bankId === bankId) this.#mentalModels.delete(key);
     }
     const prefix = `${bankId}::`;
+    for (const key of [...this.#files.keys()]) {
+      if (key.startsWith(prefix)) this.#files.delete(key);
+    }
     for (const key of [...this.#ingests]) {
       if (key.startsWith(prefix)) this.#ingests.delete(key);
     }
@@ -226,6 +231,10 @@ export class InMemoryMemoryStore implements MemoryStore {
       if (input.bankId !== undefined && row.bankId !== input.bankId) continue;
       row.scopeTags = [...new Set(row.scopeTags.map((t) => (t === input.from ? input.to : t)))];
     }
+    for (const file of this.#files.values()) {
+      if (input.bankId !== undefined && file.bankId !== input.bankId) continue;
+      file.scopeTags = [...new Set(file.scopeTags.map((t) => (t === input.from ? input.to : t)))];
+    }
     for (const [id, model] of [...this.#mentalModels.entries()]) {
       if (input.bankId !== undefined && model.bankId !== input.bankId) continue;
       if (!model.scopeTags?.includes(input.from)) continue;
@@ -245,6 +254,11 @@ export class InMemoryMemoryStore implements MemoryStore {
     for (const unit of this.#units.values()) if (unit.bankId === from) unit.bankId = to;
     for (const entity of this.#entities.values()) if (entity.bankId === from) entity.bankId = to;
     for (const link of this.#links.values()) if (link.bankId === from) link.bankId = to;
+    for (const [key, file] of [...this.#files]) {
+      if (file.bankId !== from) continue;
+      this.#files.delete(key);
+      this.#files.set(`${to}::${file.id}`, { ...file, bankId: to });
+    }
     for (const [key, model] of [...this.#mentalModels.entries()]) {
       if (model.bankId !== from) continue;
       this.#mentalModels.delete(key);
@@ -747,6 +761,29 @@ export class InMemoryMemoryStore implements MemoryStore {
     };
     this.#mentalModels.set(composite, saved);
     return { ...saved };
+  }
+
+  async saveFile(file: MemoryFile): Promise<void> {
+    this.#files.set(`${file.bankId}::${file.id}`, { ...file, scopeTags: [...file.scopeTags] });
+  }
+
+  async listFiles(filter: {
+    bankId?: string;
+    ids?: readonly string[];
+    tag?: string;
+  }): Promise<MemoryFile[]> {
+    return [...this.#files.values()]
+      .filter(
+        (file) =>
+          (filter.bankId === undefined || file.bankId === filter.bankId) &&
+          (filter.ids === undefined || filter.ids.includes(file.id)) &&
+          (filter.tag === undefined || file.scopeTags.includes(filter.tag)),
+      )
+      .map((file) => ({ ...file, scopeTags: [...file.scopeTags] }));
+  }
+
+  async deleteFile(bankId: string, id: string): Promise<void> {
+    this.#files.delete(`${bankId}::${id}`);
   }
 
   async setMentalModelEmbeddings(

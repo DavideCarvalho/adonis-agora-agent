@@ -39,6 +39,15 @@ export {
   splitForExtraction,
 } from './extraction.js';
 export {
+  type MemoryDiskLike,
+  type MemoryFile,
+  type MemoryFileContents,
+  type MemoryFileStore,
+  type MemoryFilesContext,
+  type MemoryFilesSetting,
+  memoryFiles,
+} from './files.js';
+export {
   createGovernanceMemoryHandlers,
   type GovernanceMemoryHttpResponse,
 } from './governance-routes.js';
@@ -61,6 +70,12 @@ export {
   type MemoryToolEntry,
   type MemoryToolScope,
 } from './memory-service.js';
+export {
+  type EmitterLike,
+  erasePeopleOn,
+  type MemoryEraseOn,
+  type MemoryPersonConfig,
+} from './person-erasure.js';
 export { isPostgresDb, pgScopeClause } from './pg-sql.js';
 export { PgvectorMemoryIndex, type PgvectorMemoryIndexOptions } from './pgvector-index.js';
 export {
@@ -84,6 +99,12 @@ export {
   memoryTables,
   memoryTablesSql,
 } from './schema.js';
+export {
+  type MemoryPermissionCheck,
+  type MemoryScopeContext,
+  type MemoryScopeOptions,
+  memoryScope,
+} from './scope.js';
 export * from './types.js';
 export type {
   MemoryVectorHit,
@@ -159,6 +180,12 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
     );
   }
 
+  if (typeof options.files === 'function') {
+    throw new Error(
+      'createMemoryService cannot build `files` synchronously — pass a MemoryFileStore, e.g. await memoryFiles.drive({ disk })({}).',
+    );
+  }
+
   const service = new MemoryService({
     store,
     embedder:
@@ -182,6 +209,9 @@ export function createMemoryService(options: MemoryEngineOptions = {}): MemorySe
           : options.reranker,
     maxExtractFacts: options.maxExtractFacts,
     retainChunkSize: options.retainChunkSize,
+    files: options.files,
+    fileText: options.fileText,
+    person: options.person,
     defaultMaxTokens: options.defaultMaxTokens,
     autoRetain: options.autoRetain,
     debounceMs: options.debounceMs,

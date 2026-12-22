@@ -1,0 +1,170 @@
+---
+title: Access, accounts & files
+description: Connect structured memory to your app — who may read which memories, erasing a person when their account is deleted, and remembering files on Drive or the media library. With authz, authkit and media, or with your own.
+icon: Plug
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+Structured memory works on its own. Each connection here has a ready-made option for an Agora library and the same thing for code of your own:
+
+| | With Agora | With your own |
+| --- | --- | --- |
+| Who may read a tag | `authzMemoryPermissions()` | any function |
+| Erase when an account is deleted | `eraseOn: 'authkit'` | an event your app emits, or `memory.erasePerson(id)` |
+| Keep the files behind memories | `memoryFiles.media()` | `memoryFiles.drive()`, or a `MemoryFileStore` |
+
+## Who may read what
+
+`memoryScope` builds the [`resolveBank`](/docs/agent/memory/isolation#in-an-agent) of a bank people share. A turn reads the tags it writes, plus each tag in `read` whose permission the person has:
+
+```ts title="config/agent.ts"
+import type { AgentStructuredMemoryConfig } from '@adonis-agora/agent'
+import { authzMemoryPermissions } from '@adonis-agora/agent/authz'
+import { memoryScope } from '@adonis-agora/agent/memory'
+import { AuthzService } from '@adonis-agora/authz'
+import app from '@adonisjs/core/services/app'
+
+export const teamMemory: AgentStructuredMemoryConfig = {
+  resolveBank: memoryScope({
+    bank: ({ actor }) => (actor.tenantRef ? `team:${actor.tenantRef}` : null),
+    write: ({ actor }) => [`user:${actor.id}`],
+    read: {
+      'channel:managers': 'managers.read',
+      'channel:finance': 'finance.read',
+    },
+    can: authzMemoryPermissions({ authz: () => app.container.make(AuthzService) }),
+  }),
+}
+```
+
+With your own authorization, `can` is a function that answers yes or no:
+
+```ts title="config/agent.ts"
+import type { AgentStructuredMemoryConfig } from '@adonis-agora/agent'
+import { memoryScope } from '@adonis-agora/agent/memory'
+
+declare const permissions: { check(userId: string, permission: string): Promise<boolean> }
+
+export const teamMemory: AgentStructuredMemoryConfig = {
+  resolveBank: memoryScope({
+    bank: ({ actor }) => `team:${actor.tenantRef}`,
+    read: { 'channel:managers': 'managers.read' },
+    can: (actor, permission) => permissions.check(actor.id, permission),
+  }),
+}
+```
+
+- Permissions are checked again on every turn and memory tool call. A check that fails hides the tag.
+- `write` and `read` can be functions of the turn, for channels that exist only in your database.
+- The `actor` comes from your [`actorResolver`](/docs/agent/governance/authorization), so any authentication works.
+
+## When a person's account is deleted
+
+Say where a person's memories are, and `memory.erasePerson(id)` erases them all: their own banks are purged, and their tags are forgotten in the others.
+
+```ts title="config/agent.ts"
+import { structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  embeddings: 'openai',
+  person: {
+    banks: (id) => [`user:${id}`],
+    tags: (id) => [`user:${id}`],
+  },
+  eraseOn: 'authkit',
+})
+```
+
+`eraseOn: 'authkit'` erases when [authkit](/docs/authkit) deletes an account, by the person or by an admin. It listens in the app that serves authkit, or in one that receives its webhooks, and needs `@adonis-agora/diagnostics`. The id is authkit's `accountId`. If your actors have another id, map it in `banks` and `tags`, which can be async.
+
+With your own authentication, name an event your app emits:
+
+```ts title="config/agent.ts"
+import { structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  embeddings: 'openai',
+  person: { banks: (id) => [`user:${id}`] },
+  eraseOn: { event: 'user:deleted', personId: (user) => user.id },
+})
+```
+
+<Callout type="warn" title="An event is not a guarantee">
+An erasure is tried 3 times, and then the id is logged as an error. If the process dies in the middle, nothing resumes it. When you must be able to prove the erasure, call `memory.erasePerson(id)` from the job that deletes the account. Repeating it is safe.
+</Callout>
+
+It covers what is under those banks and tags. For the rest of an erasure request, see [Forgetting & privacy](/docs/agent/memory/forgetting#erasing-a-person).
+
+## Remembering files
+
+`retainFile` reads a file's text and retains it. With `files`, the file is kept too, and every fact points back to it:
+
+```ts title="config/agent.ts"
+import { memoryFiles, structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  embeddings: 'openai',
+  files: memoryFiles.drive({ disk: 's3' }),
+})
+```
+
+```ts title="app/services/minutes_service.ts"
+import { readFile } from 'node:fs/promises'
+import { MemoryService } from '@adonis-agora/agent/memory'
+import { inject } from '@adonisjs/core'
+
+@inject()
+export default class MinutesService {
+  constructor(protected memory: MemoryService) {}
+
+  async remember(projectId: string, path: string) {
+    return this.memory.retainFile({
+      bankId: `project:${projectId}`,
+      name: 'minutes.md',
+      contentType: 'text/markdown',
+      bytes: await readFile(path),
+      scopeTags: ['channel:managers'],
+    })
+  }
+
+  /** The files behind the answer, with links to open them. */
+  async sources(projectId: string, query: string) {
+    const bankId = `project:${projectId}`
+    const scopeFilter = { allowedTags: ['channel:managers'] }
+    const { hits } = await this.memory.recall({ bankId, query, scopeFilter })
+    const ids = new Set(hits.flatMap((hit) => hit.sourceId ?? []))
+    const files = await Promise.all(
+      [...ids].map((sourceId) => this.memory.openFile({ bankId, sourceId, scopeFilter }))
+    )
+    return files.filter((file) => file !== null)
+  }
+}
+```
+
+| `files` | Keeps them |
+| --- | --- |
+| `memoryFiles.drive({ disk?, prefix?, urlExpiresIn? })` | on an [AdonisJS Drive](https://docs.adonisjs.com/guides/digging-deeper/drive) disk |
+| `memoryFiles.media({ disk?, collection?, ownerType?, urlExpiresIn? })` | in [`@adonis-agora/media`](/docs/media), as rows owned by the bank |
+| your own `MemoryFileStore` | wherever `put`, `read`, `url` and `delete` say |
+| not set | nowhere: only the text is used |
+
+- `openFile` applies the file's tags the way `recall` does, and answers `null` for a file the reader may not see. The link is signed and lasts 15 minutes. `readFile` takes the same input and answers the bytes, for a disk that cannot sign links (a local one that serves no files) or to serve the file yourself.
+- Pass `id` to replace a file: the new version takes over the old one's facts.
+- The file is deleted when its last fact is forgotten, and by `forgetByTag`, `purgeBank` and `erasePerson`. Forgetting one fact of several keeps the file, which still says it.
+- Text, HTML and JSON are read out of the box. Register a reader for the rest:
+
+```ts title="config/agent.ts"
+import { memoryFiles, structuredMemory } from '@adonis-agora/agent/memory'
+import { defaultTextExtractor } from '@adonis-agora/agent/rag-media'
+
+declare function readPdf(bytes: Buffer): Promise<string>
+
+export const memoryEngine = structuredMemory({
+  embeddings: 'openai',
+  files: memoryFiles.media(),
+  fileText: defaultTextExtractor().register('application/pdf', readPdf),
+})
+```
+
+A file nothing can read, or without text, throws `MemoryFileError` and is not kept. Files people attach in the chat are not remembered on their own: call `retainFile` for the ones worth it.
