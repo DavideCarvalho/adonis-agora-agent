@@ -162,7 +162,7 @@ export async function reembedAll(memory: MemoryService) {
 }
 ```
 
-Deploy the new setting, then run it once. It takes one bank with `bankId`, works in batches, and continues where it stopped if you run it again. Changing `dimensions` counts as another model. It covers units and mental models.
+Deploy the new setting, then run it once, or run `node ace agent:memory:reembed`. It takes one bank with `bankId`, works in batches, and continues where it stopped if you run it again. Changing `dimensions` counts as another model. It covers units and mental models.
 
 ## Background jobs
 
@@ -288,4 +288,15 @@ Two things make a large bank slower:
 
 ## Watching it
 
-The [console](/docs/agent/governance/dashboard) has a Memory page: banks, units, entities, mental models, a recall sandbox with the score of each search, and buttons to forget a unit, consolidate and re-embed. The same data is at [`/agent/governance/memory/*`](/docs/agent/memory/reference#http-routes).
+- The [console](/docs/agent/governance/dashboard) has a Memory page: banks, units, entities, mental models, a recall sandbox with the score of each search, and buttons to forget a unit, consolidate and re-embed. The same data is at [`/agent/governance/memory/*`](/docs/agent/memory/reference#http-routes).
+- [Telescope](/docs/agent/governance/telescope)'s Agent tab shows the facts learned, how many recalls came back empty, failures and activity over time. They come from [diagnostics](/docs/agent/diagnostics) events: `memory.retained`, `memory.recalled`, `memory.consolidated`, `memory.forgotten` and `memory.failed`. They carry ids, counts and durations, never the text of a memory or a query.
+- `node ace agora:doctor --deep` warns about memories or jobs that a restart would lose, facts without a vector of the current model, and banks too large to have no vector index.
+
+From the shell:
+
+```sh
+node ace agent:memory:banks
+node ace agent:memory:reembed --bank team:acme
+node ace agent:memory:consolidate team:acme
+node ace agent:memory:erase-person 42
+```

@@ -12,6 +12,7 @@ Structured memory works on its own. Each connection here has a ready-made option
 | --- | --- | --- |
 | Who may read a tag | `authzMemoryPermissions()` | any function |
 | Erase when an account is deleted | `eraseOn: 'authkit'` | an event your app emits, or `memory.erasePerson(id)` |
+| Let people see what is remembered about them | a page in authkit's account console | `memory.memoriesOf(id)` |
 | Keep the files behind memories | `memoryFiles.media()` | `memoryFiles.drive()`, or a `MemoryFileStore` |
 
 ## Who may read what
@@ -58,6 +59,38 @@ export const teamMemory: AgentStructuredMemoryConfig = {
 - Permissions are checked again on every turn and memory tool call. A check that fails hides the tag.
 - `write` and `read` can be functions of the turn, for channels that exist only in your database.
 - The `actor` comes from your [`actorResolver`](/docs/agent/governance/authorization), so any authentication works.
+
+## Let people see and delete their memories
+
+Set [`person`](#when-a-persons-account-is-deleted), and authkit's account console gets a **Memory** page: each fact about the person, when it is from and what it came from, with a button to forget one or everything (which asks for a fresh sign-in). Turn it off with `accountConsole: { pages: { memory: false } }`.
+
+With an authkit version that supports it, "Download my data" also has the person's conversations with the agent, their memories (including the ones since replaced) and the names of their files.
+
+For a page of your own, read the same data:
+
+```ts title="app/controllers/memories_controller.ts"
+import { MemoryService } from '@adonis-agora/agent/memory'
+import { inject } from '@adonisjs/core'
+import type { HttpContext } from '@adonisjs/core/http'
+
+@inject()
+export default class MemoriesController {
+  constructor(protected memory: MemoryService) {}
+
+  async index({ auth }: HttpContext) {
+    const { units } = await this.memory.memoriesOf(auth.getUserOrFail().id)
+    return units.map(({ id, content, occurredAt }) => ({ id, content, occurredAt }))
+  }
+
+  async destroy({ auth, params, response }: HttpContext) {
+    const { units } = await this.memory.memoriesOf(auth.getUserOrFail().id)
+    const unit = units.find(({ id }) => id === params.id) // only one of their own
+    if (!unit) return response.notFound()
+    await this.memory.forget({ bankId: unit.bankId, unitId: unit.id })
+    return response.noContent()
+  }
+}
+```
 
 ## When a person's account is deleted
 

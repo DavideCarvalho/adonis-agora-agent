@@ -72,6 +72,7 @@ function fakeDeps(overrides: Partial<AgentAccountDeps> = {}) {
         calls.push(['listThreads', actorRef, options]);
         return actorRef === 'alice' ? [thread('t1', 'Refunds'), thread('t3')] : [];
       },
+      getThread: async () => null,
       threadOwner: async (id) => owners[id] ?? null,
       threadTenantRef: async (id) => (id in tenants ? { tenantRef: tenants[id] ?? null } : null),
       runTenantRef: async (id) => (id in tenants ? { tenantRef: tenants[id] ?? null } : null),

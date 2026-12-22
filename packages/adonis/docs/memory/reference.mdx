@@ -114,6 +114,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | --- | --- |
 | `forget({ bankId, unitId?, documentId?, sourceId?, tenantId?, suppress? })` | Matches any selector. `suppress` defaults to `true`. |
 | `forgetByTag({ tag, bankId? })` | Also deletes mental models and suppressions with the tag. |
+| `memoriesOf(id, { history? })` | Needs `person`. Answers `{ units, mentalModels, files }` about them; `history` adds replaced facts. |
 | `erasePerson(id)` | Needs `person`. Purges their banks, forgets their tags. |
 | `retag({ from, to, bankId?, actorRef? })` | |
 

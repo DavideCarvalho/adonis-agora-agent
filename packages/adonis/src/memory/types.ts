@@ -298,6 +298,12 @@ export class MemoryFileError extends Error {
   }
 }
 
+export interface PersonMemories {
+  units: MemoryUnit[];
+  mentalModels: MemoryMentalModel[];
+  files: import('./files.js').MemoryFile[];
+}
+
 export interface ErasePersonResult {
   banks: number;
   units: number;

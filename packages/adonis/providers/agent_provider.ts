@@ -864,6 +864,7 @@ export default class AgentProvider {
               schemaStore: () => (this.#store instanceof LucidAgentStore ? this.#store : undefined),
             }
           : {}),
+        ...(this.#memoryService ? { memory: () => this.#memoryService ?? undefined } : {}),
         consolelessLibs: async () => {
           if (!this.app.container.hasBinding('agora.devTools' as never)) return [];
           const hub = (await this.app.container.make('agora.devTools' as never)) as {
@@ -935,6 +936,7 @@ export default class AgentProvider {
         governance,
         tenancy: this.#tenancy,
         options: config.accountConsole ?? {},
+        memory: service.memory,
         // Loaded on use: the Poppy client stays out of apps that never open the page.
         connections: async () => {
           const { PoppyConnections } = await import('../src/poppy-connections/service.js');

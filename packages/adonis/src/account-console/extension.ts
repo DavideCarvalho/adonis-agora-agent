@@ -1,8 +1,9 @@
 import { inScope, type ResolvedAgentTenancy, type TenantScope } from '../agora/tenancy.js';
+import type { MemoryService } from '../memory/memory-service.js';
 import { REQUESTER_APPROVER } from '../spi/approval-policy.js';
 import type { AgentGovernanceQueries, PendingApprovalRow } from '../spi/governance-queries.js';
 import type { QuotaReport, QuotaWindow } from '../spi/quota-provider.js';
-import type { Actor, ThreadSummary } from '../types.js';
+import type { Actor, ThreadDetail, ThreadSummary } from '../types.js';
 import type {
   AccountAction,
   AccountActionResult,
@@ -36,6 +37,8 @@ export interface AgentAccountConsoleOptions {
     conversations?: boolean;
     connections?: boolean;
     approvals?: boolean;
+    /** What the assistant remembers. On when `memoryEngine.person` is set. */
+    memory?: boolean;
   };
 }
 
@@ -47,6 +50,7 @@ export interface AgentAccountDeps {
       actorRef: string,
       options?: { limit?: number; tenantScope?: TenantScope | null },
     ): Promise<ThreadSummary[]>;
+    getThread(threadId: string): Promise<ThreadDetail | null>;
     threadOwner(threadId: string): Promise<string | null>;
     threadTenantRef(threadId: string): Promise<{ tenantRef: string | null } | null>;
     runTenantRef(runId: string): Promise<{ tenantRef: string | null } | null>;
@@ -76,9 +80,17 @@ export interface AgentAccountDeps {
   governance?: AgentGovernanceQueries | undefined;
   /** The Poppy connections service, when `poppy_connections_provider` is registered. */
   connections?: () => Promise<AgentAccountConnections | undefined>;
+  /** Structured memory, when `memoryEngine` is set. */
+  memory?: AgentAccountMemory | undefined;
   tenancy: ResolvedAgentTenancy;
   options?: AgentAccountConsoleOptions;
 }
+
+/** The slice of `MemoryService` the memory page uses. */
+export type AgentAccountMemory = Pick<
+  MemoryService,
+  'knowsPeople' | 'memoriesOf' | 'forget' | 'erasePerson' | 'openFile'
+>;
 
 /** The slice of `PoppyConnections` the connections page uses. */
 export interface AgentAccountConnections {
@@ -292,6 +304,68 @@ export function agentAccountExtension(deps: AgentAccountDeps): AccountExtension 
     });
   }
 
+  if (enabled('memory') && deps.memory?.knowsPeople) {
+    const memory = deps.memory;
+    pages.push({
+      id: 'agent.memory',
+      segment: 'memory',
+      title: { key: 'agent.memory.title' },
+      nav: { label: { key: 'agent.memory.nav' }, group: 'ai', order: 104 },
+      async load(ctx) {
+        const { units } = await memory.memoriesOf((await actorOf(ctx)).id);
+        const offset = cursorOffset(ctx.query.cursor);
+        const items: ListItem[] = units.slice(offset, offset + PAGE_SIZE).map((unit) => ({
+          title: truncate(unit.content, MAX_PREVIEW),
+          ...(unit.context ? { subtitle: truncate(unit.context, 140) } : {}),
+          meta: [{ type: 'date', at: unit.occurredAt, style: 'date' }],
+          badge: { type: 'badge', text: { key: `agent.memory.source.${unit.sourceType}` } },
+          actions: [{ action: 'forget', target: unit.id }],
+        }));
+        return {
+          blocks: [
+            { kind: 'notice', tone: 'info', text: { key: 'agent.memory.about' } },
+            {
+              kind: 'list',
+              empty: { key: 'agent.memory.empty' },
+              items,
+              nextCursor: units.length > offset + PAGE_SIZE ? String(offset + PAGE_SIZE) : null,
+            },
+            ...(units.length > 0
+              ? [{ kind: 'actions' as const, items: [{ action: 'forgetAll' }] }]
+              : []),
+          ],
+        };
+      },
+      actions: {
+        forget: {
+          label: { key: 'agent.memory.forget' },
+          tone: 'danger',
+          confirm: { key: 'agent.memory.forgetConfirm' },
+          async handle(ctx, input) {
+            const person = (await actorOf(ctx)).id;
+            // Only among their own: the id comes from the browser.
+            const unit = (await memory.memoriesOf(person)).units.find(
+              (entry) => entry.id === input.target,
+            );
+            if (!unit) return notFound('agent.notFound');
+            await memory.forget({ bankId: unit.bankId, unitId: unit.id });
+            return { ok: true, flash: { key: 'agent.memory.forgotten' } };
+          },
+        },
+        forgetAll: {
+          label: { key: 'agent.memory.forgetAll' },
+          tone: 'danger',
+          sudo: true,
+          confirm: { key: 'agent.memory.forgetAllConfirm' },
+          async handle(ctx) {
+            await memory.erasePerson((await actorOf(ctx)).id);
+            return { ok: true, flash: { key: 'agent.memory.forgottenAll' } };
+          },
+        },
+      },
+    });
+  }
+
   if (enabled('approvals') && deps.governance !== undefined) {
     const governance = deps.governance;
     const decide = (kind: 'approve' | 'reject'): AccountAction => ({
@@ -398,7 +472,79 @@ export function agentAccountExtension(deps: AgentAccountDeps): AccountExtension 
     });
   }
 
-  return { id: 'agent', contract: 1, messages: ACCOUNT_MESSAGES, pages };
+  return {
+    id: 'agent',
+    contract: 1,
+    messages: ACCOUNT_MESSAGES,
+    pages,
+    exportData: async (ctx) => exportOf(deps, await actorOf(ctx)),
+  };
+}
+
+/** Most conversations in one data export; `truncated` says when there were more. */
+const MAX_EXPORTED_THREADS = 5000;
+
+/** Everything the agent keeps about a person, for authkit's data export. `null` = nothing. */
+async function exportOf(deps: AgentAccountDeps, actor: Actor): Promise<unknown> {
+  // Every organization's: the export is the person's, not the active organization's.
+  const listed = await deps.service.listThreads(actor.id, {
+    limit: MAX_EXPORTED_THREADS + 1,
+    tenantScope: null,
+  });
+  const conversations = [];
+  for (const summary of listed.slice(0, MAX_EXPORTED_THREADS)) {
+    const thread = await deps.service.getThread(summary.id);
+    conversations.push({
+      id: summary.id,
+      title: summary.title,
+      createdAt: summary.createdAt,
+      messages: (thread?.messages ?? [])
+        .filter((message) => message.role === 'user' || message.role === 'assistant')
+        .map((message) => ({
+          role: message.role,
+          content: message.content,
+          createdAt: message.createdAt,
+          ...(message.attachments?.length
+            ? { attachments: message.attachments.map((file) => file.name) }
+            : {}),
+        })),
+    });
+  }
+  // With the facts since replaced: they are still kept.
+  const memory = deps.memory?.knowsPeople
+    ? await deps.memory.memoriesOf(actor.id, { history: true })
+    : null;
+  if (conversations.length === 0 && !memory?.units.length && !memory?.files.length) return null;
+  return {
+    conversations,
+    ...(listed.length > MAX_EXPORTED_THREADS ? { truncated: true } : {}),
+    ...(memory
+      ? {
+          memory: {
+            facts: memory.units.map((unit) => ({
+              content: unit.content,
+              context: unit.context,
+              kind: unit.kind,
+              occurredAt: unit.occurredAt,
+              learnedAt: unit.observedAt,
+              replacedAt: unit.validUntil,
+              source: unit.sourceType,
+            })),
+            summaries: memory.mentalModels.map(({ title, content, updatedAt }) => ({
+              title,
+              content,
+              updatedAt,
+            })),
+            files: memory.files.map(({ name, contentType, size, createdAt }) => ({
+              name,
+              contentType,
+              size,
+              createdAt,
+            })),
+          },
+        }
+      : {}),
+  };
 }
 
 /**

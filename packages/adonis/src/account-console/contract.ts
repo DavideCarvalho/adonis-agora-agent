@@ -17,6 +17,8 @@ export interface AccountExtension {
   readonly contract: 1;
   messages?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   pages: readonly AccountPage[];
+  /** What this package keeps about the account, for its data export. An older authkit ignores it. */
+  exportData?(ctx: AccountExtensionContext): Promise<unknown>;
 }
 
 export interface AccountPage {

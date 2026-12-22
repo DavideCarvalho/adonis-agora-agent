@@ -42,6 +42,39 @@ export interface AgentToolCallEvent {
    */
   replayed?: boolean;
 }
+/** Structured memory events: which bank, how much and how long. Never what a memory says. */
+export interface AgentMemoryRetained {
+  bankId: string;
+  units: number;
+  entities: number;
+  durationMs: number;
+}
+export interface AgentMemoryRecalled {
+  bankId: string;
+  hits: number;
+  candidates: number;
+  budget: string;
+  queryLength: number;
+  durationMs: number;
+}
+export interface AgentMemoryConsolidated {
+  bankId: string;
+  superseded: number;
+  mentalModels: number;
+  durationMs: number;
+}
+export interface AgentMemoryForgotten {
+  /** Absent for an erasure across banks. */
+  bankId?: string;
+  units: number;
+}
+export interface AgentMemoryFailed {
+  bankId: string;
+  operation: 'retain' | 'recall' | 'consolidate';
+  durationMs: number;
+  /** The error's class name. */
+  error: string;
+}
 export interface AgentQuotaExceeded {
   actorId: string;
   usedTokens: number;
@@ -204,6 +237,11 @@ export interface AgentDiagnosticPayloads {
   'tool.retry': AgentToolRetry;
   'usage.recorded': AgentUsageRecorded;
   'devtools.call': AgentDevToolCall;
+  'memory.retained': AgentMemoryRetained;
+  'memory.recalled': AgentMemoryRecalled;
+  'memory.consolidated': AgentMemoryConsolidated;
+  'memory.forgotten': AgentMemoryForgotten;
+  'memory.failed': AgentMemoryFailed;
 }
 
 export type AgentDiagnosticEvent = keyof AgentDiagnosticPayloads;

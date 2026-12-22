@@ -5,6 +5,9 @@ import { devToolsAuthIssuers, devToolsAuthProblems } from '../dev-tools/auth.js'
 import { csrfBlocksPath } from '../dev-tools/csrf.js';
 import { DEV_TOOLS_BINDING, resolveDevTools } from '../dev-tools/resolve.js';
 import { normalizeMcpPath } from '../mcp/discovery.js';
+import { InProcessMemoryDispatcher } from '../memory/dispatchers.js';
+import { InMemoryMemoryStore } from '../memory/in-memory-store.js';
+import type { MemoryService } from '../memory/memory-service.js';
 import { schemaExists } from '../stores/db-schema.js';
 import type { LucidDatabaseLike } from '../stores/lucid.js';
 import { AGENT_TABLES, agentTables, rowsOf } from '../stores/lucid-schema.js';
@@ -409,6 +412,62 @@ export async function checkDbSchema(
   };
 }
 
+/**
+ * `agent.memory`: memories outlive the process, the jobs that write them do too, and the vectors are
+ * of the model in use. One result per problem.
+ */
+export async function checkMemory(
+  memory: MemoryService | undefined,
+  inProduction: boolean,
+): Promise<AgoraDoctorResult[]> {
+  if (!memory) return [{ status: 'skip', message: 'No memoryEngine configured.' }];
+  const docs = `${DOCS}/memory/production`;
+  const problems: AgoraDoctorResult[] = [];
+  const { store } = memory;
+  if (store instanceof InMemoryMemoryStore) {
+    problems.push({
+      status: inProduction ? 'error' : 'warn',
+      message: 'Memories are kept in this process only: a restart loses them.',
+      fix: "Use a Lucid agent store, or set memoryEngine.store: 'lucid'.",
+      docs: `${docs}#where-it-is-stored`,
+    });
+  }
+  if (inProduction && memory.dispatcher instanceof InProcessMemoryDispatcher) {
+    problems.push({
+      status: 'warn',
+      message: 'Memory jobs run in this process: a crash loses the ones waiting.',
+      fix: "Install @adonisjs/queue or @adonis-agora/durable and set memoryEngine.dispatcher to 'queue' or 'durable'.",
+      docs: `${docs}#background-jobs`,
+    });
+  }
+  const banks = await store.listBanks();
+  const model = memory.embeddingModel;
+  if (model !== undefined) {
+    const [stale] = await store.listUnitsForReembed({ model, limit: 1 });
+    if (stale) {
+      problems.push({
+        status: 'warn',
+        message: `Some facts have no vector of the current embedding model (${model}): they are not found by meaning.`,
+        fix: 'Run `node ace agent:memory:reembed`.',
+        docs: `${docs}#changing-the-embedding-model`,
+      });
+    }
+  }
+  const large = memory.vectorIndex
+    ? undefined
+    : banks.find((row) => row.unitCounts.total - row.unitCounts.superseded > 500);
+  if (large) {
+    problems.push({
+      status: 'warn',
+      message: `Bank "${large.bank.id}" has more than 500 facts and there is no vector index: the older ones are out of reach.`,
+      fix: "Use PostgreSQL with pgvector (memoryEngine.vectorIndex: 'pgvector'), or a MemoryVectorIndex.",
+      docs: `${DOCS}/memory/recall#without-a-vector-index`,
+    });
+  }
+  if (problems.length > 0) return problems;
+  return [{ status: 'ok', message: `Structured memory is set up (${banks.length} banks).` }];
+}
+
 /** The checks `@adonis-agora/agent`'s provider registers. */
 export function agentDoctorChecks(
   deps: {
@@ -421,6 +480,8 @@ export function agentDoctorChecks(
      * `agent.db-schema` check is not registered at all (no schema, nothing new to report).
      */
     schemaStore?: () => SchemaStoreLike | undefined;
+    /** The memory service, when `memoryEngine` is set. Absent → no `agent.memory` check. */
+    memory?: () => MemoryService | undefined;
   } = {},
 ): AgoraDoctorCheck[] {
   const schemaCheck: AgoraDoctorCheck[] =
@@ -521,5 +582,16 @@ export function agentDoctorChecks(
       run: async (app) => checkConsoleCommands(await consoleCommandsInput(app, true)),
     },
     ...schemaCheck,
+    ...(deps.memory === undefined
+      ? []
+      : [
+          {
+            id: 'agent.memory',
+            lib: 'agent',
+            title: 'Structured memory',
+            cost: 'deep' as const,
+            run: (app: ApplicationService) => checkMemory(deps.memory?.(), app.inProduction),
+          },
+        ]),
   ];
 }
