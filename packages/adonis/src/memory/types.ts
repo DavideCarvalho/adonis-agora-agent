@@ -358,8 +358,16 @@ export interface RecallInput {
   maxTokens?: number;
   /** Rerank or not, whatever the `budget`. `true` needs a `reranker`. */
   rerank?: boolean;
+  /**
+   * How long to search, in milliseconds. A leg (meaning, text, time) still running then is left out
+   * and named in `timedOut`; the others answer. Loading and reranking the hits comes on top.
+   */
+  timeoutMs?: number;
   actorRef?: string | null;
 }
+
+/** The searches a `timeoutMs` can cut short. */
+export type RecallLeg = 'semantic' | 'lexical' | 'temporal';
 
 /** What `memory.maintain()` covers. */
 export interface MaintainInput {
@@ -413,6 +421,8 @@ export interface RecallResult {
   hits: RecallHit[];
   totalCandidates: number;
   truncatedByTokens: boolean;
+  /** The searches left out because `timeoutMs` ran out. Empty when everything answered. */
+  timedOut: RecallLeg[];
 }
 
 export interface ReflectInput {
@@ -564,6 +574,8 @@ export interface MemoryCandidateQuery {
   includeSuperseded: boolean;
   scopeFilter?: RecallScopeFilter | undefined;
   limit: number;
+  /** Time left for this leg. Recall stops waiting then; a store that can should stop the query. */
+  timeoutMs?: number | undefined;
 }
 
 export interface MemoryStore {

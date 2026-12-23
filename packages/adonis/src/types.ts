@@ -571,6 +571,8 @@ export interface StructuredMemoryAutoRecall {
   kinds?: readonly import('./memory/types.js').RecallableNetwork[];
   /** Rerank or not, whatever the `budget`. */
   rerank?: boolean;
+  /** How long the turn waits for the searches, in milliseconds. See `RecallInput.timeoutMs`. */
+  timeoutMs?: number;
 }
 
 export interface AgentStructuredMemoryConfig {

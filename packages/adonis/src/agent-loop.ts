@@ -3623,6 +3623,7 @@ async function runAgentTurn<TOutput = unknown>(
           ...(recallOpts.maxTokens !== undefined ? { maxTokens: recallOpts.maxTokens } : {}),
           ...(recallOpts.kinds !== undefined ? { kinds: recallOpts.kinds } : {}),
           ...(recallOpts.rerank !== undefined ? { rerank: recallOpts.rerank } : {}),
+          ...(recallOpts.timeoutMs !== undefined ? { timeoutMs: recallOpts.timeoutMs } : {}),
           ...(scopeFilter !== undefined ? { scopeFilter } : {}),
           actorRef: input.actor.id,
         });

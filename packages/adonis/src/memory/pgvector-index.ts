@@ -1,6 +1,7 @@
 import { toVectorLiteral } from '../rag/pg-vector-store.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
 import { hasColumn, rowsOf } from '../stores/lucid-schema.js';
+import { withLocalSettings } from './deadline.js';
 import { isPostgresDb, pgScopeClause, placeholders, unitFilterClause } from './pg-sql.js';
 import { ensureMemoryTables, MEMORY_TABLES, memoryTablesSql } from './schema.js';
 import type {
@@ -30,10 +31,6 @@ export interface PgvectorMemoryIndexOptions {
 
 /** The widest `vector` an HNSW index accepts. */
 const MAX_HNSW_DIMENSIONS = 2000;
-
-interface TransactionRunner extends LucidRawRunner {
-  transaction<T>(callback: (trx: unknown) => Promise<T>): Promise<T>;
-}
 
 /**
  * The built-in {@link MemoryVectorIndex}: vectors live in `agent_memory_unit.embedding_vec`
@@ -234,31 +231,22 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
       ORDER BY ${column} <=> ?::vector(${width})
       LIMIT ?`;
     const bindings = [literal, ...where, literal, query.topK];
-    const raw = await this.#withSearchSettings((runner) => runner.rawQuery(statement, bindings));
+    const raw = await withLocalSettings(
+      this.#db,
+      await this.#searchSettings(query.timeoutMs),
+      (runner) => runner.rawQuery(statement, bindings),
+    );
     return rowsOf(raw).map((row) => ({ unitId: String(row.id), score: Number(row.score) }));
   }
 
-  async #withSearchSettings(read: (runner: LucidRawRunner) => Promise<unknown>): Promise<unknown> {
-    const transaction = (this.#db as Partial<TransactionRunner>).transaction;
-    const iterative = this.#iterativeScan !== false && (await this.#supportsIterativeScan());
-    if (typeof transaction !== 'function' || (!iterative && this.#efSearch === undefined)) {
-      return read(this.#db);
+  async #searchSettings(timeoutMs: number | undefined): Promise<Array<[string, string]>> {
+    const settings: Array<[string, string]> = [];
+    if (this.#iterativeScan !== false && (await this.#supportsIterativeScan())) {
+      settings.push(['hnsw.iterative_scan', this.#iterativeScan]);
     }
-    return transaction.call(this.#db, async (trx) => {
-      const tx = trx as Partial<LucidRawRunner>;
-      if (typeof tx.rawQuery !== 'function') return read(this.#db);
-      const runner = tx as LucidRawRunner;
-      const settings: Array<[string, string]> = [];
-      if (iterative) settings.push(['hnsw.iterative_scan', this.#iterativeScan as string]);
-      if (this.#efSearch !== undefined) settings.push(['hnsw.ef_search', String(this.#efSearch)]);
-      if (settings.length > 0) {
-        await runner.rawQuery(
-          `SELECT ${settings.map(() => 'set_config(?, ?, true)').join(', ')}`,
-          settings.flatMap(([name, value]) => [name, value]),
-        );
-      }
-      return read(runner);
-    });
+    if (this.#efSearch !== undefined) settings.push(['hnsw.ef_search', String(this.#efSearch)]);
+    if (timeoutMs !== undefined) settings.push(['statement_timeout', String(timeoutMs)]);
+    return settings;
   }
 
   #supportsIterativeScan(): Promise<boolean> {

@@ -73,6 +73,25 @@ A period favors the memories inside it. It is not a filter: a strong match from 
 
 `maxTokens` defaults to the engine's `defaultMaxTokens` (1200). Tokens are estimated at 4 characters each and count only the content. The first hit is always returned, even if it is over the budget, and `truncatedByTokens` tells you when something was left out.
 
+## Time limit
+
+`timeoutMs` limits how long the searches may take, including the embedding of the query. A search still running then is left out, and the others answer. `timedOut` names what was left out: `semantic`, `lexical` or `temporal`.
+
+```ts
+import type { MemoryService } from '@adonis-agora/agent/memory'
+
+export async function quickMemories(memory: MemoryService, query: string) {
+  const { hits, timedOut } = await memory.recall({
+    bankId: 'project:42',
+    query,
+    timeoutMs: 1500,
+  })
+  return { hits, complete: timedOut.length === 0 }
+}
+```
+
+On PostgreSQL the search is also cancelled in the database. Loading and reranking the hits comes after the limit. It applies with a [vector index](/docs/agent/memory/production#pgvector). `autoRecall` takes it too.
+
 ## In an agent turn
 
 Auto-recall uses the user's message as the query, with `budget: 'low'` and `limit: 8`. Change it per agent, or turn it off and leave the search to the `memory__recall` tool:

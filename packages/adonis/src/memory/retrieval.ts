@@ -2,6 +2,7 @@ import { keywordTerms } from '../rag/lexical-query.js';
 import { cosineSimilarity } from '../rag/memory-vector-store.js';
 import { type EmbeddingProvider, embedCountingUsage } from '../spi/embedding-provider.js';
 import type { Reranker } from '../spi/reranker.js';
+import { RecallDeadline } from './deadline.js';
 import { entityAsMentioned, nameCandidates, normalizeEntityName } from './entity-names.js';
 import {
   type MemoryBudget,
@@ -295,6 +296,7 @@ export async function hybridRecall(
   const limit = Math.max(1, input.limit ?? defaultLimit);
   const maxTokens = input.maxTokens ?? deps.defaultMaxTokens ?? 1200;
   const now = deps.now ? deps.now() : new Date();
+  const deadline = new RecallDeadline(input.timeoutMs);
 
   const requestedKinds: ReadonlySet<RecallableNetwork> = new Set(
     input.kinds && input.kinds.length > 0
@@ -342,7 +344,8 @@ export async function hybridRecall(
           })
         : deps.store.listMentalModels(bankId, input.tenantId)
       : Promise.resolve([] as MemoryMentalModel[]),
-    (async (): Promise<number[] | null> => {
+    // The embedder's call counts: without its vector there is no search by meaning.
+    deadline.leg<number[] | null>('semantic', null, async () => {
       if (!deps.embedder || !input.query.trim()) return null;
       const provider = await deps.embedder();
       if (!provider) return null;
@@ -359,7 +362,7 @@ export async function hybridRecall(
         });
       }
       return res.vectors[0] ?? null;
-    })(),
+    }),
   ]);
 
   // Channel 3: Entity graph seeds + 1-2 hop traversal
@@ -414,22 +417,31 @@ export async function hybridRecall(
   };
 
   if (wantUnits && deps.vectorIndex) {
+    const { store, vectorIndex, embeddingModel } = deps;
     const fromIso = fromMs !== null ? new Date(fromMs).toISOString() : undefined;
     const toIso = toMs !== null ? new Date(toMs).toISOString() : undefined;
     const [vectorHits, lexicalIds, temporalIds] = await Promise.all([
-      queryEmbedding && deps.embeddingModel
-        ? deps.vectorIndex.search({
-            ...candidateQuery,
-            model: deps.embeddingModel,
-            vector: queryEmbedding,
-            topK: CANDIDATES_PER_LEG,
-          })
+      queryEmbedding && embeddingModel
+        ? deadline.leg('semantic', [], (left) =>
+            vectorIndex.search({
+              ...candidateQuery,
+              ...left,
+              model: embeddingModel,
+              vector: queryEmbedding,
+              topK: CANDIDATES_PER_LEG,
+            }),
+          )
         : Promise.resolve([]),
-      deps.store.lexicalCandidateIds
-        ? deps.store.lexicalCandidateIds({ ...candidateQuery, terms })
+      store.lexicalCandidateIds
+        ? deadline.leg<string[] | null>('lexical', [], (left) =>
+            // Checked right above; a store's legs do not come and go.
+            store.lexicalCandidateIds!({ ...candidateQuery, ...left, terms }),
+          )
         : Promise.resolve(null),
-      deps.store.temporalCandidateIds
-        ? deps.store.temporalCandidateIds({ ...candidateQuery, from: fromIso, to: toIso })
+      store.temporalCandidateIds
+        ? deadline.leg<string[]>('temporal', [], (left) =>
+            store.temporalCandidateIds!({ ...candidateQuery, ...left, from: fromIso, to: toIso }),
+          )
         : Promise.resolve([] as string[]),
     ]);
     for (const hit of vectorHits) {
@@ -776,5 +788,6 @@ export async function hybridRecall(
     hits,
     totalCandidates: candidates.length,
     truncatedByTokens,
+    timedOut: deadline.timedOut,
   };
 }
