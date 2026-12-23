@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.5.1
+
+### Patch Changes
+
+- [#795](https://github.com/DavideCarvalho/adonis-agora-agent/pull/795) [`e3b2de7`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/e3b2de7e333d6c70f070f40a7f27625bf7d5b2cd) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Structured memory stays fast on banks with hundreds of thousands of units (PostgreSQL). Recall ranks at most 2,000 units by text: when the words of a query match more than that, the units with the rare words and those with all the common words together come first. Starting the app no longer reads the whole unit table, nor locks it, when the vector column and its index already exist.
+
 ## 1.5.0
 
 ### Minor Changes
