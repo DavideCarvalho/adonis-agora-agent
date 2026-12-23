@@ -109,12 +109,12 @@ describe.skipIf(url === undefined)('a large bank on PostgreSQL (live)', () => {
     // Next to common words that are together in 1,500 units, too.
     const ids = (await search(['paulo', 'freire', 'letramento'], 2000)) ?? [];
     expect(ids).toEqual(expect.arrayContaining(rare));
-    expect(ids.filter((id) => Number(id.slice(1)) % 6 === 0)).toHaveLength(1500);
+    expect(ids.filter((id) => Number(id.slice(1)) % 6 === 0)).toHaveLength(997);
   });
 
   it('common words that no unit holds together still find units of each', async () => {
     const ids = (await search(['leste', 'oeste'], 2000)) ?? [];
-    expect(ids).toHaveLength(2000);
+    expect(ids).toHaveLength(1000);
     expect(new Set(ids.map((id) => Number(id.slice(1)) % 4))).toEqual(new Set([1, 3]));
   });
 
@@ -136,6 +136,31 @@ describe.skipIf(url === undefined)('a large bank on PostgreSQL (live)', () => {
     queries.length = 0;
     await new PgvectorMemoryIndex(recorded(), { schema }).ensure();
     expect(queries.filter((sql) => /ALTER TABLE|vector_dims/.test(sql))).toEqual([]);
+  });
+
+  it('Postgres cancels a search that runs out of time, and the connection keeps no limit', async () => {
+    const lock = await db.connection('pg').transaction();
+    try {
+      // Every search of the table waits for this lock.
+      await lock.rawQuery(`LOCK TABLE ${units} IN ACCESS EXCLUSIVE MODE`);
+      const query = { bankId: 'acervo', kinds: ['world' as const], includeSuperseded: false };
+      const canceled = expect.objectContaining({ code: '57014' });
+      await Promise.all([
+        expect(
+          store.lexicalCandidateIds({ ...query, terms: ['freire'], limit: 5, timeoutMs: 100 }),
+        ).rejects.toEqual(canceled),
+        expect(store.temporalCandidateIds({ ...query, limit: 5, timeoutMs: 100 })).rejects.toEqual(
+          canceled,
+        ),
+      ]);
+    } finally {
+      await lock.rollback();
+    }
+    const { rows } = (await db.rawQuery('SHOW statement_timeout')) as {
+      rows: Array<{ statement_timeout: string }>;
+    };
+    expect(rows[0]?.statement_timeout).toBe('0');
+    expect(await search(['freire'])).toHaveLength(100);
   });
 
   it('a search creates the index of a width that has none', async () => {

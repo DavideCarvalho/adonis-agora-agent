@@ -284,13 +284,18 @@ export function memoryTableStatements(schema?: string): {
  */
 export const MEMORY_UNIT_TSVECTOR = `to_tsvector('simple'::regconfig, "content" || ' ' || coalesce("context", ''))`;
 
-/** Postgres-only statements: the full-text GIN index of the units' text. */
+/** Postgres-only statements: the full-text GIN index of the units' text, and the pinned units'. */
 export function memoryPostgresStatements(schema?: string): Array<{ name: string; sql: string }> {
   const q = memoryTablesSql(schema);
   return [
     {
       name: 'agent_memory_unit_tsv_idx',
       sql: `CREATE INDEX IF NOT EXISTS "agent_memory_unit_tsv_idx" ON ${q.units} USING gin (${MEMORY_UNIT_TSVECTOR})`,
+    },
+    {
+      // Every recall asks for the pinned units; few are, so without this it reads the whole bank.
+      name: 'agent_memory_unit_pinned_idx',
+      sql: `CREATE INDEX IF NOT EXISTS "agent_memory_unit_pinned_idx" ON ${q.units} ("bank_id", "occurred_at") WHERE "pinned" = 1`,
     },
   ];
 }

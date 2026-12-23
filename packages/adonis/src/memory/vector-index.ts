@@ -23,6 +23,8 @@ export interface MemoryVectorQuery {
   model: string;
   vector: number[];
   topK: number;
+  /** Time left for this search. Recall stops waiting then; an index that can should stop it. */
+  timeoutMs?: number | undefined;
 }
 
 export interface MemoryVectorHit {

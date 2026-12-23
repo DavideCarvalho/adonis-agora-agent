@@ -43,7 +43,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `resolveBank(ctx)` | required | From `{ actor, threadId, agentName?, pageContext? }`, returns the scope below, or `null` for no memory. May be async. |
-| `autoRecall` | `true` | `false`, `{ budget?, limit?, maxTokens?, kinds?, rerank? }`, or [a function of the turn](/docs/agent/memory/recall#in-an-agent-turn) that answers either. Defaults to `budget: 'low'`, `limit: 8`. |
+| `autoRecall` | `true` | `false`, `{ budget?, limit?, maxTokens?, kinds?, rerank?, timeoutMs? }`, or [a function of the turn](/docs/agent/memory/recall#in-an-agent-turn) that answers either. Defaults to `budget: 'low'`, `limit: 8`. |
 | `autoRetain` | the engine's | See [when a conversation is retained](/docs/agent/memory/production#when-a-conversation-is-retained). |
 | `debounceMs` | the engine's | |
 | `beforeRetain(input)` | — | Gets `{ content, actor, threadId, agentName?, pageContext?, scope }`. Returns the text to retain, or `null` to skip. |
@@ -89,7 +89,7 @@ On `defaultAgent` or an entry of `agents`. An agent without it has no structured
 
 | Method | Input | Returns |
 | --- | --- | --- |
-| `recall(input)` | `bankId`, `query`; `tenantId?`, `budget?` (`'mid'`), `kinds?`, `scopeFilter?`, `timeRange?`, `includeSuperseded?`, `limit?`, `maxTokens?`, `rerank?`, `actorRef?` | `{ hits, matchedEntities, inferredTimeRange, totalCandidates, truncatedByTokens, … }` |
+| `recall(input)` | `bankId`, `query`; `tenantId?`, `budget?` (`'mid'`), `kinds?`, `scopeFilter?`, `timeRange?`, `includeSuperseded?`, `limit?`, `maxTokens?`, `rerank?`, [`timeoutMs?`](/docs/agent/memory/recall#time-limit), `actorRef?` | `{ hits, matchedEntities, inferredTimeRange, totalCandidates, truncatedByTokens, timedOut, … }` |
 | `reflect(input)` | same, without `kinds`, `includeSuperseded`, `limit` and `rerank` | `{ answer, citations, recall, bankId }` |
 | `listUnits(filter)` | `bankId`; `tenantId?`, `kind?`, `key?`, `documentId?`, `documentParts?`, `sourceId?`, `exactScopeTags?`, `includeSuperseded?`, `scopeFilter?`, `query?`, `limit?` (`50`), `offset?` | `{ items, total }`, newest first |
 | `openFile(input)` | `bankId`, `sourceId` (of a hit); `tenantId?`, `scopeFilter?` | `{ name, contentType, size, url }`, or `null` |

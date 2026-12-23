@@ -3,6 +3,7 @@ import { anyTermTsquery } from '../rag/lexical-query.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
 import { rowsOf } from '../stores/lucid-schema.js';
 import { isMySql, portableSql } from '../stores/sql-dialect.js';
+import { withLocalSettings } from './deadline.js';
 import { entityAsMentioned, normalizeEntityName } from './entity-names.js';
 import type { MemoryFile } from './files.js';
 import { isPostgresDb, pgScopeClause, placeholders, unitFilterClause } from './pg-sql.js';
@@ -166,8 +167,10 @@ function likeEscaped(value: string): string {
   return value.replace(/[%_!]/g, (c) => `!${c}`);
 }
 
+type RowsQuery = (sql: string, bindings?: unknown[]) => Promise<Record<string, unknown>[]>;
+
 /** The most units the text leg of recall ranks. */
-const LEXICAL_RANK_MAX = 2000;
+const LEXICAL_RANK_MAX = 1000;
 
 /** One group of units to rank: the units that match `tsquery`. `filler` only takes what is left. */
 export interface LexicalGroup {
@@ -246,6 +249,24 @@ export class LucidMemoryStore implements MemoryStore {
     await this.#ready();
     const res = await this.#db.rawQuery(portableSql(this.#db, sql), bindings);
     return rowsOf(res);
+  }
+
+  /**
+   * `#query`s that share `timeoutMs`: each may take what the ones before it left. Postgres cancels
+   * the one that goes over; other databases run it to the end.
+   */
+  #queryWithin(timeoutMs: number | undefined): RowsQuery {
+    if (timeoutMs === undefined || !isPostgresDb(this.#db)) {
+      return (sql, bindings) => this.#query(sql, bindings);
+    }
+    const endsAt = performance.now() + timeoutMs;
+    return async (sql, bindings = []) => {
+      await this.#ready();
+      const left = Math.max(1, Math.ceil(endsAt - performance.now()));
+      return withLocalSettings(this.#db, [['statement_timeout', String(left)]], async (runner) =>
+        rowsOf(await runner.rawQuery(portableSql(this.#db, sql), bindings)),
+      );
+    };
   }
 
   #tenantClause(
@@ -1020,6 +1041,7 @@ export class LucidMemoryStore implements MemoryStore {
     if (input.terms.length === 0) return [];
     const terms = [...input.terms];
     const anyTerm = anyTermTsquery(terms);
+    const query = this.#queryWithin(input.timeoutMs);
     /** The units matching `tsquery` that the caller may see, at most `max`. */
     const matching = (select: string, tsquery: string, max: number, bindings: unknown[]) => {
       bindings.push(tsquery);
@@ -1037,21 +1059,19 @@ export class LucidMemoryStore implements MemoryStore {
           `SELECT ${position} AS "position", COUNT(*) AS "matches"
            FROM (${matching('1', tsquery, LEXICAL_RANK_MAX + 1, bindings)}) m`,
       );
-      const rows = await this.#query(counts.join(' UNION ALL '), bindings);
+      const rows = await query(counts.join(' UNION ALL '), bindings);
       const matches = tsqueries.map(() => 0);
       for (const row of rows) matches[asNumber(row.position)] = asNumber(row.matches);
       return matches;
     };
 
-    let groups: LexicalGroup[] = [{ tsquery: anyTerm, filler: false }];
-    const [total = 0] = await countMatches([anyTerm]);
+    const matches = await countMatches(terms.map((term) => anyTermTsquery([term])));
+    const total = matches.reduce((sum, count) => sum + count, 0);
     if (total === 0) return [];
-    if (total > LEXICAL_RANK_MAX && terms.length > 1) {
-      const matches = await countMatches(terms.map((term) => anyTermTsquery([term])));
-      groups = lexicalGroups(
-        terms.map((term, position) => ({ term, matches: matches[position] ?? 0 })),
-      );
-    }
+    const groups: LexicalGroup[] =
+      total > LEXICAL_RANK_MAX
+        ? lexicalGroups(terms.map((term, position) => ({ term, matches: matches[position] ?? 0 })))
+        : [{ tsquery: anyTerm, filler: false }];
     const bindings: unknown[] = [];
     const found = groups.map(
       ({ tsquery, filler }) =>
@@ -1060,7 +1080,7 @@ export class LucidMemoryStore implements MemoryStore {
     );
     bindings.push(LEXICAL_RANK_MAX, anyTerm, Math.max(1, input.limit));
     // The groups take turns, so a small one gets all its units in whatever the size of the others.
-    const rows = await this.#query(
+    const rows = await query(
       `WITH picked AS MATERIALIZED (
          SELECT "id" FROM (${found.join(' UNION ALL ')}) f
          GROUP BY "id" ORDER BY MIN("tier"), MIN("turn"), "id" LIMIT ?
@@ -1107,7 +1127,7 @@ export class LucidMemoryStore implements MemoryStore {
     where +=
       range.length > 0 ? ` AND ((${range.join(' AND ')}) OR "pinned" = 1)` : ` AND "pinned" = 1`;
     bindings.push(Math.max(1, input.limit));
-    const rows = await this.#query(
+    const rows = await this.#queryWithin(input.timeoutMs)(
       `SELECT "id" FROM ${this.#t.units} WHERE ${where} ORDER BY "occurred_at" DESC, "id" LIMIT ?`,
       bindings,
     );
