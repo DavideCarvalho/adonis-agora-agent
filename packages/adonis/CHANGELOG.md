@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.7.0
+
+### Minor Changes
+
+- [#797](https://github.com/DavideCarvalho/adonis-agora-agent/pull/797) [`85ceec7`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/85ceec76032e6038e0132732d0aba0d5915eeb91) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - `memoryEngine.vectorType: 'halfvec'` keeps the pgvector index of structured memory in half precision: about half the size, and up to 4000 dimensions instead of 2000.
+
 ## 1.6.0
 
 ### Minor Changes
