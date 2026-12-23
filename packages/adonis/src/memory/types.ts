@@ -431,12 +431,12 @@ export interface ReflectInput {
   tenantId?: string | null;
   query: string;
   budget?: MemoryBudget;
-  /** Fail-closed: omitted, tagged units are hidden. See {@link RecallScope  /** As in `recall`: how long to search. The answer is written with what was found by then. */
-  timeoutMs?: number;
-}. */
+  /** Fail-closed: omitted, tagged units are hidden. See {@link RecallScope}. */
   scopeFilter?: RecallScope;
   timeRange?: RecallTimeRange;
   maxTokens?: number;
+  /** As in `recall`: how long to search. The answer is written with what was found by then. */
+  timeoutMs?: number;
   actorRef?: string | null;
 }
 
