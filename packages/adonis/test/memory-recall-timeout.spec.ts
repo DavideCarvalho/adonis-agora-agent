@@ -50,7 +50,7 @@ async function bank(delays: { semantic?: number; lexical?: number | Error; embed
       query: 'office',
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
-  return { ask, seen };
+  return { ask, seen, memory };
 }
 
 describe('recall timeoutMs', () => {
@@ -76,6 +76,24 @@ describe('recall timeoutMs', () => {
     const canceled = Object.assign(new Error('canceling statement'), { code: '57014' });
     expect((await (await bank({ lexical: canceled })).ask(500)).timedOut).toEqual(['lexical']);
     await expect((await bank({ lexical: new Error('broken') })).ask(500)).rejects.toThrow('broken');
+  });
+
+  it('a store that throws right away fails like any other', async () => {
+    const { ask, memory } = await bank({});
+    Object.assign(memory.store, {
+      lexicalCandidateIds: () => {
+        throw new Error('broken');
+      },
+    });
+    await expect(ask(500)).rejects.toThrow('broken');
+  });
+
+  it('reflect takes the limit too', async () => {
+    const { memory } = await bank({ semantic: 5_000 });
+    const started = performance.now();
+    const { answer } = await memory.reflect({ bankId: 'b', query: 'office', timeoutMs: 80 });
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(answer).toContain('opens at nine');
   });
 
   it('without a limit it waits for all of them', async () => {

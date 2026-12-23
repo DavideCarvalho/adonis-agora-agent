@@ -31,10 +31,13 @@ export class RecallDeadline {
     const expired = new Promise<typeof EXPIRED>((resolve) => {
       timer = setTimeout(() => resolve(EXPIRED), timeoutMs);
     });
-    const answer = run({ timeoutMs }).catch((error: unknown) => {
-      if (isStatementTimeout(error)) return EXPIRED;
-      throw error;
-    });
+    // Through `then`, so a custom store that throws right away is a failure like any other.
+    const answer = Promise.resolve()
+      .then(() => run({ timeoutMs }))
+      .catch((error: unknown) => {
+        if (isStatementTimeout(error)) return EXPIRED;
+        throw error;
+      });
     try {
       const result = await Promise.race([answer, expired]);
       if (result !== EXPIRED) return result as T;
