@@ -1,6 +1,6 @@
 import { toVectorLiteral } from '../rag/pg-vector-store.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
-import { rowsOf } from '../stores/lucid-schema.js';
+import { hasColumn, rowsOf } from '../stores/lucid-schema.js';
 import { isPostgresDb, pgScopeClause, placeholders, unitFilterClause } from './pg-sql.js';
 import { ensureMemoryTables, MEMORY_TABLES, memoryTablesSql } from './schema.js';
 import type {
@@ -101,15 +101,48 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
       );
     }
     await ensureMemoryTables(this.#db, this.#schema !== undefined ? { schema: this.#schema } : {});
-    await this.#db.rawQuery(
-      `ALTER TABLE ${this.#units} ADD COLUMN IF NOT EXISTS "embedding_vec" vector`,
-    );
+    // Every process that starts comes through here, so on a provisioned database this must neither lock
+    // the table (even `ADD COLUMN IF NOT EXISTS` waits for every running search, and holds up the
+    // next ones) nor read it.
+    if (!(await hasColumn(this.#db, MEMORY_TABLES.units, 'embedding_vec', this.#schema))) {
+      await this.#db.rawQuery(
+        `ALTER TABLE ${this.#units} ADD COLUMN IF NOT EXISTS "embedding_vec" vector`,
+      );
+    }
+    await this.#readIndexedWidths();
+    // `upsert` and `search` create the index of any other width before using it.
+    if (this.#indexedWidths.size > 0) return;
     const widths = rowsOf(
       await this.#db.rawQuery(
         `SELECT DISTINCT vector_dims("embedding_vec") AS width FROM ${this.#units} WHERE "embedding_vec" IS NOT NULL`,
       ),
     );
     for (const row of widths) await this.#ensureWidth(Number(row.width));
+  }
+
+  /** The widths that already have their index, from the catalog. */
+  async #readIndexedWidths(): Promise<void> {
+    const prefix = `${MEMORY_TABLES.units}_vec_`;
+    const rows = rowsOf(
+      await this.#db.rawQuery(
+        `SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i INNER JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE i.indrelid = to_regclass(?)`,
+        [this.#units],
+      ),
+    );
+    for (const row of rows) {
+      const name = String(row.name);
+      if (!name.startsWith(prefix)) continue;
+      const width = /^(\d+)_idx$/.exec(name.slice(prefix.length))?.[1];
+      if (width === undefined) continue;
+      this.#indexedWidths.add(Number(width));
+      if (row.valid === false) {
+        // Not dropped here: another session may still be building it with CONCURRENTLY.
+        process.emitWarning(
+          `[@adonis-agora/agent] memoryEngine: the index "${name}" is invalid (its build did not finish), so searches read the whole table. If no build is running, run REINDEX INDEX CONCURRENTLY on it.`,
+        );
+      }
+    }
   }
 
   async #ensureWidth(width: number): Promise<void> {
@@ -186,6 +219,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
     const width = query.vector.length;
     if (width === 0 || query.topK <= 0) return [];
     await this.ensure();
+    await this.#ensureWidth(width);
     const literal = toVectorLiteral(query.vector);
     const column = `("embedding_vec"::vector(${width}))`;
     const where: unknown[] = [];
