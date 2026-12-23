@@ -81,7 +81,30 @@ On PostgreSQL, `vectorIndex: 'auto'` means pgvector. At boot the engine runs `CR
 
 - Vectors live in the `embedding_vec` column of `agent_memory_unit`, with one HNSW index per vector width.
 - The bank, tenant, kind and tag filters run in the same SQL. With pgvector 0.8 or newer, the search keeps going until it has enough allowed rows (`hnsw.iterative_scan`).
-- **Prefer 2000 dimensions or fewer**, the most an HNSW index accepts. Wider vectors work, but each search reads every vector of the bank, and the app warns once. `text-embedding-3-large` has 3072 by default, so ask for fewer with `dimensions`.
+- **Prefer 2000 dimensions or fewer**, the most an HNSW index accepts (4000 with [half precision](#half-precision)). Wider vectors work, but each search reads every vector of the bank, and the app warns once. `text-embedding-3-large` has 3072 by default, so ask for fewer with `dimensions`.
+
+### Half precision
+
+`vectorType: 'halfvec'` stores 2 bytes per dimension in the index instead of 4. It is worth it when the index does not fit in the database's memory: searches read much less from disk. It needs pgvector 0.7 or newer. The column keeps the full vectors, so you can switch back.
+
+```ts title="config/agent.ts"
+import { structuredMemory } from '@adonis-agora/agent/memory'
+
+export const memoryEngine = structuredMemory({
+  embeddings: { provider: 'openai', dimensions: 512 },
+  vectorType: 'halfvec',
+})
+```
+
+The app builds the new index when it starts, which blocks writes to the table meanwhile. On a bank with many units, build it first, with your width in place of 512 and outside a transaction:
+
+```sql
+CREATE INDEX CONCURRENTLY agent_memory_unit_halfvec_512_idx ON agent_memory_unit
+  USING hnsw ((embedding_vec::halfvec(512)) halfvec_cosine_ops)
+  WHERE vector_dims(embedding_vec) = 512;
+```
+
+After every process runs with the new setting, drop the old one: `DROP INDEX CONCURRENTLY agent_memory_unit_vec_512_idx`.
 
 ### Another vector database
 

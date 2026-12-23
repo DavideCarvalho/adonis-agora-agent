@@ -1883,7 +1883,9 @@ export default class AgentProvider {
     const embeddings = await resolveMemoryEmbeddings(opts.embeddings, { resolveDisk });
     const { resolveMemoryReranker } = await import('../src/memory/local-reranker.js');
     const reranker = await resolveMemoryReranker(opts.reranker, { resolveDisk });
-    const vectorIndex = await resolveMemoryVectorIndex(opts.vectorIndex, memoryStore);
+    const vectorIndex = await resolveMemoryVectorIndex(opts.vectorIndex, memoryStore, {
+      vectorType: opts.vectorType,
+    });
 
     const userOnUsage = opts.onUsage;
     const memoryService = new MemoryService({

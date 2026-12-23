@@ -77,7 +77,11 @@ export {
   type MemoryPersonConfig,
 } from './person-erasure.js';
 export { isPostgresDb, pgScopeClause } from './pg-sql.js';
-export { PgvectorMemoryIndex, type PgvectorMemoryIndexOptions } from './pgvector-index.js';
+export {
+  PgvectorMemoryIndex,
+  type PgvectorMemoryIndexOptions,
+  type PgvectorMemoryType,
+} from './pgvector-index.js';
 export {
   type AdonisQueueModuleLike,
   QueueMemoryDispatcher,

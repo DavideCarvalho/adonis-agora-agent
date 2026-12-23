@@ -1,6 +1,6 @@
 import { LucidMemoryStore } from './lucid-store.js';
 import { isPostgresDb } from './pg-sql.js';
-import { PgvectorMemoryIndex } from './pgvector-index.js';
+import { PgvectorMemoryIndex, type PgvectorMemoryType } from './pgvector-index.js';
 import type { MemoryStore } from './types.js';
 import type { MemoryVectorIndex, MemoryVectorIndexSetting } from './vector-index.js';
 
@@ -12,6 +12,7 @@ import type { MemoryVectorIndex, MemoryVectorIndexSetting } from './vector-index
 export async function resolveMemoryVectorIndex(
   setting: MemoryVectorIndexSetting = 'auto',
   store: MemoryStore,
+  options: { vectorType?: PgvectorMemoryType | undefined } = {},
 ): Promise<MemoryVectorIndex | undefined> {
   let index: MemoryVectorIndex | undefined;
   if (typeof setting === 'object') {
@@ -31,6 +32,7 @@ export async function resolveMemoryVectorIndex(
         ? new PgvectorMemoryIndex(lucid.db, {
             schema: lucid.schema,
             autoCreate: lucid.autoCreateTables,
+            vectorType: options.vectorType,
           })
         : undefined;
   }
