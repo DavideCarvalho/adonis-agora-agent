@@ -169,35 +169,31 @@ function likeEscaped(value: string): string {
 /** The most units the text leg of recall ranks. */
 const LEXICAL_RANK_MAX = 2000;
 
+/** One group of units to rank: the units that match `tsquery`. `filler` only takes what is left. */
+export interface LexicalGroup {
+  tsquery: string;
+  filler: boolean;
+}
+
 /**
- * The query that picks what to rank when "any of the words" matches too much: any of the rare words,
- * or all of the common ones together. For "paulo freire na alfabetização de adultos", where every
- * word is common in the bank, the units that hold them all; a rare word still brings its units alone.
+ * The groups that share the ranking when "any of the words" matches too much. Each word with at most
+ * `max` matches is a group, and so are the units that hold all the more common words together
+ * ("paulo freire"). Units with just one common word only fill what those leave, so no word of the
+ * query is ever dropped.
  */
-export function selectiveTsquery(
+export function lexicalGroups(
   terms: ReadonlyArray<{ term: string; matches: number }>,
   max = LEXICAL_RANK_MAX,
-): string {
-  const rare: string[] = [];
-  const common: string[] = [];
-  let ranked = 0;
-  for (const { term, matches } of [...terms].sort((a, b) => a.matches - b.matches)) {
-    if (matches === 0) continue;
-    if (ranked + matches <= max) {
-      rare.push(term);
-      ranked += matches;
-    } else {
-      common.push(term);
-    }
-  }
-  // One common word next to rare ones only takes part in the ranking.
-  const together = common.length > 1 || rare.length === 0 ? common : [];
+): LexicalGroup[] {
+  const found = terms.filter(({ matches }) => matches > 0);
+  const single = ({ term }: { term: string }) => anyTermTsquery([term]);
+  const rare = found.filter(({ matches }) => matches <= max).map(single);
+  const common = found.filter(({ matches }) => matches > max).map(single);
+  const picks = common.length > 1 ? [...rare, common.join(' & ')] : rare;
   return [
-    ...rare.map((term) => anyTermTsquery([term])),
-    ...(together.length > 0
-      ? [`(${together.map((term) => anyTermTsquery([term])).join(' & ')})`]
-      : []),
-  ].join(' | ');
+    ...picks.map((tsquery) => ({ tsquery, filler: false })),
+    ...common.map((tsquery) => ({ tsquery, filler: true })),
+  ];
 }
 
 export interface LucidMemoryStoreOptions {
@@ -1015,7 +1011,7 @@ export class LucidMemoryStore implements MemoryStore {
    *
    * Finding the units that hold a word is cheap; ranking them reads and parses the text of each one.
    * So a query whose words match more than {@link LEXICAL_RANK_MAX} units is narrowed first: see
-   * {@link selectiveTsquery}.
+   * {@link lexicalGroups}.
    */
   async lexicalCandidateIds(
     input: MemoryCandidateQuery & { terms: readonly string[] },
@@ -1047,27 +1043,30 @@ export class LucidMemoryStore implements MemoryStore {
       return matches;
     };
 
-    let tsquery = anyTerm;
+    let groups: LexicalGroup[] = [{ tsquery: anyTerm, filler: false }];
     const [total = 0] = await countMatches([anyTerm]);
     if (total === 0) return [];
     if (total > LEXICAL_RANK_MAX && terms.length > 1) {
       const matches = await countMatches(terms.map((term) => anyTermTsquery([term])));
-      tsquery = selectiveTsquery(
+      groups = lexicalGroups(
         terms.map((term, position) => ({ term, matches: matches[position] ?? 0 })),
       );
     }
     const bindings: unknown[] = [];
-    const candidates = matching(
-      `"id", ${MEMORY_UNIT_TSVECTOR} AS "tsv"`,
-      tsquery,
-      LEXICAL_RANK_MAX,
-      bindings,
+    const found = groups.map(
+      ({ tsquery, filler }) =>
+        `SELECT "id", ${filler ? 1 : 0} AS "tier", ROW_NUMBER() OVER () AS "turn"
+         FROM (${matching('"id"', tsquery, LEXICAL_RANK_MAX, bindings)}) g`,
     );
-    bindings.push(anyTerm, Math.max(1, input.limit));
+    bindings.push(LEXICAL_RANK_MAX, anyTerm, Math.max(1, input.limit));
+    // The groups take turns, so a small one gets all its units in whatever the size of the others.
     const rows = await this.#query(
-      `WITH candidates AS MATERIALIZED (${candidates})
-       SELECT "id" FROM candidates
-       ORDER BY ts_rank_cd("tsv", to_tsquery('simple', ?)) DESC, "id"
+      `WITH picked AS MATERIALIZED (
+         SELECT "id" FROM (${found.join(' UNION ALL ')}) f
+         GROUP BY "id" ORDER BY MIN("tier"), MIN("turn"), "id" LIMIT ?
+       )
+       SELECT u."id" FROM ${this.#t.units} u INNER JOIN picked ON picked."id" = u."id"
+       ORDER BY ts_rank_cd(to_tsvector('simple'::regconfig, u."content" || ' ' || coalesce(u."context", '')), to_tsquery('simple', ?)) DESC, u."id"
        LIMIT ?`,
       bindings,
     );

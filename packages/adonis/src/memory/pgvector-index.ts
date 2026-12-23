@@ -110,7 +110,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
       );
     }
     await this.#readIndexedWidths();
-    // `upsert` creates a width's index before writing the first vector of that width.
+    // `upsert` and `search` create the index of any other width before using it.
     if (this.#indexedWidths.size > 0) return;
     const widths = rowsOf(
       await this.#db.rawQuery(
@@ -120,13 +120,13 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
     for (const row of widths) await this.#ensureWidth(Number(row.width));
   }
 
-  /** The widths that already have their index, from the catalog. An index left invalid does not count. */
+  /** The widths that already have their index, from the catalog. */
   async #readIndexedWidths(): Promise<void> {
     const prefix = `${MEMORY_TABLES.units}_vec_`;
     const rows = rowsOf(
       await this.#db.rawQuery(
-        `SELECT c.relname AS name FROM pg_index i INNER JOIN pg_class c ON c.oid = i.indexrelid
-         WHERE i.indrelid = to_regclass(?) AND i.indisvalid`,
+        `SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i INNER JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE i.indrelid = to_regclass(?)`,
         [this.#units],
       ),
     );
@@ -134,7 +134,14 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
       const name = String(row.name);
       if (!name.startsWith(prefix)) continue;
       const width = /^(\d+)_idx$/.exec(name.slice(prefix.length))?.[1];
-      if (width !== undefined) this.#indexedWidths.add(Number(width));
+      if (width === undefined) continue;
+      this.#indexedWidths.add(Number(width));
+      if (row.valid === false) {
+        // Not dropped here: another session may still be building it with CONCURRENTLY.
+        process.emitWarning(
+          `[@adonis-agora/agent] memoryEngine: the index "${name}" is invalid (its build did not finish), so searches read the whole table. If no build is running, run REINDEX INDEX CONCURRENTLY on it.`,
+        );
+      }
     }
   }
 
@@ -212,6 +219,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
     const width = query.vector.length;
     if (width === 0 || query.topK <= 0) return [];
     await this.ensure();
+    await this.#ensureWidth(width);
     const literal = toVectorLiteral(query.vector);
     const column = `("embedding_vec"::vector(${width}))`;
     const where: unknown[] = [];
