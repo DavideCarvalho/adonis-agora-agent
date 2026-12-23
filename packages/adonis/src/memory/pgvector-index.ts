@@ -22,6 +22,11 @@ export interface PgvectorMemoryIndexOptions {
   /** `hnsw.ef_search` for searches (pgvector default 40). */
   efSearch?: number;
   /**
+   * What the HNSW index holds: `'vector'` (default, 4 bytes a dimension) or `'halfvec'` (2 bytes,
+   * pgvector ≥ 0.7), about half the size and up to 4000 dimensions. The column keeps full vectors.
+   */
+  vectorType?: PgvectorMemoryType | undefined;
+  /**
    * Create the extension, the column and the indexes (default `true`). `false` runs no DDL and fails
    * at boot when the vector column is missing: run `new PgvectorMemoryIndex(db).ensure()` in a
    * migration instead.
@@ -29,8 +34,13 @@ export interface PgvectorMemoryIndexOptions {
   autoCreate?: boolean;
 }
 
-/** The widest `vector` an HNSW index accepts. */
-const MAX_HNSW_DIMENSIONS = 2000;
+export type PgvectorMemoryType = 'vector' | 'halfvec';
+
+/** The widest vector an HNSW index accepts, and how its indexes are named, by type. */
+const INDEX_TYPES = {
+  vector: { maxDimensions: 2000, prefix: `${MEMORY_TABLES.units}_vec_` },
+  halfvec: { maxDimensions: 4000, prefix: `${MEMORY_TABLES.units}_halfvec_` },
+} as const;
 
 /**
  * The built-in {@link MemoryVectorIndex}: vectors live in `agent_memory_unit.embedding_vec`
@@ -46,6 +56,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
   readonly #iterativeScan: 'relaxed_order' | 'strict_order' | false;
   readonly #efSearch: number | undefined;
   readonly #autoCreate: boolean;
+  readonly #type: PgvectorMemoryType;
   readonly #indexedWidths = new Set<number>();
   #ready: Promise<void> | undefined;
   #iterativeSupport: Promise<boolean> | undefined;
@@ -62,6 +73,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
     this.#iterativeScan = options.iterativeScan ?? 'relaxed_order';
     this.#efSearch = options.efSearch;
     this.#autoCreate = options.autoCreate ?? true;
+    this.#type = options.vectorType ?? 'vector';
   }
 
   ensure(): Promise<void> {
@@ -119,7 +131,7 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
 
   /** The widths that already have their index, from the catalog. */
   async #readIndexedWidths(): Promise<void> {
-    const prefix = `${MEMORY_TABLES.units}_vec_`;
+    const { prefix } = INDEX_TYPES[this.#type];
     const rows = rowsOf(
       await this.#db.rawQuery(
         `SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i INNER JOIN pg_class c ON c.oid = i.indexrelid
@@ -145,17 +157,18 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
   async #ensureWidth(width: number): Promise<void> {
     if (!Number.isInteger(width) || width <= 0 || this.#indexedWidths.has(width)) return;
     if (!this.#autoCreate) return;
-    if (width > MAX_HNSW_DIMENSIONS) {
+    const { maxDimensions, prefix } = INDEX_TYPES[this.#type];
+    if (width > maxDimensions) {
       this.#indexedWidths.add(width);
       process.emitWarning(
-        `[@adonis-agora/agent] memoryEngine: ${width}-dimension vectors are searched without an index (pgvector's HNSW takes at most ${MAX_HNSW_DIMENSIONS}), which is slow on a large bank. Ask the embedder for fewer with \`dimensions\`.`,
+        `[@adonis-agora/agent] memoryEngine: ${width}-dimension vectors are searched without an index (pgvector's HNSW takes at most ${maxDimensions} as ${this.#type}), which is slow on a large bank. Ask the embedder for fewer with \`dimensions\`${this.#type === 'vector' ? ", or set vectorType: 'halfvec' (up to 4000)" : ''}.`,
       );
       return;
     }
     try {
       await this.#db.rawQuery(
-        `CREATE INDEX IF NOT EXISTS "${MEMORY_TABLES.units}_vec_${width}_idx" ON ${this.#units}
-         USING hnsw (("embedding_vec"::vector(${width})) vector_cosine_ops)
+        `CREATE INDEX IF NOT EXISTS "${prefix}${width}_idx" ON ${this.#units}
+         USING hnsw (("embedding_vec"::${this.#type}(${width})) ${this.#type}_cosine_ops)
          WHERE vector_dims("embedding_vec") = ${width}`,
       );
     } catch (error) {
@@ -218,17 +231,18 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
     await this.ensure();
     await this.#ensureWidth(width);
     const literal = toVectorLiteral(query.vector);
-    const column = `("embedding_vec"::vector(${width}))`;
+    const type = `${this.#type}(${width})`;
+    const column = `("embedding_vec"::${type})`;
     const where: unknown[] = [];
     let sql = unitFilterClause(query, where);
     sql += ` AND "embedding_vec" IS NOT NULL AND vector_dims("embedding_vec") = ${width} AND "embedding_model" = ?`;
     where.push(query.model);
     sql += pgScopeClause(query.scopeFilter, where);
 
-    const statement = `SELECT "id", 1 - (${column} <=> ?::vector(${width})) AS score
+    const statement = `SELECT "id", 1 - (${column} <=> ?::${type}) AS score
       FROM ${this.#units}
       WHERE ${sql}
-      ORDER BY ${column} <=> ?::vector(${width})
+      ORDER BY ${column} <=> ?::${type}
       LIMIT ?`;
     const bindings = [literal, ...where, literal, query.topK];
     const raw = await withLocalSettings(

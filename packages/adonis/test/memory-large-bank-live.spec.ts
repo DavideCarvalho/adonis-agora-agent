@@ -181,6 +181,51 @@ describe.skipIf(url === undefined)('a large bank on PostgreSQL (live)', () => {
     expect(queries.filter((sql) => sql.includes('_vec_4_idx'))).toHaveLength(1);
   });
 
+  it("'halfvec' builds its own index, finds the same units and takes wider vectors", async () => {
+    const vector = (first: number, width: number) =>
+      Array.from({ length: width }, (_, i) => (i === 0 ? first : 0.1));
+    const half = new PgvectorMemoryIndex(recorded(), { schema, vectorType: 'halfvec' });
+    for (const width of [16, 3072]) {
+      const model = `m${width}`;
+      queries.length = 0;
+      await half.upsert(
+        [
+          { unitId: 'u2', first: 0.1 },
+          { unitId: 'u4', first: -0.1 },
+        ].map(({ unitId, first }) => ({
+          unitId,
+          bankId: 'acervo',
+          tenantId: null,
+          kind: 'world' as const,
+          scopeTags: ['public'],
+          model,
+          vector: vector(first, width),
+        })),
+      );
+      const hits = await half.search({
+        bankId: 'acervo',
+        kinds: ['world'],
+        includeSuperseded: false,
+        model,
+        vector: vector(0.1, width),
+        topK: 2,
+      });
+      expect(hits.map((hit) => hit.unitId)).toEqual(['u2', 'u4']);
+      expect(hits[0]?.score).toBeCloseTo(1, 3);
+      expect(queries.some((sql) => sql.includes(`_halfvec_${width}_idx`))).toBe(true);
+    }
+    const { rows } = (await db.rawQuery(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = ? AND indexname LIKE '%halfvec%' ORDER BY 1`,
+      [schema],
+    )) as { rows: Array<{ indexname: string }> };
+    // 8 is the width of the vector the bank already had.
+    expect(rows.map((row) => row.indexname).sort()).toEqual([
+      'agent_memory_unit_halfvec_16_idx',
+      'agent_memory_unit_halfvec_3072_idx',
+      'agent_memory_unit_halfvec_8_idx',
+    ]);
+  });
+
   it('warns about an index whose build did not finish', async () => {
     await db.rawQuery(
       `UPDATE pg_index SET indisvalid = false WHERE indexrelid = '"${schema}"."agent_memory_unit_vec_8_idx"'::regclass`,

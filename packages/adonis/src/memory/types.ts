@@ -786,6 +786,12 @@ export interface MemoryEngineOptions {
    * See {@link import('./vector-index.js').MemoryVectorIndexSetting}.
    */
   vectorIndex?: import('./vector-index.js').MemoryVectorIndexSetting;
+  /**
+   * How the built-in pgvector index holds vectors: `'vector'` (default) or `'halfvec'`, half the
+   * size and up to 4000 dimensions. On a bank that already has many vectors, create the new index
+   * before switching: the app builds it when it starts otherwise.
+   */
+  vectorType?: import('./pgvector-index.js').PgvectorMemoryType;
   /** Model id in the agent's `ModelCatalog` used for fact/entity extraction & consolidation. */
   extractionModel?: string;
   /** Model id in the agent's `ModelCatalog` used for `reflect()`. */
