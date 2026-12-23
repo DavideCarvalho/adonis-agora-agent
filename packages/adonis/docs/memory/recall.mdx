@@ -75,7 +75,7 @@ A period favors the memories inside it. It is not a filter: a strong match from 
 
 ## Time limit
 
-`timeoutMs` limits how long the searches may take, including the embedding of the query. A search still running then is left out, and the others answer. `timedOut` names what was left out: `semantic`, `lexical` or `temporal`.
+`timeoutMs` limits how long the searches by meaning, text and time may take, including the embedding of the query. A search still running then is left out, and the others answer. `timedOut` names what was left out: `semantic`, `lexical` or `temporal`.
 
 ```ts
 import type { MemoryService } from '@adonis-agora/agent/memory'
@@ -90,7 +90,7 @@ export async function quickMemories(memory: MemoryService, query: string) {
 }
 ```
 
-On PostgreSQL the search is also cancelled in the database. Loading and reranking the hits comes after the limit. It applies with a [vector index](/docs/agent/memory/production#pgvector). `autoRecall` takes it too.
+On PostgreSQL the search is also cancelled in the database. Following the entity graph, loading the hits and reranking them are not limited. It applies with a [vector index](/docs/agent/memory/production#pgvector). `autoRecall` and `reflect` take it too.
 
 ## In an agent turn
 

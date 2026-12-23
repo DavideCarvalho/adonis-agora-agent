@@ -1620,6 +1620,7 @@ export class MemoryService {
       ...(input.scopeFilter !== undefined ? { scopeFilter: input.scopeFilter } : {}),
       ...(input.timeRange !== undefined ? { timeRange: input.timeRange } : {}),
       maxTokens: input.maxTokens ?? this.#defaultMaxTokens,
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
       ...(input.actorRef !== undefined ? { actorRef: input.actorRef } : {}),
     });
 

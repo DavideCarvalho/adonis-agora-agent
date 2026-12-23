@@ -360,7 +360,8 @@ export interface RecallInput {
   rerank?: boolean;
   /**
    * How long to search, in milliseconds. A leg (meaning, text, time) still running then is left out
-   * and named in `timedOut`; the others answer. Loading and reranking the hits comes on top.
+   * and named in `timedOut`; the others answer. Following
+   * the entity graph, loading and reranking come on top.
    */
   timeoutMs?: number;
   actorRef?: string | null;
@@ -430,7 +431,9 @@ export interface ReflectInput {
   tenantId?: string | null;
   query: string;
   budget?: MemoryBudget;
-  /** Fail-closed: omitted, tagged units are hidden. See {@link RecallScope}. */
+  /** Fail-closed: omitted, tagged units are hidden. See {@link RecallScope  /** As in `recall`: how long to search. The answer is written with what was found by then. */
+  timeoutMs?: number;
+}. */
   scopeFilter?: RecallScope;
   timeRange?: RecallTimeRange;
   maxTokens?: number;
