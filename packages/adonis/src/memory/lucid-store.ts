@@ -166,6 +166,40 @@ function likeEscaped(value: string): string {
   return value.replace(/[%_!]/g, (c) => `!${c}`);
 }
 
+/** The most units the text leg of recall ranks. */
+const LEXICAL_RANK_MAX = 2000;
+
+/**
+ * The query that picks what to rank when "any of the words" matches too much: any of the rare words,
+ * or all of the common ones together. For "paulo freire na alfabetização de adultos", where every
+ * word is common in the bank, the units that hold them all; a rare word still brings its units alone.
+ */
+export function selectiveTsquery(
+  terms: ReadonlyArray<{ term: string; matches: number }>,
+  max = LEXICAL_RANK_MAX,
+): string {
+  const rare: string[] = [];
+  const common: string[] = [];
+  let ranked = 0;
+  for (const { term, matches } of [...terms].sort((a, b) => a.matches - b.matches)) {
+    if (matches === 0) continue;
+    if (ranked + matches <= max) {
+      rare.push(term);
+      ranked += matches;
+    } else {
+      common.push(term);
+    }
+  }
+  // One common word next to rare ones only takes part in the ranking.
+  const together = common.length > 1 || rare.length === 0 ? common : [];
+  return [
+    ...rare.map((term) => anyTermTsquery([term])),
+    ...(together.length > 0
+      ? [`(${together.map((term) => anyTermTsquery([term])).join(' & ')})`]
+      : []),
+  ].join(' | ');
+}
+
 export interface LucidMemoryStoreOptions {
   schema?: string | undefined;
   autoCreateTables?: boolean | undefined;
@@ -976,20 +1010,64 @@ export class LucidMemoryStore implements MemoryStore {
     return rows.map(rowToUnit);
   }
 
-  /** Full-text candidates (PostgreSQL only — the GIN index on {@link MEMORY_UNIT_TSVECTOR}). */
+  /**
+   * Full-text candidates (PostgreSQL only — the GIN index on {@link MEMORY_UNIT_TSVECTOR}).
+   *
+   * Finding the units that hold a word is cheap; ranking them reads and parses the text of each one.
+   * So a query whose words match more than {@link LEXICAL_RANK_MAX} units is narrowed first: see
+   * {@link selectiveTsquery}.
+   */
   async lexicalCandidateIds(
     input: MemoryCandidateQuery & { terms: readonly string[] },
   ): Promise<string[] | null> {
     if (!isPostgresDb(this.#db)) return null;
     if (input.terms.length === 0) return [];
-    const bindings: unknown[] = [anyTermTsquery([...input.terms])];
-    let where = unitFilterClause(input, bindings);
-    where += pgScopeClause(input.scopeFilter, bindings);
-    bindings.push(Math.max(1, input.limit));
+    const terms = [...input.terms];
+    const anyTerm = anyTermTsquery(terms);
+    /** The units matching `tsquery` that the caller may see, at most `max`. */
+    const matching = (select: string, tsquery: string, max: number, bindings: unknown[]) => {
+      bindings.push(tsquery);
+      let where = unitFilterClause(input, bindings);
+      where += pgScopeClause(input.scopeFilter, bindings);
+      bindings.push(max);
+      return `SELECT ${select} FROM ${this.#t.units}
+        WHERE ${MEMORY_UNIT_TSVECTOR} @@ to_tsquery('simple', ?) AND ${where} LIMIT ?`;
+    };
+    /** How many units match each query, counting no further than one past the cap. */
+    const countMatches = async (tsqueries: readonly string[]): Promise<number[]> => {
+      const bindings: unknown[] = [];
+      const counts = tsqueries.map(
+        (tsquery, position) =>
+          `SELECT ${position} AS "position", COUNT(*) AS "matches"
+           FROM (${matching('1', tsquery, LEXICAL_RANK_MAX + 1, bindings)}) m`,
+      );
+      const rows = await this.#query(counts.join(' UNION ALL '), bindings);
+      const matches = tsqueries.map(() => 0);
+      for (const row of rows) matches[asNumber(row.position)] = asNumber(row.matches);
+      return matches;
+    };
+
+    let tsquery = anyTerm;
+    const [total = 0] = await countMatches([anyTerm]);
+    if (total === 0) return [];
+    if (total > LEXICAL_RANK_MAX && terms.length > 1) {
+      const matches = await countMatches(terms.map((term) => anyTermTsquery([term])));
+      tsquery = selectiveTsquery(
+        terms.map((term, position) => ({ term, matches: matches[position] ?? 0 })),
+      );
+    }
+    const bindings: unknown[] = [];
+    const candidates = matching(
+      `"id", ${MEMORY_UNIT_TSVECTOR} AS "tsv"`,
+      tsquery,
+      LEXICAL_RANK_MAX,
+      bindings,
+    );
+    bindings.push(anyTerm, Math.max(1, input.limit));
     const rows = await this.#query(
-      `SELECT "id" FROM ${this.#t.units}, to_tsquery('simple', ?) AS __q(q)
-       WHERE ${MEMORY_UNIT_TSVECTOR} @@ __q.q AND ${where}
-       ORDER BY ts_rank_cd(${MEMORY_UNIT_TSVECTOR}, __q.q) DESC, "id"
+      `WITH candidates AS MATERIALIZED (${candidates})
+       SELECT "id" FROM candidates
+       ORDER BY ts_rank_cd("tsv", to_tsquery('simple', ?)) DESC, "id"
        LIMIT ?`,
       bindings,
     );

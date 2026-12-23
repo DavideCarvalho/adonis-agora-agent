@@ -1,6 +1,6 @@
 import { toVectorLiteral } from '../rag/pg-vector-store.js';
 import type { LucidRawRunner } from '../stores/lucid.js';
-import { rowsOf } from '../stores/lucid-schema.js';
+import { hasColumn, rowsOf } from '../stores/lucid-schema.js';
 import { isPostgresDb, pgScopeClause, placeholders, unitFilterClause } from './pg-sql.js';
 import { ensureMemoryTables, MEMORY_TABLES, memoryTablesSql } from './schema.js';
 import type {
@@ -101,15 +101,41 @@ export class PgvectorMemoryIndex implements MemoryVectorIndex {
       );
     }
     await ensureMemoryTables(this.#db, this.#schema !== undefined ? { schema: this.#schema } : {});
-    await this.#db.rawQuery(
-      `ALTER TABLE ${this.#units} ADD COLUMN IF NOT EXISTS "embedding_vec" vector`,
-    );
+    // Every process that starts comes through here, so on a provisioned database this must neither lock
+    // the table (even `ADD COLUMN IF NOT EXISTS` waits for every running search, and holds up the
+    // next ones) nor read it.
+    if (!(await hasColumn(this.#db, MEMORY_TABLES.units, 'embedding_vec', this.#schema))) {
+      await this.#db.rawQuery(
+        `ALTER TABLE ${this.#units} ADD COLUMN IF NOT EXISTS "embedding_vec" vector`,
+      );
+    }
+    await this.#readIndexedWidths();
+    // `upsert` creates a width's index before writing the first vector of that width.
+    if (this.#indexedWidths.size > 0) return;
     const widths = rowsOf(
       await this.#db.rawQuery(
         `SELECT DISTINCT vector_dims("embedding_vec") AS width FROM ${this.#units} WHERE "embedding_vec" IS NOT NULL`,
       ),
     );
     for (const row of widths) await this.#ensureWidth(Number(row.width));
+  }
+
+  /** The widths that already have their index, from the catalog. An index left invalid does not count. */
+  async #readIndexedWidths(): Promise<void> {
+    const prefix = `${MEMORY_TABLES.units}_vec_`;
+    const rows = rowsOf(
+      await this.#db.rawQuery(
+        `SELECT c.relname AS name FROM pg_index i INNER JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE i.indrelid = to_regclass(?) AND i.indisvalid`,
+        [this.#units],
+      ),
+    );
+    for (const row of rows) {
+      const name = String(row.name);
+      if (!name.startsWith(prefix)) continue;
+      const width = /^(\d+)_idx$/.exec(name.slice(prefix.length))?.[1];
+      if (width !== undefined) this.#indexedWidths.add(Number(width));
+    }
   }
 
   async #ensureWidth(width: number): Promise<void> {
