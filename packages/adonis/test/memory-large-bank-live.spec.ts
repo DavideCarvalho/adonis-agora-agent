@@ -218,9 +218,11 @@ describe.skipIf(url === undefined)('a large bank on PostgreSQL (live)', () => {
       `SELECT indexname FROM pg_indexes WHERE schemaname = ? AND indexname LIKE '%halfvec%' ORDER BY 1`,
       [schema],
     )) as { rows: Array<{ indexname: string }> };
-    expect(rows.map((row) => row.indexname)).toEqual([
+    // 8 is the width of the vector the bank already had.
+    expect(rows.map((row) => row.indexname).sort()).toEqual([
       'agent_memory_unit_halfvec_16_idx',
       'agent_memory_unit_halfvec_3072_idx',
+      'agent_memory_unit_halfvec_8_idx',
     ]);
   });
 
