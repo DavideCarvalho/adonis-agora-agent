@@ -295,8 +295,8 @@ importers:
         specifier: 1.0.6
         version: 1.0.6(zod@4.6.7)
       '@ag-ui/core':
-        specifier: 1.0.5
-        version: 1.0.5(zod@4.6.7)
+        specifier: 1.0.6
+        version: 1.0.6(zod@4.6.7)
       '@ai-sdk/react':
         specifier: 4.0.212
         version: 4.0.212(react@19.3.1)(zod@4.6.7)
@@ -1239,14 +1239,6 @@ packages:
     resolution: {integrity: sha512-lJDAG5Oxzxd56QHuO0BUsLp8fwQNNBHnyWVUuo0OXYQDs9p1SDW3b/uPeLFmVk0WtNCZy/6GT+6IPl0lXCKm8w==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
-
-  '@ag-ui/core@1.0.5':
-    resolution: {integrity: sha512-W7xg7E/bVco3svYxZCp3CMqJ6/fB15U7yAaMS3mhLCwwlJXFzZJ/bGwMqnNrx6Afmj1WmnjFKzliYds+KFXMMQ==}
-    peerDependencies:
-      zod: ^3.25.18 || ^4.0.0
-    peerDependenciesMeta:
-      zod:
-        optional: true
 
   '@ag-ui/core@1.0.6':
     resolution: {integrity: sha512-R3g9Jqbo2YzxbLMGkafkcUdZL/9Kjgp1LxrmyxfHxQGprGmiVc1vEIb23q8EyONtkHwpZABAM/TkxyK3Z3n+BA==}
@@ -7968,10 +7960,6 @@ snapshots:
       rxjs: 7.8.1
       untruncate-json: 0.0.1
       uuid: 11.1.1
-      zod: 4.6.7
-
-  '@ag-ui/core@1.0.5(zod@4.6.7)':
-    optionalDependencies:
       zod: 4.6.7
 
   '@ag-ui/core@1.0.6(zod@4.6.7)':
