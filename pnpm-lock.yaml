@@ -186,8 +186,8 @@ importers:
   .:
     devDependencies:
       '@ai-sdk/openai':
-        specifier: 4.0.141
-        version: 4.0.141(zod@4.6.7)
+        specifier: 4.0.142
+        version: 4.0.142(zod@4.6.7)
       '@arethetypeswrong/cli':
         specifier: 0.18.6
         version: 0.18.6
@@ -298,8 +298,8 @@ importers:
         specifier: 1.0.5
         version: 1.0.5(zod@4.6.7)
       '@ai-sdk/react':
-        specifier: 4.0.211
-        version: 4.0.211(react@19.3.1)(zod@4.6.7)
+        specifier: 4.0.212
+        version: 4.0.212(react@19.3.1)(zod@4.6.7)
       '@emotion/react':
         specifier: 11.14.0
         version: 11.14.0(@types/react@19.3.4)(react@19.3.1)(supports-color@10.2.2)
@@ -374,16 +374,16 @@ importers:
         version: 19.3.0(@types/react@19.3.4)
       agent-0-56:
         specifier: npm:@adonis-agora/agent@0.56.0
-        version: '@adonis-agora/agent@0.56.0(c7fe976539185e62c48815ed83bc04df)'
+        version: '@adonis-agora/agent@0.56.0(321d619b3351d33ae62a0fd8c9d7aa73)'
       agent-0-58:
         specifier: npm:@adonis-agora/agent@0.58.0
-        version: '@adonis-agora/agent@0.58.0(c7fe976539185e62c48815ed83bc04df)'
+        version: '@adonis-agora/agent@0.58.0(321d619b3351d33ae62a0fd8c9d7aa73)'
       agent-0-59:
         specifier: npm:@adonis-agora/agent@0.59.0
-        version: '@adonis-agora/agent@0.59.0(c7fe976539185e62c48815ed83bc04df)'
+        version: '@adonis-agora/agent@0.59.0(321d619b3351d33ae62a0fd8c9d7aa73)'
       ai:
-        specifier: 7.1.15
-        version: 7.1.15(zod@4.6.7)
+        specifier: 7.1.16
+        version: 7.1.16(zod@4.6.7)
       ajv:
         specifier: 8.20.0
         version: 8.20.0
@@ -1258,26 +1258,26 @@ packages:
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
-  '@ai-sdk/gateway@4.0.176':
-    resolution: {integrity: sha512-Z2lARnYzucflgIe3i3GT3XxhKbqgiU/J4u8H0YZujcFEinDbxNYENKBbQZTvUlThDuW5A8VLadaE6K78h2U8Rg==}
+  '@ai-sdk/gateway@4.0.177':
+    resolution: {integrity: sha512-YAaawxERJ0VmMbvO7uXuRDSK7Eqq2KHprJ4TpHCjOvJmUeO32LbhLGz+751zb/CAbg+ZPic0JFiO1rFXg9kWQw==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
-  '@ai-sdk/mcp@2.0.119':
-    resolution: {integrity: sha512-P0+GTtKoa1LcE46jli9Vgra4amIvAMxGYjsT5FCI/VMHYJLEhczanOC6XTLeP+YfbyO0C2lbbLsBUl7vVSbyUg==}
+  '@ai-sdk/mcp@2.0.120':
+    resolution: {integrity: sha512-UsJS5VdJsawwf2hThsE26uoS81lMbsn1lADmHX8BeCa1gG+8wH8YBKhA4CBfyUJvroWo9G9UXwXdH0MBr1ay7g==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
-  '@ai-sdk/openai@4.0.141':
-    resolution: {integrity: sha512-Oh/jFnxa+fnmUE31w4chXuFZdPXYjMWFRHiWMIem4ZGPdGcvXJhZ8j0T8SWH7piUiZgfogQltXr2zl0G4AOXiw==}
+  '@ai-sdk/openai@4.0.142':
+    resolution: {integrity: sha512-TBYIIWWE/vuso81gznVD5Stad5fXyewZhWsA1P92LV/Oy2/7EU6sWD+SQB/4s4tAhVlBH41sbgWMR+OLGoKO2Q==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
 
-  '@ai-sdk/provider-utils@5.0.96':
-    resolution: {integrity: sha512-/Yj9xAWB2n/hC5PGYnQZJwahxo0Q5/oTbyX59AC8bscProOFbJ9flhFHHy0iaY/bWifKSziaeZYeimqn0EY5Rg==}
+  '@ai-sdk/provider-utils@5.0.97':
+    resolution: {integrity: sha512-SUBX9+v7SZf1M10u0SwppsEMxe9AMlD4pMlWwDrIjO8IMSuZ5z2ka+oEIXPBL4kVkJdjmIofWBcqOaloptkqIQ==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -1286,8 +1286,8 @@ packages:
     resolution: {integrity: sha512-DjOYOdZ3dzi5aexmgNpea2TXVOCFqgnfpMmOovSzo8QOXwVLHI4PiG6Xm6YPL283bcPzJ/lfv1QTtdD0HnzTmg==}
     engines: {node: '>=22'}
 
-  '@ai-sdk/react@4.0.211':
-    resolution: {integrity: sha512-gUyxisFi2wSpovfIwF+XHuC2KxkY39zAjfVSyGy2KSc5gmkRdjFI3UeBNSa003u9fyPcUNUKDm68MgL4zvgDuA==}
+  '@ai-sdk/react@4.0.212':
+    resolution: {integrity: sha512-g4m451AexqYngsYdgPD8/Q3SRpyzWYSEEJBrpGW2JXec2+mBJgC/YlfOfb5d3j+xCumuVItATqAeM8DaJq4Dyg==}
     engines: {node: '>=22'}
     peerDependencies:
       react: ^18 || ~19.0.1 || ~19.1.2 || ^19.2.1
@@ -3753,8 +3753,8 @@ packages:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
     engines: {node: '>= 14'}
 
-  ai@7.1.15:
-    resolution: {integrity: sha512-HLesnufbVRwzNT0BFhS1sZubuep7PKMVPPs0ddCelZsyXExlLLNzMaRWVYYrtyAfJVM0TxwB/iAHklPQy+319A==}
+  ai@7.1.16:
+    resolution: {integrity: sha512-Ly2pQqRTezyn0zHYhcq6DzSUYjO72fBWf0Bb+N5xk5FG5CfSnFBdgmJzEYudPLeT0G/AgWc6gNBYSK2jFX5Hng==}
     engines: {node: '>=22'}
     peerDependencies:
       zod: ^3.25.76 || ^4.1.8
@@ -7449,7 +7449,7 @@ snapshots:
       zod: 3.25.76
       zod-to-json-schema: 3.25.2(zod@3.25.76)
 
-  '@adonis-agora/agent@0.56.0(c7fe976539185e62c48815ed83bc04df)':
+  '@adonis-agora/agent@0.56.0(321d619b3351d33ae62a0fd8c9d7aa73)':
     dependencies:
       '@modelcontextprotocol/sdk': 1.30.1(supports-color@10.2.2)(zod@4.6.7)
       '@standard-schema/spec': 1.1.0
@@ -7464,7 +7464,7 @@ snapshots:
       '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2)
       '@adonisjs/redis': 11.0.0(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
       '@qdrant/js-client-rest': 1.20.0(typescript@7.0.2)
-      ai: 7.1.15(zod@4.6.7)
+      ai: 7.1.16(zod@4.6.7)
       node-sql-parser: 5.4.0
       react: 19.3.1
       zod: 4.6.7
@@ -7472,7 +7472,7 @@ snapshots:
       - '@cfworker/json-schema'
       - supports-color
 
-  '@adonis-agora/agent@0.58.0(c7fe976539185e62c48815ed83bc04df)':
+  '@adonis-agora/agent@0.58.0(321d619b3351d33ae62a0fd8c9d7aa73)':
     dependencies:
       '@modelcontextprotocol/sdk': 1.30.1(supports-color@10.2.2)(zod@4.6.7)
       '@standard-schema/spec': 1.1.0
@@ -7487,7 +7487,7 @@ snapshots:
       '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2)
       '@adonisjs/redis': 11.0.0(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
       '@qdrant/js-client-rest': 1.20.0(typescript@7.0.2)
-      ai: 7.1.15(zod@4.6.7)
+      ai: 7.1.16(zod@4.6.7)
       node-sql-parser: 5.4.0
       react: 19.3.1
       zod: 4.6.7
@@ -7495,7 +7495,7 @@ snapshots:
       - '@cfworker/json-schema'
       - supports-color
 
-  '@adonis-agora/agent@0.59.0(c7fe976539185e62c48815ed83bc04df)':
+  '@adonis-agora/agent@0.59.0(321d619b3351d33ae62a0fd8c9d7aa73)':
     dependencies:
       '@modelcontextprotocol/sdk': 1.30.1(supports-color@10.2.2)(zod@4.6.7)
       '@standard-schema/spec': 1.1.0
@@ -7510,7 +7510,7 @@ snapshots:
       '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2)
       '@adonisjs/redis': 11.0.0(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
       '@qdrant/js-client-rest': 1.20.0(typescript@7.0.2)
-      ai: 7.1.15(zod@4.6.7)
+      ai: 7.1.16(zod@4.6.7)
       node-sql-parser: 5.4.0
       react: 19.3.1
       zod: 4.6.7
@@ -7983,28 +7983,28 @@ snapshots:
       '@protobuf-ts/protoc': 2.11.1
       zod: 4.6.7
 
-  '@ai-sdk/gateway@4.0.176(zod@4.6.7)':
+  '@ai-sdk/gateway@4.0.177(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.97(zod@4.6.7)
       '@vercel/oidc': 6.0.4
       zod: 4.6.7
 
-  '@ai-sdk/mcp@2.0.119(zod@4.6.7)':
+  '@ai-sdk/mcp@2.0.120(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.97(zod@4.6.7)
       cross-spawn: 7.0.6
       pkce-challenge: 5.0.1
       zod: 4.6.7
 
-  '@ai-sdk/openai@4.0.141(zod@4.6.7)':
+  '@ai-sdk/openai@4.0.142(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.97(zod@4.6.7)
       zod: 4.6.7
 
-  '@ai-sdk/provider-utils@5.0.96(zod@4.6.7)':
+  '@ai-sdk/provider-utils@5.0.97(zod@4.6.7)':
     dependencies:
       '@ai-sdk/provider': 4.0.43
       '@standard-schema/spec': 1.1.0
@@ -8016,12 +8016,12 @@ snapshots:
     dependencies:
       json-schema: 0.4.0
 
-  '@ai-sdk/react@4.0.211(react@19.3.1)(zod@4.6.7)':
+  '@ai-sdk/react@4.0.212(react@19.3.1)(zod@4.6.7)':
     dependencies:
-      '@ai-sdk/mcp': 2.0.119(zod@4.6.7)
+      '@ai-sdk/mcp': 2.0.120(zod@4.6.7)
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
-      ai: 7.1.15(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.97(zod@4.6.7)
+      ai: 7.1.16(zod@4.6.7)
       react: 19.3.1
       swr: 2.5.1(react@19.3.1)
       throttleit: 2.1.0
@@ -10204,11 +10204,11 @@ snapshots:
 
   agent-base@7.1.4: {}
 
-  ai@7.1.15(zod@4.6.7):
+  ai@7.1.16(zod@4.6.7):
     dependencies:
-      '@ai-sdk/gateway': 4.0.176(zod@4.6.7)
+      '@ai-sdk/gateway': 4.0.177(zod@4.6.7)
       '@ai-sdk/provider': 4.0.43
-      '@ai-sdk/provider-utils': 5.0.96(zod@4.6.7)
+      '@ai-sdk/provider-utils': 5.0.97(zod@4.6.7)
       zod: 4.6.7
 
   ajv-formats@3.0.1(ajv@8.20.0):
