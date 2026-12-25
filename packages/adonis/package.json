@@ -342,7 +342,7 @@
   },
   "dependencies": {
     "@adonis-agora/filter": "^1.0.1",
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@standard-schema/spec": "1.1.0",
     "@tailwindcss/browser": "4.3.5",
     "acorn": "8.19.2",
