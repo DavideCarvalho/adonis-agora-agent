@@ -292,8 +292,8 @@ importers:
         specifier: 8.4.0
         version: 8.4.0(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(@adonisjs/lucid@22.5.1(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2))(@adonisjs/redis@11.0.0(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2))
       '@ag-ui/client':
-        specifier: 1.0.6
-        version: 1.0.6(zod@4.6.7)
+        specifier: 1.0.7
+        version: 1.0.7(zod@4.6.7)
       '@ag-ui/core':
         specifier: 1.0.6
         version: 1.0.6(zod@4.6.7)
@@ -1235,8 +1235,8 @@ packages:
       edge.js:
         optional: true
 
-  '@ag-ui/client@1.0.6':
-    resolution: {integrity: sha512-lJDAG5Oxzxd56QHuO0BUsLp8fwQNNBHnyWVUuo0OXYQDs9p1SDW3b/uPeLFmVk0WtNCZy/6GT+6IPl0lXCKm8w==}
+  '@ag-ui/client@1.0.7':
+    resolution: {integrity: sha512-0Jy0lIS1vLs35lKW1M2Wlo9PXX3ykAq06XEuqXppmABS/+WfNZeUpcHBl7LgzV+8fAmEU7vfBLa7EqqizgPNFg==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
@@ -1248,13 +1248,21 @@ packages:
       zod:
         optional: true
 
-  '@ag-ui/encoder@1.0.6':
-    resolution: {integrity: sha512-K7ZfM3ki7MU5MFk6o4zARnrT8AF8PWtG48cqgW7wkrEDEaZdIhRcUUC+llD8A5Q0C5Rthbwd5vfgbGFmi7IQAQ==}
+  '@ag-ui/core@1.0.7':
+    resolution: {integrity: sha512-yN4ArEmnS+Asm9WTOuKIi1XXakaciKa71DlRoYo4PamtrbaEnwfCzqo2lAwcQxl6fxrxGZ2jSWqdMLTMjbh4Xw==}
+    peerDependencies:
+      zod: ^3.25.18 || ^4.0.0
+    peerDependenciesMeta:
+      zod:
+        optional: true
+
+  '@ag-ui/encoder@1.0.7':
+    resolution: {integrity: sha512-j/I7/L5FpwdFJ0K178iSgPUtZ1RK2v/b4pvyLJmhPlkfx1R0XRlJBtOB51GQR0X3fzA1fZAwuDTfy0+UFZmhfA==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
-  '@ag-ui/proto@1.0.6':
-    resolution: {integrity: sha512-D4eu3zvUfJCEuwiolursFZhXgC9UUDfQ6EceGTnsW8HrajmNMBLHWG6FjIgGZgZj1foYWeYP8GDMYc7ITbwWkg==}
+  '@ag-ui/proto@1.0.7':
+    resolution: {integrity: sha512-h2yL07GyPcMhuRxE2BF7/adSl28ybZc9+hDFe6ZCRaY6W0ACEz0G7R8gcIUFQ9M3MUQoqpiQlzm8/gL666FwAg==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
@@ -7805,11 +7813,11 @@ snapshots:
       '@adonisjs/lucid': 22.5.1(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(better-sqlite3@13.2.0)(luxon@3.7.2)(mysql2@3.24.6(@types/node@26.6.12))(pg@8.23.1)(supports-color@10.2.2)
       '@adonisjs/redis': 11.0.0(@adonisjs/core@7.7.2(@adonisjs/assembler@8.6.2(babel-plugin-macros@3.1.0)(typescript@7.0.2))(supports-color@10.2.2)(youch@4.1.1))(supports-color@10.2.2)
 
-  '@ag-ui/client@1.0.6(zod@4.6.7)':
+  '@ag-ui/client@1.0.7(zod@4.6.7)':
     dependencies:
-      '@ag-ui/core': 1.0.6(zod@4.6.7)
-      '@ag-ui/encoder': 1.0.6(zod@4.6.7)
-      '@ag-ui/proto': 1.0.6(zod@4.6.7)
+      '@ag-ui/core': 1.0.7(zod@4.6.7)
+      '@ag-ui/encoder': 1.0.7(zod@4.6.7)
+      '@ag-ui/proto': 1.0.7(zod@4.6.7)
       '@types/uuid': 10.0.0
       compare-versions: 6.1.1
       fast-json-patch: 3.1.1
@@ -7822,15 +7830,19 @@ snapshots:
     optionalDependencies:
       zod: 4.6.7
 
-  '@ag-ui/encoder@1.0.6(zod@4.6.7)':
-    dependencies:
-      '@ag-ui/core': 1.0.6(zod@4.6.7)
-      '@ag-ui/proto': 1.0.6(zod@4.6.7)
+  '@ag-ui/core@1.0.7(zod@4.6.7)':
+    optionalDependencies:
       zod: 4.6.7
 
-  '@ag-ui/proto@1.0.6(zod@4.6.7)':
+  '@ag-ui/encoder@1.0.7(zod@4.6.7)':
     dependencies:
-      '@ag-ui/core': 1.0.6(zod@4.6.7)
+      '@ag-ui/core': 1.0.7(zod@4.6.7)
+      '@ag-ui/proto': 1.0.7(zod@4.6.7)
+      zod: 4.6.7
+
+  '@ag-ui/proto@1.0.7(zod@4.6.7)':
+    dependencies:
+      '@ag-ui/core': 1.0.7(zod@4.6.7)
       '@bufbuild/protobuf': 2.16.0
       zod: 4.6.7
 

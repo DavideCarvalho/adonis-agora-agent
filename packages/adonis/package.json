@@ -519,7 +519,7 @@
     "@adonisjs/lucid": "22.5.1",
     "@adonisjs/redis": "11.0.0",
     "@adonisjs/session": "8.4.0",
-    "@ag-ui/client": "1.0.6",
+    "@ag-ui/client": "1.0.7",
     "@ag-ui/core": "1.0.6",
     "@ai-sdk/react": "4.0.214",
     "@emotion/react": "11.14.0",
