@@ -256,8 +256,8 @@ importers:
         specifier: 0.16.1
         version: 0.16.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)
       '@a2ui/web_core':
-        specifier: 0.16.1
-        version: 0.16.1
+        specifier: 0.19.0
+        version: 0.19.0
       '@adonis-agora/authkit-client':
         specifier: 1.1.2
         version: 1.1.2(d1f1567f59bc41b234ea9b9907e28794)
@@ -592,6 +592,9 @@ packages:
 
   '@a2ui/web_core@0.16.1':
     resolution: {integrity: sha512-sdQ8q4RNAaKla18AAXIGdAvfbzpE8+qay2vXMSPmgnBVUMZmi7ZwguzVsoCeRQSzvyAgNMjde/CcclARv7SzQw==}
+
+  '@a2ui/web_core@0.19.0':
+    resolution: {integrity: sha512-2fjC9324PtR5dmPafRy4zww8OoElXQXLx9Z6b1lLMmCHftKaWiEiySFWP7aQ4zRq57ovc2a2eP576OJj4LP3lg==}
 
   '@adonis-agora/agent@0.56.0':
     resolution: {integrity: sha512-P2hBdYodaua9JIObhv9R0QFJUiYzgdKQSSaqaIgY46TU1tssDfXVrxYXJexDCQUwGB+YyV2vpcw/X3rYr8naCQ==}
@@ -7308,6 +7311,15 @@ snapshots:
       validate-color: 2.2.4
       zod: 3.25.76
       zod-to-json-schema: 3.25.2(zod@3.25.76)
+
+  '@a2ui/web_core@0.19.0':
+    dependencies:
+      '@lit/context': 1.1.6
+      '@preact/signals-core': 1.14.5
+      lit: 3.3.3
+      validate-color: 2.2.4
+      zod: 4.6.7
+      zod-to-json-schema: 3.25.2(zod@4.6.7)
 
   '@adonis-agora/agent@0.56.0(07955cc3d49e7790f823a689aee62734)':
     dependencies:
