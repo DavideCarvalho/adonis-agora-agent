@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.7.1
+
+### Patch Changes
+
+- fix(deps): update dependency @modelcontextprotocol/sdk to v1.32.3 ([#806](https://github.com/DavideCarvalho/adonis-agora-agent/issues/806))
+
 ## 1.7.0
 
 ### Minor Changes
