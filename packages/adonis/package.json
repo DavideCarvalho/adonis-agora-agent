@@ -506,7 +506,7 @@
     }
   },
   "devDependencies": {
-    "@a2ui/react": "0.16.1",
+    "@a2ui/react": "0.17.2",
     "@a2ui/web_core": "0.16.1",
     "@adonis-agora/authkit-client": "1.1.2",
     "@adonis-agora/authz": "0.20.2",
