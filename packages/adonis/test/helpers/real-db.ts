@@ -17,7 +17,7 @@ import { makeMemoryDb } from './make-db.js';
 export type Backend = 'sqlite' | 'postgres' | 'mysql';
 export const BACKENDS: readonly Backend[] = ['sqlite', 'postgres', 'mysql'];
 
-/** mysql2 >= 3.27 asks for this to log in without TLS; the server is a local throwaway container. */
+/** mysql2 >= 3.26 asks for this to log in without TLS; the server is a local throwaway container. */
 const MYSQL_LOGIN = { allowPublicKeyRetrieval: true };
 
 function adminUrl(backend: 'postgres' | 'mysql'): string | undefined {
