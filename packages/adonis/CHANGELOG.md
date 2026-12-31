@@ -1,5 +1,11 @@
 # @adonis-agora/agent
 
+## 1.7.2
+
+### Patch Changes
+
+- [#815](https://github.com/DavideCarvalho/adonis-agora-agent/pull/815) [`768e7d7`](https://github.com/DavideCarvalho/adonis-agora-agent/commit/768e7d7eb6c14f6ac82164534ebdb105494b8278) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Accept `@streamdown/mermaid` 2 (Mermaid 12) as a peer. Version 1 still works.
+
 ## 1.7.1
 
 ### Patch Changes
