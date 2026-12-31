@@ -154,8 +154,7 @@ export interface PoppyMessageReceipt {
 }
 
 export type PoppyMessageClaim =
-  | { status: 'claimed' }
-  | ({ status: 'existing' } & PoppyMessageReceipt);
+  { status: 'claimed' } | ({ status: 'existing' } & PoppyMessageReceipt);
 
 /**
  * Where conversations, their events and message receipts live. Events are append-only and read by

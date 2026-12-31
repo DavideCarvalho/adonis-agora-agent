@@ -18,8 +18,7 @@ export type ToolCallDecision =
   | { kind: 'reject'; reason?: string; via?: string };
 
 export type ToolCallDecisionOutcome =
-  | { ok: true; runId: string }
-  | { ok: false; refusal: DecisionRefusal };
+  { ok: true; runId: string } | { ok: false; refusal: DecisionRefusal };
 
 /**
  * Deliver one approve/reject to a parked tool call, under the HITL rules every surface shares

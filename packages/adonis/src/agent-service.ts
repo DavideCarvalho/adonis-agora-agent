@@ -192,9 +192,7 @@ export interface ProposalDecisionSend {
   runId?: never;
 }
 export type ChatSendResult =
-  | ProposalDecisionSend
-  | { runId: string; threadId: string; queued?: undefined }
-  | QueuedSend;
+  ProposalDecisionSend | { runId: string; threadId: string; queued?: undefined } | QueuedSend;
 
 /**
  * A queue request the service refuses — `status` and `code` are what the routes answer:

@@ -34,8 +34,7 @@ export class StructuredOutputError extends Error {
 
 /** A validated answer, or the issues that stopped it being one. */
 export type StructuredOutcome<T> =
-  | { ok: true; value: T }
-  | { ok: false; issues: readonly StandardSchemaV1.Issue[] };
+  { ok: true; value: T } | { ok: false; issues: readonly StandardSchemaV1.Issue[] };
 
 /**
  * Pull a JSON value out of a model reply, tolerating the code fences and lead-in prose a provider

@@ -32,9 +32,7 @@ import { errorText, openCodeLog } from './log.js';
 
 /** How an OpenCode execution ended. */
 export type TurnOutcome =
-  | { status: 'succeeded' }
-  | { status: 'failed'; error: string }
-  | { status: 'interrupted' };
+  { status: 'succeeded' } | { status: 'failed'; error: string } | { status: 'interrupted' };
 
 /**
  * Something the turn put to a person, with everything needed to hand the answer back to OpenCode

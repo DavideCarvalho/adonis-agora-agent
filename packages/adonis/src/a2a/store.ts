@@ -38,9 +38,7 @@ export interface A2aContext {
 
 /** Where a `messageId` stands: never seen (now claimed), still running, or answered. */
 export type MessageClaim =
-  | { status: 'claimed' }
-  | { status: 'pending' }
-  | { status: 'done'; reply: unknown };
+  { status: 'claimed' } | { status: 'pending' } | { status: 'done'; reply: unknown };
 
 export interface A2aStore {
   getContext(id: string): Promise<A2aContext | null>;

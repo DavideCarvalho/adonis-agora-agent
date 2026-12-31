@@ -38,4 +38,12 @@ scope.IS_REACT_ACT_ENVIRONMENT = true;
 
 export const pageDocument = dom.window.document;
 
-export const { act, renderHook, waitFor } = await import('@testing-library/react');
+// Annotated by hand: the inferred type names packages that only `@testing-library/react` depends on,
+// which TypeScript refuses to write down (TS2883).
+type TestingLibrary = typeof import('@testing-library/react');
+
+const testingLibrary: TestingLibrary = await import('@testing-library/react');
+
+export const act: TestingLibrary['act'] = testingLibrary.act;
+export const renderHook: TestingLibrary['renderHook'] = testingLibrary.renderHook;
+export const waitFor: TestingLibrary['waitFor'] = testingLibrary.waitFor;

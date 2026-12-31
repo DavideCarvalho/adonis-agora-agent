@@ -745,9 +745,7 @@ export function classTokensOf(source: string): Set<string> {
 
 /** What a `url()` resolves to: its bytes (base64) and type — or why it cannot be inlined. */
 export type CssUrlResolution =
-  | { data: string; mime: string; bytes: number }
-  | { dropped: string }
-  | null;
+  { data: string; mime: string; bytes: number } | { dropped: string } | null;
 
 export interface InlineCssUrlsOptions {
   /** The bytes behind a url that is not already `data:` (`null`: unknown, dropped). */

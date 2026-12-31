@@ -10,8 +10,7 @@ export interface GenuiIssue {
 }
 
 export type GenuiValidation<T = unknown> =
-  | { ok: true; value: T }
-  | { ok: false; issues: GenuiIssue[] };
+  { ok: true; value: T } | { ok: false; issues: GenuiIssue[] };
 
 /**
  * Validates a value against a JSON Schema. The package ships {@link builtinJsonSchemaValidator} (a

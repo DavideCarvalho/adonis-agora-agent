@@ -41,8 +41,7 @@ export interface MemoryFilesContext {
 }
 
 export type MemoryFilesSetting =
-  | MemoryFileStore
-  | ((context: MemoryFilesContext) => MemoryFileStore | Promise<MemoryFileStore>);
+  MemoryFileStore | ((context: MemoryFilesContext) => MemoryFileStore | Promise<MemoryFileStore>);
 
 /** The part of a Drive disk this uses. */
 export interface MemoryDiskLike {
