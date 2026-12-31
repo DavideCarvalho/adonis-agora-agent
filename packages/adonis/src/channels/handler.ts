@@ -122,11 +122,7 @@ export type ChannelReply =
 
 /** What {@link ChannelHandleOptions.beforeTurn} decides. */
 export type ChannelGate =
-  | 'continue'
-  | 'stop'
-  | undefined
-  | { reply: ChannelReply }
-  | { replies: ChannelReply[] };
+  'continue' | 'stop' | undefined | { reply: ChannelReply } | { replies: ChannelReply[] };
 
 /** What a hook is told about the message being handled. */
 export interface ChannelHookContext {
@@ -225,14 +221,7 @@ export interface ChannelTurnStarted {
  *   elsewhere, or later); this process will not deliver anything more for it.
  */
 export type ChannelTurnOutcome =
-  | 'replied'
-  | 'failed'
-  | 'timeout'
-  | 'blocked'
-  | 'parked'
-  | 'stopped'
-  | 'handled'
-  | 'interrupted';
+  'replied' | 'failed' | 'timeout' | 'blocked' | 'parked' | 'stopped' | 'handled' | 'interrupted';
 
 /** This process is done with a message (or a resumed run) — {@link ChannelHandleOptions.onTurnEnded}. */
 export interface ChannelTurnEnded {

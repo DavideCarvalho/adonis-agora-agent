@@ -156,8 +156,7 @@ export interface MarkdownTable {
 
 /** A turn's text cut around its tables (`source` is the table as written, to fall back to). */
 export type MarkdownPiece =
-  | { kind: 'text'; text: string }
-  | { kind: 'table'; table: MarkdownTable; source: string };
+  { kind: 'text'; text: string } | { kind: 'table'; table: MarkdownTable; source: string };
 
 /**
  * Cut `text` around its GitHub tables (header, divider, rows), outside fenced code. Text pieces

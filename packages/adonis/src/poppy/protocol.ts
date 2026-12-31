@@ -108,12 +108,7 @@ export const POPPY_LINKS_VERSION = '1';
 export const POPPY_DISCLOSURES_VERSION = '1';
 
 export type PoppyEventType =
-  | 'message'
-  | 'state'
-  | 'authorization'
-  | 'user_requested'
-  | 'direct_opened'
-  | 'direct_closed';
+  'message' | 'state' | 'authorization' | 'user_requested' | 'direct_opened' | 'direct_closed';
 
 /** One event of a conversation (§8.5): `id`, `type`, `created_at`, and the type's own fields. */
 export interface PoppyEvent {

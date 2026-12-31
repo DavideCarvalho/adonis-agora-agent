@@ -43,10 +43,7 @@ export interface MemorySource {
 
 /** The bank (and tags) something belongs to. A plain string is the bank; `null` is none. */
 export type MemorySourceTarget =
-  | string
-  | { bankId: string; tenantId?: string | null; scopeTags?: string[] }
-  | null
-  | undefined;
+  string | { bankId: string; tenantId?: string | null; scopeTags?: string[] } | null | undefined;
 
 const ATTEMPTS = 3;
 const AT_ONCE = 4;

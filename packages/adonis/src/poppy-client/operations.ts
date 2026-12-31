@@ -131,8 +131,7 @@ export interface OperationOptions {
 
 /** A refusal that carries an operation (section 4) or declines an approval (section 6). */
 export type OperationRefusal =
-  | { kind: 'required'; operation: PoppyOperation }
-  | { kind: 'declined'; decline: OperationDecline };
+  { kind: 'required'; operation: PoppyOperation } | { kind: 'declined'; decline: OperationDecline };
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);

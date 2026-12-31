@@ -17,6 +17,9 @@ import { makeMemoryDb } from './make-db.js';
 export type Backend = 'sqlite' | 'postgres' | 'mysql';
 export const BACKENDS: readonly Backend[] = ['sqlite', 'postgres', 'mysql'];
 
+/** mysql2 >= 3.26 asks for this to log in without TLS; the server is a local throwaway container. */
+const MYSQL_LOGIN = { allowPublicKeyRetrieval: true };
+
 function adminUrl(backend: 'postgres' | 'mysql'): string | undefined {
   return backend === 'postgres' ? process.env.AGENT_TEST_PG_URL : process.env.AGENT_TEST_MYSQL_URL;
 }
@@ -54,7 +57,7 @@ async function admin(backend: 'postgres' | 'mysql', statement: string): Promise<
     }
     return;
   }
-  const connection = await mysql.createConnection(url);
+  const connection = await mysql.createConnection({ uri: url, ...MYSQL_LOGIN });
   try {
     await connection.query(statement);
   } finally {
@@ -75,6 +78,7 @@ export function lucidOver(
     user: decodeURIComponent(target.username),
     password: decodeURIComponent(target.password),
     database: target.pathname.slice(1),
+    ...(backend === 'mysql' ? MYSQL_LOGIN : {}),
     ...extra,
   };
   return new Database(

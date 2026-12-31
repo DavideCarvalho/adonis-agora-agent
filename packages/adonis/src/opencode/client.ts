@@ -100,12 +100,7 @@ export interface OpenCodePromptFile {
 
 /** A JSON value — what OpenCode stores as metadata. */
 export type OpenCodeJson =
-  | string
-  | number
-  | boolean
-  | null
-  | OpenCodeJson[]
-  | { readonly [key: string]: OpenCodeJson };
+  string | number | boolean | null | OpenCodeJson[] | { readonly [key: string]: OpenCodeJson };
 
 export interface OpenCodeSessionCreate {
   /** A named OpenCode agent (`.opencode/agents/<name>`), when the location defines one. */

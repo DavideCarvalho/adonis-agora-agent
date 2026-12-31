@@ -82,8 +82,7 @@ export interface GenuiIssueLike {
 }
 
 type ValidationLike =
-  | { ok: true; value: Record<string, unknown> }
-  | { ok: false; issues: GenuiIssueLike[] };
+  { ok: true; value: Record<string, unknown> } | { ok: false; issues: GenuiIssueLike[] };
 
 /**
  * What the renderer needs from a catalog to validate props before drawing them. A `Catalog` from

@@ -73,9 +73,7 @@ export interface ModelAnswer {
  * {@link OutputRejectedError} rather than an answer.
  */
 export type OutputVerdict =
-  | { action: 'pass' }
-  | { action: 'replace'; text: string }
-  | { action: 'reject'; reason: string };
+  { action: 'pass' } | { action: 'replace'; text: string } | { action: 'reject'; reason: string };
 
 /**
  * Characters an incremental gate keeps holding at the end of the transformed answer, when a

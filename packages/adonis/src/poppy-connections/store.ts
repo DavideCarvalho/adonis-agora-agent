@@ -70,8 +70,7 @@ export interface PoppyConnectionStore {
 
 /** Where a sealed value lives: a connection's `state` or a pending connect's `flow`. */
 export type PoppySealedRef =
-  | { table: 'connection'; owner: string; issuer: string }
-  | { table: 'pending'; id: string };
+  { table: 'connection'; owner: string; issuer: string } | { table: 'pending'; id: string };
 
 export interface PoppySealedValue {
   ref: PoppySealedRef;

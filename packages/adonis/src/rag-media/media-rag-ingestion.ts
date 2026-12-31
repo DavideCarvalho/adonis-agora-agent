@@ -60,8 +60,7 @@ export interface MediaRef {
 export type MediaIngestSkipReason = 'unsupported-type' | 'too-large' | 'empty-text';
 
 export type MediaIngestResult =
-  | { status: 'ingested'; chunks: number }
-  | { status: 'skipped'; reason: MediaIngestSkipReason };
+  { status: 'ingested'; chunks: number } | { status: 'skipped'; reason: MediaIngestSkipReason };
 
 /** Turn an `upload.complete` diagnostics payload into an ingestable {@link MediaRef}, or `null` to skip. */
 export type ResolveMediaRef = (

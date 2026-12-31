@@ -63,9 +63,7 @@ export interface PoppyDecline {
 
 /** What a Company message or a Personal Agent message carries in `extensions.operations`. */
 export type PoppyOperationsContent =
-  | { operation: PoppyOperation }
-  | { declined: PoppyDecline }
-  | { approval: PoppyApproval };
+  { operation: PoppyOperation } | { declined: PoppyDecline } | { approval: PoppyApproval };
 
 /**
  * What the app (or this package) asks the operations service to require approval for.

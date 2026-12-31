@@ -123,11 +123,7 @@ export interface TranscriptSettleState {
 
 /** How an approval stands. */
 export type TranscriptApprovalStatus =
-  | 'pending'
-  | 'approved'
-  | 'rejected'
-  | 'expired'
-  | 'superseded';
+  'pending' | 'approved' | 'rejected' | 'expired' | 'superseded';
 
 /**
  * Who has to settle a parked call, until when, and — once it settled — how. From the stream's

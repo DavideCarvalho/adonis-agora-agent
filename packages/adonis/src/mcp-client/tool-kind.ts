@@ -35,10 +35,7 @@ export interface McpToolInfo {
  *  - a predicate — decide per tool (e.g. read for a known-safe name list, action for the rest).
  */
 export type McpToolKindPolicy =
-  | 'action'
-  | 'read'
-  | 'trust-annotations'
-  | ((tool: McpToolInfo) => 'read' | 'action');
+  'action' | 'read' | 'trust-annotations' | ((tool: McpToolInfo) => 'read' | 'action');
 
 /** Resolves one imported tool's kind. Anything other than an explicit widening stays `action`. */
 export function resolveMcpToolKind(

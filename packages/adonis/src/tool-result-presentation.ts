@@ -10,9 +10,7 @@ export interface ComponentPresentation<P extends object = Record<string, unknown
 }
 
 export type ToolResultPresentation =
-  | ComponentPresentation<object>
-  | readonly ComponentPresentation<object>[]
-  | undefined;
+  ComponentPresentation<object> | readonly ComponentPresentation<object>[] | undefined;
 
 function snapshot(value: ComponentPresentation<object>): ComponentPresentation {
   if (

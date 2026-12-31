@@ -19,9 +19,7 @@ export interface LocalRerankerOptions {
  * - any {@link Reranker}, such as `HttpReranker`.
  */
 export type MemoryRerankerSetting =
-  | 'local'
-  | ({ provider: 'local' } & LocalRerankerOptions)
-  | Reranker;
+  'local' | ({ provider: 'local' } & LocalRerankerOptions) | Reranker;
 
 export const DEFAULT_LOCAL_RERANKER_MODEL = 'Xenova/bge-reranker-base';
 

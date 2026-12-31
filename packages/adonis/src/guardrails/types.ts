@@ -48,14 +48,7 @@ export const ACTION_SEVERITY: Record<GuardrailAction, number> = {
 };
 
 export type PiiType =
-  | 'email'
-  | 'phone'
-  | 'cpf'
-  | 'cnpj'
-  | 'ssn'
-  | 'credit_card'
-  | 'iban'
-  | 'ip_address';
+  'email' | 'phone' | 'cpf' | 'cnpj' | 'ssn' | 'credit_card' | 'iban' | 'ip_address';
 
 export const PII_TYPES: readonly PiiType[] = [
   'email',

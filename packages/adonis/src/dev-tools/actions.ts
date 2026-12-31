@@ -41,11 +41,7 @@ export type DevToolsActionsMap = Record<string, ConsoleAuthorize>;
  * - {@link DevToolsActionsAuthorizer}: a function deciding each action tool.
  */
 export type DevToolsActions =
-  | 'refuse'
-  | 'execute'
-  | string[]
-  | DevToolsActionsMap
-  | DevToolsActionsAuthorizer;
+  'refuse' | 'execute' | string[] | DevToolsActionsMap | DevToolsActionsAuthorizer;
 
 /** Why an action tool was left out, for the debug line. */
 export interface DevToolsActionRefusal {

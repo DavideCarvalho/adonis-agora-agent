@@ -13,5 +13,4 @@ export interface StoredMessage extends Omit<DomainStoredMessage, 'toolCalls'> {
   metadata?: Record<string, unknown>;
 }
 export type AgentStreamEvent =
-  | DomainStreamEvent
-  | { kind: 'message-metadata'; metadata: Record<string, unknown> };
+  DomainStreamEvent | { kind: 'message-metadata'; metadata: Record<string, unknown> };
