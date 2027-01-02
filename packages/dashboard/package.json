@@ -83,7 +83,7 @@
     "@fontsource/jetbrains-mono": "6.0.1",
     "@fontsource/sora": "6.0.1",
     "@tailwindcss/postcss": "4.3.5",
-    "@tanstack/charts": "1.6.1",
+    "@tanstack/charts": "1.7.2",
     "@tanstack/intent": "0.5.7",
     "@testing-library/react": "16.3.3",
     "@types/node": "26.6.12",
