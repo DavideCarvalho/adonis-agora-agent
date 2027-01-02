@@ -512,8 +512,8 @@ importers:
         specifier: 4.3.5
         version: 4.3.5
       '@tanstack/charts':
-        specifier: 1.6.1
-        version: 1.6.1(lit@3.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 1.7.2
+        version: 1.7.2(lit@3.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@tanstack/intent':
         specifier: 0.5.7
         version: 0.5.7
@@ -3196,8 +3196,8 @@ packages:
     peerDependencies:
       vite: ^5.2.0 || ^6 || ^7 || ^8
 
-  '@tanstack/charts@1.6.1':
-    resolution: {integrity: sha512-2D0M/GRbNBhJRW/Xxd5ns1xNcoMQK4zzmD6DCDWV7HM8wLIaynpCjBZpQsZd/w5wWNzdbrND2M/Usz2DWOMFyw==}
+  '@tanstack/charts@1.7.2':
+    resolution: {integrity: sha512-YZKYFUvItKJJd1sfrLV5uCjFxVsAjwvmzIl4flqRgMFQYdft1xeUUJTxo3THuZ+XUeO7/P/gMmKJ56e6JNXCLQ==}
     peerDependencies:
       '@angular/core': '>=19'
       '@angular/platform-browser': '>=19'
@@ -9587,7 +9587,7 @@ snapshots:
       tailwindcss: 4.3.5
       vite: 8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.109.0)(terser@5.51.2)(yaml@2.9.1)
 
-  '@tanstack/charts@1.6.1(lit@3.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@tanstack/charts@1.7.2(lit@3.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@types/d3-force': 3.0.10
       '@types/d3-geo': 3.1.1
